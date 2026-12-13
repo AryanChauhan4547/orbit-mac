@@ -1,0 +1,29 @@
+name: ORBIT macOS Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-dmg:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build ORBIT.app & macOS DMG
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          bash scripts/build-release.sh "$VER"
+
+      - name: Upload Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ORBIT-*.dmg
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

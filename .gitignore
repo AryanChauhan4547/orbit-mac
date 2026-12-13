@@ -26,6 +26,9 @@ venv/
 venv-*/
 *.egg-info/
 
+# Build artifacts
+dist/
+
 # macOS & editor artifacts
 .DS_Store
 .AppleDouble
