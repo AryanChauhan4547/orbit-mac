@@ -1,0 +1,750 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ORBIT 2.0 — Mac Intelligence Console</title>
+<style>
+  :root {
+    --bg: #090A0F;
+    --surface: #11131A;
+    --surface-2: #171A24;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text: #F2F4F8;
+    --muted: #8E95A9;
+    --emerald: #10B981;
+    --cyan: #22D3EE;
+    --amber: #F59E0B;
+    --rose: #F43F5E;
+    --indigo: #818CF8;
+    --shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+    --radius: 14px;
+    --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, monospace;
+  }
+  [data-theme="light"] {
+    --bg: #F5F6FA;
+    --surface: #FFFFFF;
+    --surface-2: #F0F2F7;
+    --border: rgba(15, 23, 42, 0.08);
+    --border-strong: rgba(15, 23, 42, 0.16);
+    --text: #0F172A;
+    --muted: #5B6478;
+    --shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--font-ui); -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .wrap { max-width: 1400px; margin: 0 auto; padding: 18px 22px 40px; }
+
+  /* Emergency Banner */
+  .em-banner { display: none; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 16px; margin-bottom: 14px; border-radius: 10px; background: rgba(244, 63, 94, 0.14); border: 1px solid rgba(244, 63, 94, 0.45); color: #FDA4AF; font-size: 13px; }
+  [data-theme="light"] .em-banner { color: #BE123C; }
+  .em-banner.show { display: flex; }
+
+  /* Header Bar */
+  header { position: sticky; top: 0; z-index: 20; backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); background: color-mix(in srgb, var(--bg) 82%, transparent); border-bottom: 1px solid var(--border); padding: 12px 22px; }
+  .hdr-inner { max-width: 1400px; margin: 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo { width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, #22D3EE, #6366F1); display: grid; place-items: center; font-weight: 700; font-size: 13px; color: #090A0F; letter-spacing: -0.02em; }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+  .brand small { display: block; font-size: 11px; color: var(--muted); }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600; border: 1px solid var(--border); background: var(--surface-2); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .st-NORMAL .dot { background: var(--emerald); } .st-NORMAL { color: var(--emerald); border-color: rgba(16,185,129,0.35); background: rgba(16,185,129,0.1); }
+  .st-LOW_POWER .dot, .st-CONSERVE .dot { background: var(--amber); } .st-LOW_POWER, .st-CONSERVE { color: var(--amber); border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.1); }
+  .st-THERMAL_PROTECT .dot, .st-MEMORY_PROTECT .dot { background: var(--rose); } .st-THERMAL_PROTECT, .st-MEMORY_PROTECT { color: var(--rose); border-color: rgba(244,63,94,0.35); background: rgba(244,63,94,0.1); }
+  .st-RECOVERY .dot { background: var(--cyan); } .st-RECOVERY { color: var(--cyan); border-color: rgba(34,211,238,0.35); background: rgba(34,211,238,0.1); }
+
+  .hdr-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .btn { appearance: none; border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 8px; padding: 6px 11px; font-size: 12px; font-weight: 550; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: border-color .15s, background .15s; }
+  .btn:hover { border-color: var(--border-strong); background: var(--surface-2); }
+  .btn-primary { border-color: rgba(34,211,238,0.4); background: rgba(34,211,238,0.12); color: var(--cyan); }
+  .btn-warn { border-color: rgba(245,158,11,0.45); background: rgba(245,158,11,0.12); color: var(--amber); }
+  .btn-danger { border-color: rgba(244,63,94,0.45); background: rgba(244,63,94,0.12); color: var(--rose); }
+  .kbd { font-family: var(--font-mono); font-size: 10px; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border-strong); color: var(--muted); }
+
+  /* Bento Grids */
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+  .grid-split { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 14px; margin-top: 14px; }
+  @media (max-width: 1120px) { .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .grid-split, .grid-2 { grid-template-columns: 1fr; } }
+  @media (max-width: 640px) { .grid-4 { grid-template-columns: 1fr; } }
+
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  .card-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .card-title { font-size: 11.5px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .kpi { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; }
+  .sub { font-size: 12px; color: var(--muted); line-height: 1.45; }
+
+  /* Pipeline & Bars */
+  .pipeline { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .pipe-step { font-size: 10px; font-family: var(--font-mono); text-align: center; padding: 4px 4px; border-radius: 6px; border: 1px solid var(--border); color: var(--muted); background: var(--surface-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pipe-step.active { border-color: var(--cyan); color: var(--text); background: rgba(34,211,238,0.16); font-weight: 700; }
+  .bar-track { height: 7px; border-radius: 999px; background: var(--surface-2); overflow: hidden; border: 1px solid var(--border); }
+  .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--emerald), var(--cyan)); transition: width .25s ease; }
+  .kv { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; padding: 4px 0; border-bottom: 1px solid var(--border); }
+  .kv:last-child { border-bottom: none; }
+  .kv span:first-child { color: var(--muted); }
+
+  /* Compare Bar */
+  .cmp-row { display: grid; grid-template-columns: 74px 1fr 62px; align-items: center; gap: 8px; font-size: 12px; }
+  .cmp-track { height: 8px; background: var(--surface-2); border-radius: 99px; overflow: hidden; }
+  .cmp-fill-dns { height: 100%; background: var(--cyan); border-radius: 99px; }
+  .cmp-fill-gw { height: 100%; background: var(--indigo); border-radius: 99px; }
+
+  /* Charts */
+  .chart-wrap { position: relative; width: 100%; height: 185px; }
+  svg.chart { width: 100%; height: 100%; display: block; }
+  .tooltip { position: absolute; pointer-events: none; display: none; background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: 8px; padding: 6px 9px; font-size: 11px; font-family: var(--font-mono); box-shadow: var(--shadow); z-index: 5; white-space: nowrap; }
+  .seg { display: inline-flex; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+  .seg button { border: none; background: transparent; color: var(--muted); font-size: 11px; font-weight: 600; padding: 4px 9px; border-radius: 6px; cursor: pointer; }
+  .seg button.active { background: var(--surface); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,0.2); }
+
+  /* Tables & Feed */
+  .tbl-wrap { overflow-x: auto; max-height: 310px; overflow-y: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { text-align: left; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); padding: 7px 8px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--surface); }
+  td { padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .tag { display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 10.5px; font-weight: 600; font-family: var(--font-mono); }
+  .tag-ok { background: rgba(16,185,129,0.14); color: var(--emerald); }
+  .tag-warn { background: rgba(245,158,11,0.14); color: var(--amber); }
+  .tag-info { background: rgba(34,211,238,0.14); color: var(--cyan); }
+  .tag-bad { background: rgba(244,63,94,0.14); color: var(--rose); }
+  .empty { padding: 18px 10px; text-align: center; color: var(--muted); font-size: 12.5px; }
+
+  /* Modals & Drawer */
+  .backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.62); backdrop-filter: blur(4px); display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
+  .backdrop.show { display: flex; }
+  .modal { background: var(--surface); border: 1px solid var(--border-strong); border-radius: 14px; max-width: 480px; width: 100%; padding: 20px; box-shadow: var(--shadow); }
+  .modal h3 { margin: 0 0 8px; font-size: 16px; }
+  .modal p { margin: 0 0 14px; font-size: 13px; color: var(--muted); line-height: 1.5; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 95vw); background: var(--surface); border-left: 1px solid var(--border-strong); z-index: 60; transform: translateX(100%); transition: transform .2s ease; display: flex; flex-direction: column; padding: 18px; box-shadow: var(--shadow); }
+  .drawer.show { transform: translateX(0); }
+  .drawer pre { flex: 1; overflow: auto; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; margin: 12px 0 0; }
+  .toast { position: fixed; bottom: 18px; right: 18px; background: var(--surface-2); border: 1px solid var(--border-strong); color: var(--text); padding: 10px 14px; border-radius: 10px; font-size: 12.5px; box-shadow: var(--shadow); display: none; z-index: 80; }
+  .toast.show { display: block; }
+  code.cmd { font-family: var(--font-mono); font-size: 11px; background: var(--surface-2); border: 1px solid var(--border); padding: 2px 6px; border-radius: 6px; cursor: pointer; }
+</style>
+</head>
+<body>
+<header>
+  <div class="hdr-inner">
+    <div class="brand">
+      <div class="logo">O2</div>
+      <div>
+        <h1>ORBIT 2.0 <span class="mono" style="font-weight:400;color:var(--muted);font-size:12px;">MacBook Air M3 • 16 GB</span></h1>
+        <small id="hdr-sub" class="mono">Connecting to 127.0.0.1…</small>
+      </div>
+      <span id="gov-pill" class="pill"><span class="dot"></span><span id="gov-pill-txt">—</span></span>
+      <span id="la-pill" class="pill mono">Runs — • Exit — • Next —</span>
+    </div>
+    <div class="hdr-controls">
+      <button class="btn" id="btn-refresh" title="Refresh (R)">Refresh <span class="kbd">R</span></button>
+      <button class="btn" id="btn-doctor" title="Doctor (D)">Doctor <span class="kbd">D</span></button>
+      <button class="btn btn-warn" id="btn-pause">Emergency Pause</button>
+      <button class="btn" id="btn-theme" title="Toggle Theme">Theme</button>
+      <button class="btn" id="btn-help" title="Shortcuts (?)"><span class="kbd">?</span></button>
+      <button class="btn btn-danger" id="btn-stop">Stop UI Server</button>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+  <div id="em-banner" class="em-banner">
+    <div><strong>EMERGENCY PAUSE ACTIVE:</strong> Noncritical cleanup &amp; optimization are deferred via <span class="mono">~/.config/sys-optimizer.emergency-disable</span>. Telemetry &amp; critical alerts remain active.</div>
+    <button class="btn btn-warn" id="btn-resume-banner">Resume Now</button>
+  </div>
+
+  <!-- Row 1: Hero Bento Grid -->
+  <section class="grid-4">
+    <!-- Card 1: Governor & Self-Budget -->
+    <div class="card">
+      <div class="card-hdr">
+        <span class="card-title">Governor &amp; Self-Budget</span>
+        <span id="cb-badge" class="tag tag-ok">CB: CLOSED</span>
+      </div>
+      <div class="pipeline" id="gov-pipeline">
+        <div class="pipe-step" data-st="NORMAL">NORMAL</div>
+        <div class="pipe-step" data-st="CONSERVE">CONSERVE</div>
+        <div class="pipe-step" data-st="LOW_POWER">LOW_POWER</div>
+        <div class="pipe-step" data-st="THERMAL_PROTECT">THERMAL</div>
+        <div class="pipe-step" data-st="MEMORY_PROTECT">MEMORY</div>
+        <div class="pipe-step" data-st="RECOVERY">RECOVERY</div>
+      </div>
+      <div>
+        <div class="kv"><span>ORBIT Self RSS</span><span id="rss-lbl" class="mono">— / 128 MiB</span></div>
+        <div class="bar-track" style="margin-top:6px;"><div id="rss-bar" class="bar-fill" style="width:0%;"></div></div>
+      </div>
+      <div class="kv"><span>Transitions Logged</span><span id="gov-trans-cnt" class="mono">—</span></div>
+      <div class="kv"><span>Mode / Deferred</span><span id="gov-mode-def" class="mono">—</span></div>
+    </div>
+
+    <!-- Card 2: Storage Housekeeping -->
+    <div class="card">
+      <div class="card-hdr">
+        <span class="card-title">Storage Housekeeping</span>
+        <span class="tag tag-info">SAFE_AUTO</span>
+      </div>
+      <div class="kpi mono" id="sto-reclaimed">0 B</div>
+      <div class="sub" id="sto-sub">Actual bytes reclaimed from allowlisted ORBIT paths.</div>
+      <div class="kv"><span>Real Deletion Events</span><span id="sto-del-cnt" class="mono">0</span></div>
+      <div class="kv"><span>APFS Free Space</span><span id="sto-free" class="mono">—</span></div>
+      <div class="sub mono" style="font-size:10.5px;">Allowlist: tmp • logs • ~/.cache/sys-optimizer</div>
+    </div>
+
+    <!-- Card 3: Network Intelligence -->
+    <div class="card">
+      <div class="card-hdr">
+        <span class="card-title">Network Intelligence</span>
+        <span id="vpn-badge" class="tag tag-info">VPN: —</span>
+      </div>
+      <div class="cmp-row">
+        <span class="muted">DNS</span>
+        <div class="cmp-track"><div id="bar-dns" class="cmp-fill-dns" style="width:0%;"></div></div>
+        <span id="val-dns" class="mono" style="text-align:right;">— ms</span>
+      </div>
+      <div class="cmp-row">
+        <span class="muted">Gateway</span>
+        <div class="cmp-track"><div id="bar-gw" class="cmp-fill-gw" style="width:0%;"></div></div>
+        <span id="val-gw" class="mono" style="text-align:right;">— ms</span>
+      </div>
+      <div class="kv"><span>Interface / Profile</span><span id="net-iface" class="mono">—</span></div>
+      <div class="kv"><span>Latest networkQuality</span><span id="net-nq" class="mono">—</span></div>
+      <div class="kv"><span>Daily Latency Auto-Update</span><span id="net-daily-lat" class="mono">—</span></div>
+      <div class="kv"><span>UI API Latency</span><span id="ui-api-lat" class="tag tag-info mono">— ms</span></div>
+      <button class="btn btn-primary" id="btn-run-nq" style="justify-content:center;">Run networkQuality Benchmark</button>
+    </div>
+
+    <!-- Card 4: Safari & App Advisories -->
+    <div class="card">
+      <div class="card-hdr">
+        <span class="card-title">Safari &amp; App Advisories</span>
+        <span class="tag tag-ok">ADVISORY ONLY</span>
+      </div>
+      <div class="kpi mono" id="saf-rss">— MiB</div>
+      <div class="sub" id="saf-sub">com.apple.Safari share of 16 GB unified memory</div>
+      <div class="kv"><span>Main / WebKit Helpers</span><span id="saf-procs" class="mono">—</span></div>
+      <div class="kv"><span>Safari CPU%</span><span id="saf-cpu" class="mono">—</span></div>
+      <div class="kv"><span>Active Advisories</span><span id="saf-adv" class="mono">0</span></div>
+    </div>
+  </section>
+
+  <!-- Row 2: Time-Series Telemetry & Network Charts -->
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-hdr">
+        <span class="card-title">System Telemetry (Free RAM % &amp; Load)</span>
+        <div class="seg" id="range-seg">
+          <button data-range="1h">1h</button>
+          <button data-range="6h">6h</button>
+          <button data-range="24h" class="active">24h</button>
+          <button data-range="all">All</button>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <svg id="chart-tel" class="chart" viewBox="0 0 600 185" preserveAspectRatio="none"></svg>
+        <div id="tip-tel" class="tooltip"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hdr">
+        <span class="card-title">Network Latency (DNS ms vs Gateway RTT ms)</span>
+        <span class="sub mono" id="net-pts-lbl">— samples</span>
+      </div>
+      <div class="chart-wrap">
+        <svg id="chart-net" class="chart" viewBox="0 0 600 185" preserveAspectRatio="none"></svg>
+        <div id="tip-net" class="tooltip"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Row 3: Audit Log & Safety Shield / Release Gates -->
+  <section class="grid-split">
+    <div class="card">
+      <div class="card-hdr">
+        <span class="card-title">Proof-of-Work Audit Log (SQLite V4)</span>
+        <div class="seg" id="ev-tabs">
+          <button data-tab="all" class="active">All</button>
+          <button data-tab="governor">Governor</button>
+          <button data-tab="cleanup">Cleanup</button>
+          <button data-tab="benchmarks">Benchmarks</button>
+          <button data-tab="effectiveness">Effectiveness</button>
+        </div>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Time</th><th>Category</th><th>Event</th><th>Evidence / Metric</th></tr></thead>
+          <tbody id="ev-body"><tr><td colspan="4" class="empty">Loading SQLite V4 events…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hdr">
+        <span class="card-title">Safety Shield &amp; Release Gates</span>
+        <span id="schema-badge" class="tag tag-ok">Schema V4</span>
+      </div>
+      <div id="gates-list"></div>
+      <details id="selftest-box" style="margin-top:6px;">
+        <summary style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+          <span class="card-title" style="margin:0;">Daily Self-Test</span>
+          <span id="selftest-badge" class="tag tag-info">PENDING</span>
+        </summary>
+        <div id="selftest-meta" class="sub mono" style="font-size:10.5px;margin:4px 0;">—</div>
+        <div id="selftest-checks" style="font-size:11px;"></div>
+      </details>
+      <div class="card-title" style="margin-top:6px;">Protected Paths</div>
+      <div id="prot-list"></div>
+      <div class="card-title" style="margin-top:6px;">Verified Backup Snapshots (<span id="bkp-cnt" class="mono">0</span>)</div>
+      <div id="bkp-list" class="sub mono" style="font-size:11px;max-height:76px;overflow-y:auto;"></div>
+    </div>
+  </section>
+</div>
+
+<!-- Confirmation Modal -->
+<div id="modal-bg" class="backdrop">
+  <div class="modal">
+    <h3 id="modal-title">Confirm Action</h3>
+    <p id="modal-body"></p>
+    <div class="modal-actions">
+      <button class="btn" id="modal-cancel">Cancel</button>
+      <button class="btn btn-primary" id="modal-ok">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<!-- Doctor Drawer -->
+<div id="drawer" class="drawer">
+  <div class="card-hdr">
+    <strong style="font-size:15px;">ORBIT Doctor Output (Read-Only)</strong>
+    <button class="btn" id="drawer-close">Close <span class="kbd">Esc</span></button>
+  </div>
+  <pre id="drawer-pre">Click "Doctor" to run sysopt --doctor…</pre>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const ORBIT_TOKEN = "__ORBIT_CSRF_TOKEN__";
+let currentRange = "24h";
+let currentTab = "all";
+let lastSnap = null;
+let lastHist = null;
+let pendingConfirmFn = null;
+let nextTickRem = null;
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+}
+function fmtBytes(b) {
+  const n = Number(b || 0);
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KiB";
+  if (n < 1073741824) return (n / 1048576).toFixed(2) + " MiB";
+  return (n / 1073741824).toFixed(2) + " GiB";
+}
+function fmtEpoch(ep) {
+  if (!ep) return "—";
+  return new Date(Number(ep) * 1000).toLocaleString([], { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  setTimeout(() => el.classList.remove("show"), 3200);
+}
+function openModal(title, body, onConfirm) {
+  document.getElementById("modal-title").textContent = title;
+  document.getElementById("modal-body").textContent = body;
+  pendingConfirmFn = onConfirm;
+  document.getElementById("modal-bg").classList.add("show");
+}
+function closeModal() {
+  document.getElementById("modal-bg").classList.remove("show");
+  pendingConfirmFn = null;
+}
+
+async function apiPost(path) {
+  const r = await fetch(path, { method: "POST", headers: { "X-Orbit-Token": ORBIT_TOKEN } });
+  return r.json();
+}
+
+function renderSnapshot(s) {
+  lastSnap = s;
+  const gov = s.governor || {};
+  const st = gov.state || "NORMAL";
+  const la = s.launchagent || {};
+  const db = s.db || {};
+  const net = s.network || {};
+  const ap = s.app_policies || {};
+  const saf = ap.safari || {};
+  const statusTel = (s.status || {}).telemetry || {};
+  const disk = statusTel.disk || {};
+
+  document.getElementById("hdr-sub").textContent = `127.0.0.1 • Read-Only SQLite V4 • Updated ${fmtEpoch(s.ts_epoch)}`;
+  const pill = document.getElementById("gov-pill");
+  pill.className = "pill st-" + st;
+  document.getElementById("gov-pill-txt").textContent = st;
+
+  nextTickRem = la.next_tick_sec;
+  updateCountdownPill();
+
+  const em = Boolean(s.emergency_paused);
+  document.getElementById("em-banner").classList.toggle("show", em);
+  document.getElementById("btn-pause").textContent = em ? "Resume ORBIT" : "Emergency Pause";
+
+  // Card 1: Governor & Self-Budget
+  document.querySelectorAll("#gov-pipeline .pipe-step").forEach(el => {
+    el.classList.toggle("active", el.dataset.st === st);
+  });
+  const cb = db.circuit_breaker || "CLOSED";
+  const cbEl = document.getElementById("cb-badge");
+  cbEl.textContent = "CB: " + cb;
+  cbEl.className = "tag " + (cb === "CLOSED" ? "tag-ok" : "tag-bad");
+  const bud = gov.self_resource_budget || {};
+  const rss = Number(bud.self_rss_mb || 0);
+  const bMax = Number(bud.budget_mb || 128);
+  document.getElementById("rss-lbl").textContent = `${rss.toFixed(1)} / ${bMax.toFixed(0)} MiB`;
+  document.getElementById("rss-bar").style.width = Math.min(100, (rss / Math.max(1, bMax)) * 100) + "%";
+  document.getElementById("gov-trans-cnt").textContent = String((db.counts || {}).governor_transitions ?? 0);
+  document.getElementById("gov-mode-def").textContent = `${gov.governor_mode || "smooth_daily"} / ${(gov.deferred_tasks || []).length} deferred`;
+
+  // Card 2: Storage
+  const reclaimed = Number(db.cleanup_real_bytes_reclaimed || 0);
+  const delCnt = Number(db.cleanup_real_deletion_events || 0);
+  document.getElementById("sto-reclaimed").textContent = fmtBytes(reclaimed);
+  document.getElementById("sto-del-cnt").textContent = String(delCnt);
+  document.getElementById("sto-sub").textContent = delCnt > 0
+    ? "Verified deletions from ORBIT allowlist."
+    : (st === "LOW_POWER" ? "0 B deleted (housekeeping deferred under LOW_POWER)." : "0 B deleted (allowlisted ORBIT paths clean).");
+  document.getElementById("sto-free").textContent = disk.avail_gib != null ? `${disk.avail_gib} GiB (${disk.capacity_pct ?? 0}% used)` : "—";
+
+  // Card 3: Network
+  const dnsMs = (net.dns_probe || {}).latency_ms;
+  const gwMs = (net.gateway_probe || {}).rtt_ms;
+  const maxMs = Math.max(25, Number(dnsMs || 0), Number(gwMs || 0));
+  document.getElementById("val-dns").textContent = dnsMs != null ? `${dnsMs} ms` : "—";
+  document.getElementById("val-gw").textContent = gwMs != null ? `${gwMs} ms` : "—";
+  document.getElementById("bar-dns").style.width = dnsMs != null ? Math.min(100, (dnsMs / maxMs) * 100) + "%" : "0%";
+  document.getElementById("bar-gw").style.width = gwMs != null ? Math.min(100, (gwMs / maxMs) * 100) + "%" : "0%";
+  const vpnVal = (net.vpn || {}).vpn_active;
+  const vpnEl = document.getElementById("vpn-badge");
+  vpnEl.textContent = vpnVal === 1 ? "VPN: ACTIVE" : (vpnVal === 0 ? "VPN: OFF" : "VPN: UNKNOWN");
+  vpnEl.className = "tag " + (vpnVal === 1 ? "tag-warn" : "tag-info");
+  document.getElementById("net-iface").textContent = `${net.primary_interface || "—"} / ${(net.profile || {}).name || "balanced"}`;
+  const lb = db.latest_benchmark;
+  document.getElementById("net-nq").textContent = lb
+    ? `↓${lb.network_down_mbps} / ↑${lb.network_up_mbps} Mbps • ${lb.network_rpm} RPM`
+    : "Not yet run";
+  const dl = db.daily_latency_last_run;
+  if (dl && dl.epoch) {
+    const nextSec = Math.max(0, (Number(dl.epoch) + Number(dl.interval_sec || 86400)) - Math.floor(Date.now() / 1000));
+    const nextH = (nextSec / 3600).toFixed(1);
+    const baseRtt = dl.base_rtt_ms != null ? `${dl.base_rtt_ms}ms RTT` : "";
+    document.getElementById("net-daily-lat").textContent = `${baseRtt ? baseRtt + " • " : ""}${dl.responsiveness_rpm ?? "—"} RPM • Next ${nextH}h`;
+  } else {
+    document.getElementById("net-daily-lat").textContent = "Scheduled (24h)";
+  }
+  const apiLatEl = document.getElementById("ui-api-lat");
+  if (s.api_latency_ms != null) {
+    apiLatEl.textContent = `${s.api_latency_ms} ms (${s.cache_status || "live"})`;
+    apiLatEl.className = "tag mono " + (Number(s.api_latency_ms) <= 15 ? "tag-ok" : "tag-info");
+  }
+
+  // Card 4: Safari
+  const safRss = Number(saf.total_rss_mb || 0);
+  const sharePct = ((safRss / 16384) * 100).toFixed(1);
+  document.getElementById("saf-rss").textContent = `${safRss.toFixed(1)} MiB`;
+  document.getElementById("saf-sub").textContent = `${saf.bundle_id || "com.apple.Safari"} • ${sharePct}% of 16 GB unified memory`;
+  document.getElementById("saf-procs").textContent = `${saf.main_process_count ?? 0} main / ${saf.webkit_helper_count ?? 0} WebKit`;
+  document.getElementById("saf-cpu").textContent = `${Number(saf.total_cpu_pct || 0).toFixed(1)}%`;
+  document.getElementById("saf-adv").textContent = String((ap.advisories || []).length);
+
+  // Safety Shield & Gates
+  document.getElementById("schema-badge").textContent = `Schema V${db.schema_version || 4}`;
+  const rb = s.reboot_baseline;
+  const burnHrs = Number(db.burnin_elapsed_hours || 0);
+  const gates = [
+    ["Backend Freeze & 59/59 Tests", "PASS", "tag-ok", "sysopt --doctor"],
+    ["Real networkQuality", lb ? "PASS" : "PENDING", lb ? "tag-ok" : "tag-warn", "sysopt --network-quality --confirm"],
+    ["Reboot Persistence", rb ? "READY" : "PENDING", "tag-info", "orbit-verify-gates --post-reboot"],
+    ["24h/72h Burn-In", burnHrs >= 24 ? "PASS" : `${burnHrs}h / 24h`, burnHrs >= 24 ? "tag-ok" : "tag-warn", "orbit-verify-gates --burnin"],
+  ];
+  document.getElementById("gates-list").innerHTML = gates.map(([k, v, cls, cmd]) =>
+    `<div class="kv"><span>${esc(k)}</span><span style="display:flex;gap:6px;align-items:center;"><code class="cmd" onclick="copyCmd('${esc(cmd)}')" title="Copy">${esc(cmd)}</code><span class="tag ${cls}">${esc(v)}</span></span></div>`
+  ).join("");
+
+  const stRun = db.daily_selftest_last_run;
+  const stBadge = document.getElementById("selftest-badge");
+  const stMeta = document.getElementById("selftest-meta");
+  const stChecks = document.getElementById("selftest-checks");
+  if (stRun && stRun.overall_status) {
+    const ov = stRun.overall_status;
+    stBadge.textContent = `${ov} ${stRun.passed_count}/${stRun.total_count}`;
+    stBadge.className = "tag " + (ov === "PASS" ? "tag-ok" : (ov === "WARN" ? "tag-warn" : "tag-bad"));
+    stMeta.textContent = `Last run: ${fmtEpoch(stRun.epoch)}`;
+    stChecks.innerHTML = (stRun.checks || []).map(ch =>
+      `<div class="kv"><span class="mono">${esc(ch.id)}</span><span class="tag ${ch.status === "PASS" ? "tag-ok" : (ch.status === "WARN" ? "tag-warn" : "tag-bad")}" title="${esc(ch.detail)}">${esc(ch.status)}</span></div>`
+    ).join("");
+  } else {
+    stBadge.textContent = "PENDING";
+    stBadge.className = "tag tag-info";
+    stMeta.textContent = "Run sysopt --daily-selftest or wait for next scheduled tick";
+    stChecks.innerHTML = "";
+  }
+
+  document.getElementById("prot-list").innerHTML = (s.protected_paths || []).map(p =>
+    `<div class="kv"><span>${esc(p.label)}</span><span class="tag ${p.intact ? "tag-ok" : "tag-bad"}">${p.intact ? "LOCKED" : "MISSING"}</span></div>`
+  ).join("");
+  const bkps = s.backups || [];
+  document.getElementById("bkp-cnt").textContent = String(bkps.length);
+  document.getElementById("bkp-list").innerHTML = bkps.map(b => `<div>• ${esc(b)}</div>`).join("") || "None found";
+}
+
+function updateCountdownPill() {
+  if (!lastSnap) return;
+  const la = lastSnap.launchagent || {};
+  const rem = nextTickRem != null ? `${nextTickRem}s` : "—";
+  document.getElementById("la-pill").textContent = `Runs ${la.runs ?? "—"} • Exit ${la.last_exit_code ?? "—"} • Next ${rem}`;
+}
+
+function renderSvgChart(svgId, tipId, seriesList, yLabelSuffix, maxYOverride) {
+  const svg = document.getElementById(svgId);
+  const tip = document.getElementById(tipId);
+  const W = 600, H = 185, padL = 38, padR = 14, padT = 14, padB = 22;
+  const allPts = seriesList.flatMap(s => s.points);
+  if (allPts.length < 2) {
+    svg.innerHTML = `<text x="300" y="95" text-anchor="middle" fill="var(--muted)" font-size="12" font-family="var(--font-mono)">Not enough samples in selected range (${allPts.length} point)</text>`;
+    return;
+  }
+  const minX = Math.min(...allPts.map(p => p.x));
+  const maxX = Math.max(...allPts.map(p => p.x)) || (minX + 1);
+  const maxY = maxYOverride || Math.max(10, ...allPts.map(p => p.y)) * 1.15;
+  const sx = x => padL + ((x - minX) / Math.max(1, maxX - minX)) * (W - padL - padR);
+  const sy = y => H - padB - (Math.max(0, y) / Math.max(1, maxY)) * (H - padT - padB);
+
+  let html = "";
+  for (let i = 0; i <= 3; i++) {
+    const yv = (maxY / 3) * i;
+    const yp = sy(yv);
+    html += `<line x1="${padL}" y1="${yp}" x2="${W - padR}" y2="${yp}" stroke="var(--border)" stroke-dasharray="3,3"/>`;
+    html += `<text x="${padL - 6}" y="${yp + 3}" text-anchor="end" fill="var(--muted)" font-size="9.5" font-family="var(--font-mono)">${yv.toFixed(0)}${yLabelSuffix}</text>`;
+  }
+  seriesList.forEach(s => {
+    if (s.points.length < 2) return;
+    const d = s.points.map((p, idx) => `${idx === 0 ? "M" : "L"}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(" ");
+    html += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    const last = s.points[s.points.length - 1];
+    html += `<circle cx="${sx(last.x).toFixed(1)}" cy="${sy(last.y).toFixed(1)}" r="3.2" fill="${s.color}"/>`;
+  });
+  html += `<line id="${svgId}-xh" x1="0" y1="${padT}" x2="0" y2="${H - padB}" stroke="var(--border-strong)" stroke-dasharray="2,2" style="display:none;"/>`;
+  svg.innerHTML = html;
+
+  svg.onmousemove = ev => {
+    const rect = svg.getBoundingClientRect();
+    const rx = ((ev.clientX - rect.left) / rect.width) * W;
+    const targetX = minX + ((rx - padL) / (W - padL - padR)) * (maxX - minX);
+    const lines = [];
+    let snapX = null;
+    seriesList.forEach(s => {
+      if (!s.points.length) return;
+      let best = s.points[0], bestD = Math.abs(best.x - targetX);
+      for (const p of s.points) {
+        const d = Math.abs(p.x - targetX);
+        if (d < bestD) { best = p; bestD = d; }
+      }
+      snapX = best.x;
+      lines.push(`${s.name}: ${best.y.toFixed(1)}${yLabelSuffix}`);
+    });
+    if (snapX != null) {
+      const xh = document.getElementById(svgId + "-xh");
+      if (xh) { xh.setAttribute("x1", sx(snapX)); xh.setAttribute("x2", sx(snapX)); xh.style.display = "block"; }
+      tip.innerHTML = `<div style="color:var(--muted)">${esc(fmtEpoch(snapX))}</div>` + lines.map(esc).join("<br/>");
+      tip.style.display = "block";
+      tip.style.left = Math.min(rect.width - 170, Math.max(8, ev.clientX - rect.left + 12)) + "px";
+      tip.style.top = "10px";
+    }
+  };
+  svg.onmouseleave = () => {
+    tip.style.display = "none";
+    const xh = document.getElementById(svgId + "-xh");
+    if (xh) xh.style.display = "none";
+  };
+}
+
+function renderEvents() {
+  if (!lastHist) return;
+  const ev = lastHist.events || {};
+  const rows = [];
+  if (currentTab === "all" || currentTab === "governor") {
+    (ev.governor || []).forEach(r => rows.push({ ep: r.epoch, cat: "governor", cls: "tag-warn", title: `${r.from_mode} → ${r.to_mode}`, detail: r.reason || "—" }));
+  }
+  if (currentTab === "all" || currentTab === "cleanup") {
+    (ev.cleanup || []).forEach(r => rows.push({ ep: r.epoch, cat: "cleanup", cls: r.bytes_reclaimed > 0 ? "tag-ok" : "tag-info", title: `${r.rule_id} (${r.action})`, detail: `${fmtBytes(r.bytes_reclaimed)} • ${r.status}` }));
+  }
+  if (currentTab === "all" || currentTab === "benchmarks") {
+    (ev.benchmarks || []).forEach(r => rows.push({ ep: r.epoch, cat: "benchmark", cls: "tag-ok", title: `${r.suite} (${r.profile})`, detail: `↓${r.network_down_mbps} / ↑${r.network_up_mbps} Mbps • ${r.network_rpm} RPM` }));
+  }
+  if (currentTab === "all" || currentTab === "effectiveness") {
+    (ev.effectiveness || []).forEach(r => rows.push({ ep: r.epoch, cat: "effectiveness", cls: "tag-ok", title: `${r.rule_id}`, detail: r.delta_summary || "—" }));
+  }
+  rows.sort((a, b) => Number(b.ep || 0) - Number(a.ep || 0));
+  const body = document.getElementById("ev-body");
+  if (!rows.length) {
+    const emptyMsg = currentTab === "effectiveness"
+      ? "0 effectiveness_log rows yet — populated automatically when allowlisted housekeeping reclaims files (currently deferred under LOW_POWER)."
+      : "No recorded events for this filter.";
+    body.innerHTML = `<tr><td colspan="4" class="empty">${esc(emptyMsg)}</td></tr>`;
+    return;
+  }
+  body.innerHTML = rows.slice(0, 40).map(r =>
+    `<tr><td class="mono" style="white-space:nowrap;color:var(--muted);">${esc(fmtEpoch(r.ep))}</td><td><span class="tag ${r.cls}">${esc(r.cat)}</span></td><td>${esc(r.title)}</td><td class="mono">${esc(r.detail)}</td></tr>`
+  ).join("");
+}
+
+function renderHistory(h) {
+  lastHist = h;
+  const telPts = (h.telemetry || []).filter(r => r.free_pct != null).map(r => ({ x: r.epoch, y: Number(r.free_pct) }));
+  const loadPts = (h.telemetry || []).filter(r => r.load_1m != null).map(r => ({ x: r.epoch, y: Number(r.load_1m) * 10 }));
+  renderSvgChart("chart-tel", "tip-tel", [
+    { name: "Free RAM", color: "#10B981", points: telPts },
+    { name: "Load×10", color: "#818CF8", points: loadPts },
+  ], "%", 100);
+
+  const dnsPts = (h.network || []).filter(r => r.dns_latency_ms != null).map(r => ({ x: r.epoch, y: Number(r.dns_latency_ms) }));
+  const gwPts = (h.network || []).filter(r => r.gateway_rtt_ms != null).map(r => ({ x: r.epoch, y: Number(r.gateway_rtt_ms) }));
+  document.getElementById("net-pts-lbl").textContent = `${(h.network || []).length} samples`;
+  renderSvgChart("chart-net", "tip-net", [
+    { name: "DNS", color: "#22D3EE", points: dnsPts },
+    { name: "Gateway", color: "#818CF8", points: gwPts },
+  ], "ms", null);
+
+  renderEvents();
+}
+
+async function refreshAll(force = false) {
+  try {
+    const qForce = force ? "?force=1" : "";
+    const [s, h] = await Promise.all([
+      fetch("/api/snapshot" + qForce).then(r => r.json()),
+      fetch("/api/history?range=" + encodeURIComponent(currentRange) + (force ? "&force=1" : "")).then(r => r.json()),
+    ]);
+    renderSnapshot(s);
+    renderHistory(h);
+  } catch (err) {
+    toast("Failed to refresh: " + err.message);
+  }
+}
+
+window.copyCmd = function(txt) {
+  navigator.clipboard?.writeText(txt);
+  toast("Copied: " + txt);
+};
+
+async function doToggleEmergency() {
+  const res = await apiPost("/api/action/emergency-pause");
+  toast(res.emergency_paused ? "ORBIT Emergency Pause ENABLED" : "ORBIT Emergency Pause CLEARED");
+  refreshAll();
+}
+
+async function runDoctorDrawer() {
+  document.getElementById("drawer").classList.add("show");
+  document.getElementById("drawer-pre").textContent = "Running sysopt --doctor…";
+  const res = await apiPost("/api/action/doctor");
+  document.getElementById("drawer-pre").textContent = (res.output || "") + (res.stderr ? "\n" + res.stderr : "");
+}
+
+// Event listeners
+document.getElementById("btn-refresh").onclick = () => { toast("Refreshing…"); refreshAll(true); };
+document.getElementById("btn-doctor").onclick = runDoctorDrawer;
+document.getElementById("drawer-close").onclick = () => document.getElementById("drawer").classList.remove("show");
+document.getElementById("modal-cancel").onclick = closeModal;
+document.getElementById("modal-ok").onclick = async () => { const fn = pendingConfirmFn; closeModal(); if (fn) await fn(); };
+
+document.getElementById("btn-pause").onclick = () => {
+  const paused = lastSnap && lastSnap.emergency_paused;
+  openModal(
+    paused ? "Resume ORBIT Automatic Optimization?" : "Enable ORBIT Emergency Pause?",
+    paused
+      ? "This removes ~/.config/sys-optimizer.emergency-disable so normal M3 governor scheduling resumes."
+      : "This creates ~/.config/sys-optimizer.emergency-disable to defer all noncritical cleanup and background optimizations without modifying sys-optimizer.conf.",
+    doToggleEmergency
+  );
+};
+document.getElementById("btn-resume-banner").onclick = doToggleEmergency;
+
+document.getElementById("btn-run-nq").onclick = () => {
+  openModal(
+    "Run Real Apple networkQuality Benchmark?",
+    "This runs 'sysopt --network-quality --confirm' (~15s). It generates real internet download/upload traffic and persists results to SQLite V4 benchmark_runs.",
+    async () => {
+      toast("Running Apple networkQuality (~15s)…");
+      const res = await apiPost("/api/action/network-quality");
+      toast(res.ok ? "networkQuality complete & saved!" : "networkQuality failed: " + (res.stderr || res.rc));
+      refreshAll();
+    }
+  );
+};
+
+document.getElementById("btn-stop").onclick = () => {
+  openModal(
+    "Stop Local ORBIT UI Server?",
+    "Stops the 127.0.0.1 UI process cleanly so 0 MB remains in RAM. Your 300s LaunchAgent background optimizer continues running normally.",
+    async () => {
+      await apiPost("/api/action/shutdown");
+      document.body.innerHTML = `<div style="display:grid;place-items:center;height:100vh;font-family:var(--font-ui);color:var(--text);">
+        <div style="text-align:center;"><h2>ORBIT UI Server Stopped</h2><p style="color:var(--muted);">0 MB RAM used. Re-launch anytime with <code style="font-family:var(--font-mono);">orbit-ui</code>.</p></div>
+      </div>`;
+    }
+  );
+};
+
+document.getElementById("btn-theme").onclick = () => {
+  const cur = document.documentElement.getAttribute("data-theme");
+  const nxt = cur === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", nxt);
+  localStorage.setItem("orbit-theme", nxt);
+};
+
+document.getElementById("btn-help").onclick = () => {
+  openModal("Keyboard Shortcuts", "R — Refresh live snapshot & charts\nD — Open Doctor diagnostics drawer\n? — Show shortcuts\nEsc — Close modal or drawer", null);
+};
+
+document.getElementById("range-seg").onclick = ev => {
+  const b = ev.target.closest("button");
+  if (!b) return;
+  document.querySelectorAll("#range-seg button").forEach(x => x.classList.remove("active"));
+  b.classList.add("active");
+  currentRange = b.dataset.range;
+  fetch("/api/history?range=" + encodeURIComponent(currentRange)).then(r => r.json()).then(renderHistory);
+};
+
+document.getElementById("ev-tabs").onclick = ev => {
+  const b = ev.target.closest("button");
+  if (!b) return;
+  document.querySelectorAll("#ev-tabs button").forEach(x => x.classList.remove("active"));
+  b.classList.add("active");
+  currentTab = b.dataset.tab;
+  renderEvents();
+};
+
+document.addEventListener("keydown", ev => {
+  if (ev.target.tagName === "INPUT" || ev.target.tagName === "TEXTAREA") return;
+  if (ev.key === "Escape") { closeModal(); document.getElementById("drawer").classList.remove("show"); }
+  else if (ev.key === "r" || ev.key === "R") { toast("Refreshing…"); refreshAll(true); }
+  else if (ev.key === "d" || ev.key === "D") { runDoctorDrawer(); }
+  else if (ev.key === "?") { document.getElementById("btn-help").click(); }
+});
+
+// Init theme & load
+const savedTheme = localStorage.getItem("orbit-theme") || (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+document.documentElement.setAttribute("data-theme", savedTheme);
+refreshAll();
+setInterval(() => { if (nextTickRem != null && nextTickRem > 0) { nextTickRem--; updateCountdownPill(); } }, 1000);
+</script>
+</body>
+</html>

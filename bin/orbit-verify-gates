@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""ORBIT 2.0 Release Gate Verification CLI (Reboot Persistence & 24h/72h Burn-In)."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+HOME = os.path.expanduser("~")
+DB_PATH = os.path.join(HOME, ".local", "share", "sys-optimizer", "history.db")
+PLIST_PATH = os.path.join(HOME, "Library", "LaunchAgents", "com.user.sys-optimizer.plist")
+SYSOPT_BIN = os.path.join(HOME, ".local", "bin", "sysopt")
+UI_DIR = os.path.join(HOME, ".local", "share", "orbit-ui")
+BASELINE_FILE = os.path.join(UI_DIR, "reboot_baseline.json")
+
+PROTECTED_PATHS = (
+    os.path.join(HOME, ".colima"),
+    os.path.join(HOME, ".local", "pgdata"),
+    os.path.join(HOME, "Applications", "Postgres.app"),
+    os.path.join(HOME, "Library", "Caches", "ms-playwright"),
+    os.path.join(HOME, "Library", "Safari"),
+)
+
+
+def _run(cmd: List[str], timeout: float = 10.0) -> Tuple[int, str, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def _sha256_file(path: str) -> Optional[str]:
+    if not os.path.isfile(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for ch in iter(lambda: f.read(65536), b""):
+            h.update(ch)
+    return h.hexdigest()
+
+
+def open_ro_db(db_path: str = DB_PATH) -> sqlite3.Connection:
+    uri = f"file:{urllib.request.pathname2url(os.path.abspath(db_path))}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+def get_launchctl_status() -> Dict[str, Any]:
+    uid = os.getuid()
+    rc, out, err = _run(["launchctl", "print", f"gui/{uid}/com.user.sys-optimizer"], timeout=5.0)
+    runs = None
+    last_exit = None
+    state = "unknown"
+    interval = None
+    if rc == 0 and out:
+        m = re.search(r"runs\s*=\s*(\d+)", out)
+        if m:
+            runs = int(m.group(1))
+        m = re.search(r"last exit code\s*=\s*(-?\d+)", out)
+        if m:
+            last_exit = int(m.group(1))
+        m = re.search(r"^\s*state\s*=\s*(.+)$", out, re.MULTILINE)
+        if m:
+            state = m.group(1).strip()
+        m = re.search(r"run interval\s*=\s*(\d+)", out)
+        if m:
+            interval = int(m.group(1))
+
+    rc_d, out_d, _ = _run(["launchctl", "print-disabled", f"gui/{uid}"], timeout=5.0)
+    disabled_line = ""
+    is_disabled = False
+    if rc_d == 0 and out_d:
+        for ln in out_d.splitlines():
+            if "com.user.sys-optimizer" in ln:
+                disabled_line = ln.strip()
+                if "=> disabled" in ln or "=> true" in ln:
+                    is_disabled = True
+                break
+
+    return {
+        "loaded": rc == 0,
+        "state": state,
+        "runs": runs,
+        "last_exit_code": last_exit,
+        "run_interval": interval,
+        "disabled": is_disabled,
+        "disabled_entry": disabled_line or "(not listed / enabled)",
+        "error": err.strip() if rc != 0 else None,
+    }
+
+
+def get_boot_epoch() -> Optional[int]:
+    rc, out, _ = _run(["sysctl", "-n", "kern.boottime"], timeout=5.0)
+    if rc == 0 and out:
+        m = re.search(r"sec\s*=\s*(\d+)", out)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def check_protected_paths() -> Dict[str, bool]:
+    return {p: os.path.exists(p) for p in PROTECTED_PATHS}
+
+
+def cmd_pre_reboot(baseline_path: str = BASELINE_FILE, db_path: str = DB_PATH) -> int:
+    os.makedirs(os.path.dirname(os.path.abspath(baseline_path)), exist_ok=True)
+    now = int(time.time())
+    conn = open_ro_db(db_path)
+    try:
+        tel_cnt = int(conn.execute("SELECT COUNT(*) FROM telemetry_samples").fetchone()[0])
+    finally:
+        conn.close()
+
+    lc = get_launchctl_status()
+    plist_sha = _sha256_file(PLIST_PATH)
+    boot_ep = get_boot_epoch()
+    payload = {
+        "created_epoch": now,
+        "created_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "boot_epoch_at_baseline": boot_ep,
+        "telemetry_samples": tel_cnt,
+        "launchctl_runs": lc["runs"],
+        "last_exit_code": lc["last_exit_code"],
+        "plist_path": PLIST_PATH,
+        "plist_sha256": plist_sha,
+        "disabled": lc["disabled"],
+        "disabled_entry": lc["disabled_entry"],
+    }
+    tmp = baseline_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    os.replace(tmp, baseline_path)
+
+    print("=== ORBIT 2.0 Pre-Reboot Baseline Saved ===")
+    print(f"Baseline file     : {baseline_path}")
+    print(f"Timestamp (UTC)   : {payload['created_iso']} (epoch={now})")
+    print(f"telemetry_samples : {tel_cnt}")
+    print(f"LaunchAgent runs  : {lc['runs']} (last_exit={lc['last_exit_code']}, disabled={lc['disabled']})")
+    print(f"Plist SHA-256     : {plist_sha}")
+    print("\nNext steps:")
+    print("  1. Restart your Mac normally (Apple Menu -> Restart).")
+    print("  2. Log back in, wait ~6 minutes for RunAtLoad + 1st natural 300s tick.")
+    print("  3. Run: orbit-verify-gates --post-reboot")
+    return 0
+
+
+def cmd_post_reboot(baseline_path: str = BASELINE_FILE, db_path: str = DB_PATH) -> int:
+    if not os.path.isfile(baseline_path):
+        print(f"FAIL: Baseline not found at {baseline_path}. Run 'orbit-verify-gates --pre-reboot' first.")
+        return 1
+
+    with open(baseline_path, "r", encoding="utf-8") as f:
+        base = json.load(f)
+
+    now = int(time.time())
+    boot_ep = get_boot_epoch()
+    base_ep = int(base.get("created_epoch") or 0)
+    lc = get_launchctl_status()
+    prot = check_protected_paths()
+
+    conn = open_ro_db(db_path)
+    try:
+        integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        fk_ok = len(conn.execute("PRAGMA foreign_key_check").fetchall()) == 0
+        schema_ver = conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0]
+        tel_cnt = int(conn.execute("SELECT COUNT(*) FROM telemetry_samples").fetchone()[0])
+    finally:
+        conn.close()
+
+    rc_g, out_g, _ = _run([SYSOPT_BIN, "--governor", "--json"], timeout=15.0)
+    gov_ok = False
+    gov_state = "unknown"
+    if rc_g == 0 and out_g:
+        try:
+            gd = json.loads(out_g).get("governor_m3") or {}
+            gov_ok = bool(gd.get("enabled"))
+            gov_state = str(gd.get("state") or "unknown")
+        except ValueError:
+            pass
+
+    checks: List[Tuple[str, str, str]] = []
+    rebooted = boot_ep is not None and boot_ep > base_ep
+    checks.append(("Actual Mac reboot detected", "PASS" if rebooted else "FAIL", f"boot_epoch={boot_ep} vs baseline={base_ep}"))
+
+    run_at_load = bool(lc["loaded"] and (lc["runs"] or 0) >= 1 and lc["last_exit_code"] == 0)
+    checks.append(("LaunchAgent RunAtLoad", "PASS" if run_at_load else "FAIL", f"runs={lc['runs']}, last_exit={lc['last_exit_code']}"))
+
+    since_boot = max(0, now - (boot_ep or now))
+    tel_delta = tel_cnt - int(base.get("telemetry_samples") or 0)
+    tick_ok = (lc["runs"] or 0) >= 2 and tel_delta >= 2
+    if not rebooted:
+        checks.append(("Natural 300s post-boot tick", "FAIL", "Mac has not rebooted since baseline"))
+    elif tick_ok:
+        checks.append(("Natural 300s post-boot tick", "PASS", f"runs={lc['runs']}, telemetry_delta=+{tel_delta}"))
+    elif since_boot < 360:
+        rem = 360 - since_boot
+        checks.append(("Natural 300s post-boot tick", "WAIT", f"only {since_boot}s since boot; re-check in {rem}s"))
+    else:
+        checks.append(("Natural 300s post-boot tick", "FAIL", f"runs={lc['runs']}, telemetry_delta=+{tel_delta} after {since_boot}s"))
+
+    db_ok = integrity == "ok" and fk_ok and str(schema_ver) == "4"
+    checks.append(("SQLite V4 integrity", "PASS" if db_ok else "FAIL", f"integrity={integrity}, fk_ok={fk_ok}, schema={schema_ver}"))
+    prot_ok = all(prot.values())
+    checks.append(("Protected paths intact", "PASS" if prot_ok else "FAIL", f"{sum(prot.values())}/{len(prot)} present"))
+    checks.append(("Governor CLI healthy", "PASS" if gov_ok else "FAIL", f"state={gov_state}"))
+
+    statuses = {s for _, s, _ in checks}
+    overall = "FAIL" if "FAIL" in statuses else ("WAIT" if "WAIT" in statuses else "PASS")
+    print(f"=== ORBIT 2.0 Post-Reboot Verification: {overall} ===")
+    for name, st, detail in checks:
+        print(f"  [{st:<4}] {name:<30} {detail}")
+    return 0 if overall == "PASS" else (2 if overall == "WAIT" else 1)
+
+
+def cmd_burnin(db_path: str = DB_PATH) -> int:
+    lc = get_launchctl_status()
+    prot = check_protected_paths()
+    conn = open_ro_db(db_path)
+    try:
+        integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        fk_ok = len(conn.execute("PRAGMA foreign_key_check").fetchall()) == 0
+        schema_ver = conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0]
+        row = conn.execute("SELECT COUNT(*), MIN(epoch), MAX(epoch) FROM telemetry_samples").fetchone()
+        cnt, min_ep, max_ep = int(row[0]), row[1], row[2]
+        cb_row = conn.execute("SELECT payload_json FROM kv_cache WHERE key='orbit_m6_circuit_breaker'").fetchone()
+    finally:
+        conn.close()
+
+    elapsed_hrs = round(max(0, (int(max_ep) - int(min_ep))) / 3600.0, 2) if (min_ep and max_ep) else 0.0
+    cb_open = False
+    now = int(time.time())
+    if cb_row and cb_row[0]:
+        try:
+            cb_data = json.loads(cb_row[0])
+            for v in (cb_data.values() if isinstance(cb_data, dict) else []):
+                if isinstance(v, dict) and now < int(v.get("open_until") or 0):
+                    cb_open = True
+        except ValueError:
+            pass
+
+    rc_g, out_g, _ = _run([SYSOPT_BIN, "--governor", "--json"], timeout=15.0)
+    rss_mb = None
+    budget_mb = 128.0
+    if rc_g == 0 and out_g:
+        try:
+            b = (json.loads(out_g).get("governor_m3") or {}).get("self_resource_budget") or {}
+            rss_mb = b.get("self_rss_mb")
+            budget_mb = float(b.get("budget_mb") or 128.0)
+        except ValueError:
+            pass
+
+    healthy = (
+        integrity == "ok"
+        and fk_ok
+        and str(schema_ver) == "4"
+        and lc["loaded"]
+        and lc["last_exit_code"] == 0
+        and not cb_open
+        and all(prot.values())
+        and (rss_mb is None or float(rss_mb) <= budget_mb)
+    )
+    if not healthy:
+        verdict = "FAIL"
+    elif elapsed_hrs >= 24.0:
+        verdict = "PASS"
+    else:
+        verdict = "IN_PROGRESS"
+
+    print(f"=== ORBIT 2.0 24h/72h Burn-In Check: {verdict} ===")
+    print(f"  Elapsed observation : {elapsed_hrs} hours ({cnt} telemetry_samples; target >= 24.0h / 72.0h)")
+    print(f"  LaunchAgent         : loaded={lc['loaded']}, runs={lc['runs']}, last_exit={lc['last_exit_code']}")
+    print(f"  Circuit Breaker     : {'OPEN' if cb_open else 'CLOSED'}")
+    print(f"  ORBIT Self RSS      : {rss_mb} MiB / {budget_mb} MiB budget")
+    print(f"  SQLite V4           : integrity={integrity}, fk_ok={fk_ok}, schema={schema_ver}")
+    print(f"  Protected Paths     : {sum(prot.values())}/{len(prot)} intact")
+    return 0 if verdict == "PASS" else (2 if verdict == "IN_PROGRESS" else 1)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ORBIT 2.0 Release Gate Verification CLI")
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--pre-reboot", action="store_true", help="Capture pre-reboot baseline JSON")
+    g.add_argument("--post-reboot", action="store_true", help="Verify actual Mac reboot & LaunchAgent persistence")
+    g.add_argument("--burnin", action="store_true", help="Evaluate 24h/72h stability burn-in")
+    args = ap.parse_args()
+    if args.pre_reboot:
+        return cmd_pre_reboot()
+    if args.post_reboot:
+        return cmd_post_reboot()
+    return cmd_burnin()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

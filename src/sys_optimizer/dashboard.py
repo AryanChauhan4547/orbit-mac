@@ -1,0 +1,2212 @@
+"""Dark-mode ANSI TUI, 18-section self-contained offline HTML GUI, and local 127.0.0.1 HTTP server."""
+
+import html
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
+
+from sys_optimizer.core import (
+    DASHBOARD_HTML,
+    atomic_write_text,
+    format_bytes,
+    is_launched_by_launchd,
+)
+
+
+def _use_color() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    return sys.stdout.isatty()
+
+
+def _c(code: str, text: str, enabled: bool) -> str:
+    if not enabled:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def _bar(pct: Optional[float], width: int = 18, color_enabled: bool = True) -> str:
+    if pct is None:
+        return "[" + ("." * width) + "]"
+    clamped = max(0.0, min(100.0, float(pct)))
+    filled = int(round((clamped / 100.0) * width))
+    bar_str = ("#" * filled) + ("-" * (width - filled))
+    if not color_enabled:
+        return f"[{bar_str}]"
+    if clamped >= 85:
+        code = "31"
+    elif clamped >= 65:
+        code = "33"
+    else:
+        code = "32"
+    return "[" + _c(code, "#" * filled, True) + _c("90", "-" * (width - filled), True) + "]"
+
+
+def _score_color(score: float) -> str:
+    if score >= 90:
+        return "32;1"
+    if score >= 75:
+        return "36;1"
+    if score >= 55:
+        return "33;1"
+    return "31;1"
+
+
+def render_tui(snapshot: Dict[str, Any], width: Optional[int] = None) -> str:
+    """Render responsive dark-mode ANSI terminal dashboard (100% read-only)."""
+    col_on = _use_color()
+    term_w = width or shutil.get_terminal_size((108, 36)).columns
+    w = max(72, min(132, term_w))
+    sep = "-" * w
+
+    tel = snapshot["telemetry"]
+    mem = tel["memory"]
+    cpu = tel["cpu"]
+    cpu_use = snapshot.get("cpu_usage", {})
+    disk = tel["disk"]
+    disk_io = tel.get("disk_io", {})
+    pwr = tel["power"]
+    sysload = tel["sysload"]
+    hs = snapshot["health_score"]
+    sto = snapshot["storage"]
+    pdet = snapshot["battery_detail"]
+    sec = snapshot["security"]
+    srv = snapshot["services"]
+    procs = snapshot["processes"]
+    preds = snapshot["predictions"]
+    forecast = snapshot.get("forecast") or {}
+    recs = snapshot["recommendations"]
+    logs = snapshot.get("recent_logs", [])
+    net = snapshot.get("network") or {}
+    dev = snapshot.get("developer") or {}
+    twin = snapshot.get("twin") or {}
+    gov = snapshot.get("governor") or {}
+    alerts = snapshot.get("alerts") or []
+    approvals = snapshot.get("approvals") or []
+    inc = snapshot.get("incidents") or {}
+    bkp = snapshot.get("backups") or {}
+
+    lines: List[str] = []
+    ver = snapshot.get("version", "3.0.0")
+    title = f" ORBIT v{ver} // MAC INTELLIGENCE & SELF-HEALING COMMAND CENTER "
+    score_badge = f"HEALTH {hs['total']}/100 ({hs['grade']})"
+    lines.append(_c("1;36", "=" * w, col_on))
+    pad = max(1, w - len(title) - len(score_badge))
+    lines.append(
+        _c("1;37;44", title, col_on)
+        + (" " * pad)
+        + _c(_score_color(hs["total"]), score_badge, col_on)
+    )
+    prof_name = gov.get("active_profile") or pdet.get("adaptive_profile", {}).get("profile", "balanced")
+    open_alerts = sum(1 for a in alerts if a.get("status") == "open")
+    pend_app = sum(1 for a in approvals if a.get("status") == "pending")
+    lines.append(
+        f"Host Time: {tel['timestamp']}  |  Profile: {prof_name}  |  Uptime: {tel['uptime_seconds'] // 3600}h {(tel['uptime_seconds'] % 3600) // 60}m  |  Alerts: {open_alerts} open  |  Approvals: {pend_app} pending"
+    )
+    lines.append(_c("90", sep, col_on))
+
+    # Health breakdown row
+    cats = hs["categories"]
+    cat_line = "  ".join(
+        [
+            f"Resources {cats['resources']['score']}/{cats['resources']['max']}",
+            f"Storage {cats['storage']['score']}/{cats['storage']['max']}",
+            f"Battery/Therm {cats['battery_thermal']['score']}/{cats['battery_thermal']['max']}",
+            f"Security {cats['security']['score']}/{cats['security']['max']}",
+            f"Services {cats['services_dev']['score']}/{cats['services_dev']['max']}",
+        ]
+    )
+    lines.append(_c("1;37", "HEALTH BREAKDOWN: ", col_on) + cat_line)
+    lines.append(_c("90", sep, col_on))
+
+    # CPU, Memory & Disk I/O
+    busy_pct = cpu_use.get("busy_pct")
+    ram_used_pct = max(0, 100 - mem["free_pct"]) if mem["free_pct"] >= 0 else None
+    vm_b = mem.get("vm_stat", {}).get("bytes", {})
+    lines.append(
+        _c("1;33", "RESOURCES & DISK I/O", col_on)
+        + f"   Cores: {cpu['hw_ncpu']} ({cpu['p_cores']}P+{cpu['e_cores']}E)  Load: {cpu['load_1m']:.2f} / {cpu['load_5m']:.2f} / {cpu['load_15m']:.2f}"
+    )
+    cpu_str = (
+        f"{busy_pct:5.1f}% busy (user {cpu_use['user_pct']:.1f}%, sys {cpu_use['sys_pct']:.1f}%)"
+        if busy_pct is not None
+        else "sampling..."
+    )
+    lines.append(f"  CPU Usage : {_bar(busy_pct, 18, col_on)}  {cpu_str}")
+    lines.append(
+        f"  Memory    : {_bar(ram_used_pct, 18, col_on)}  {mem['free_pct']}% free of {mem['total_gib']} GiB | Pressure: {mem['vm_pressure_label']} | Swap: {mem['swap_used']}/{mem['swap_total']}"
+    )
+    lines.append(
+        f"  VM Pages  : Active {format_bytes(vm_b.get('active', 0))} | Wired {format_bytes(vm_b.get('wired', 0))} | Compressed {format_bytes(vm_b.get('compressor_occupied', 0))} | Purgeable {format_bytes(vm_b.get('purgeable', 0))}"
+    )
+    if disk_io.get("available"):
+        dio_d = disk_io.get("delta") or {}
+        if disk_io.get("delta_available"):
+            dio_s = (
+                f"R {format_bytes(dio_d.get('read_bytes_per_sec', 0))}/s ({dio_d.get('read_iops', 0)} IOPS) | "
+                f"W {format_bytes(dio_d.get('write_bytes_per_sec', 0))}/s ({dio_d.get('write_iops', 0)} IOPS) | errs={disk_io.get('total_errors', 0)}"
+            )
+        else:
+            dio_s = (
+                f"Cumul R={format_bytes(disk_io.get('read_bytes', 0))} W={format_bytes(disk_io.get('write_bytes', 0))} | "
+                f"avg_lat R={disk_io.get('avg_read_latency_ms', 0)}ms W={disk_io.get('avg_write_latency_ms', 0)}ms | errs={disk_io.get('total_errors', 0)}"
+            )
+        lines.append(f"  Disk I/O  : {dio_s}")
+
+    # Storage & Power
+    lines.append(_c("90", sep, col_on))
+    lines.append(_c("1;33", "STORAGE & BATTERY / THERMAL", col_on))
+    lines.append(
+        f"  APFS Data : {_bar(disk['capacity_pct'], 18, col_on)}  {disk['avail_gib']} GiB free ({disk['capacity_pct']}% used on {disk['mount']})"
+    )
+    lines.append(
+        f"  Caches    : Reclaimable {sto['total_reclaimable_human']} (npm={format_bytes(sto['caches_kb']['npm_cacache']*1024)}, .cache={format_bytes(sto['caches_kb']['dot_cache']*1024)}, TCC skipped={sto['tcc_denied_count']})"
+    )
+    batt_w = pdet.get("power_watts")
+    watt_str = f"{batt_w:+.2f}W" if batt_w is not None else "n/a"
+    lines.append(
+        f"  Battery   : {pwr['batt_log_tag']} ({pwr['battery_state']}) | Health: {pdet.get('effective_health_pct')}% ({pdet.get('health_status')}) | Cycles: {pdet.get('cycle_count')} | Draw: {watt_str}"
+    )
+    lines.append(
+        f"  Thermal   : sysload={sysload['thermal']} (combined={sysload['combined']}) | NSProcessInfo={sysload['thermal_state_label']} | LPM={pwr['low_power_mode']}"
+    )
+
+    # Services, Network, Security & Developer/Twin/Alerts Overview
+    lines.append(_c("90", sep, col_on))
+    la = srv["launch_agent"]
+    colima = srv["colima"]
+    pg = srv["postgres"]
+    post = sec["posture"]
+    lines.append(_c("1;33", "SERVICES, NETWORK, SECURITY & TWIN", col_on))
+    lines.append(
+        f"  Services  : LaunchAgent={la['loaded']} (runs={la['runs']}, exit={la['last_exit_code']}) | Postgres5432={'UP' if pg['healthy'] else 'DOWN'} | Colima={'UP' if colima['running'] else 'DOWN'}"
+    )
+    if net:
+        dr = net.get("default_route") or {}
+        fl = net.get("flows") or {}
+        lines.append(
+            f"  Network   : iface={net.get('primary_interface', 'n/a')} gw={dr.get('gateway', 'n/a')} | DNS={','.join((net.get('dns') or {}).get('primary_nameservers', [])[:2]) or 'n/a'} | ext_flows={fl.get('external_flow_count', 0)} | errs={net.get('total_interface_errors', 0)}"
+        )
+    lines.append(
+        f"  Security  : SIP={'ON' if post['sip_enabled'] else 'OFF'} GK={'ON' if post['gatekeeper_enabled'] else 'OFF'} FW={'ON' if post['firewall_enabled'] else 'OFF'} FV={'ON' if post['filevault_enabled'] else 'OFF'} | Listeners={sec['network']['total_listeners']} (wildcard={sec['network']['wildcard_count']}) | Drift={sec['integrity']['drift_count']}"
+    )
+    dev_tools_ok = sum(1 for t in (dev.get("tools") or []) if t.get("present")) if dev else None
+    dev_txt = f"{dev_tools_ok}/{len(dev.get('tools', []))} tools" if dev_tools_ok is not None else "run --developer"
+    twin_txt = (
+        f"ready={twin.get('ready')} ({twin.get('sample_count', 0)} samples, {len([d for d in twin.get('deviations', []) if d.get('status') != 'within_normal'])} dev)"
+        if twin
+        else "n/a"
+    )
+    bkp_txt = (
+        f"cfg={bkp.get('config_backups', {}).get('count', 0)} (recoverable={bkp.get('recoverable')}), TM={'yes' if bkp.get('time_machine', {}).get('destinations_configured') else 'no-dest'}"
+        if bkp
+        else "n/a"
+    )
+    lines.append(
+        f"  ORBIT Ops : Dev={dev_txt} | Twin={twin_txt} | Backups={bkp_txt} | Reports={inc.get('total_reports', 0)}"
+    )
+
+    if alerts:
+        open_list = [a for a in alerts if a.get("status") == "open"]
+        if open_list:
+            lines.append(_c("1;31", f"  Open Alerts ({len(open_list)}): ", col_on) + "; ".join(a.get("title", "")[:46] for a in open_list[:2]))
+
+    # Top Coalitions
+    lines.append(_c("90", sep, col_on))
+    lines.append(_c("1;33", "TOP PROCESS COALITIONS (Mach phys_footprint)", col_on))
+    lines.append(f"  {'Coalition':<32} {'Cat':<12} {'Procs':>5} {'Footprint':>10} {'RSS':>10} {'CPU%':>6}")
+    for app in procs.get("top_coalitions", [])[:7]:
+        nm = str(app["name"])[:31]
+        lines.append(
+            f"  {nm:<32} {app['category']:<12} {app['procs']:>5} {app['phys_footprint_mb']:>8.1f}M {app['rss_mb']:>8.1f}M {app['cpu_pct']:>5.1f}%"
+        )
+
+    # Forecast & Cross-Resource Correlation Summary
+    lines.append(_c("90", sep, col_on))
+    pred_status = preds.get("status", "insufficient_data")
+    if pred_status == "ready":
+        dt = preds["disk_trend"]
+        lines.append(
+            f"Forecast ({preds['sample_count']} samples): Disk {dt.get('status')} ({dt.get('mib_per_day', 0)} MiB/day) | RSS leaks: {len(preds.get('rss_leaks', []))}"
+        )
+    else:
+        lines.append(
+            f"Forecast: collecting baseline ({preds.get('sample_count', 0)}/{preds.get('min_samples', 6)} samples over >= {preds.get('min_span_minutes', 25)}m)"
+        )
+    corr_pairs = (forecast.get("correlations") or {}).get("pairs") or []
+    if corr_pairs:
+        lines.append(_c("1;33", "CROSS-RESOURCE CORRELATIONS (correlation != causation)", col_on))
+        for cp in corr_pairs[:4]:
+            lines.append(f"  - {cp['title']}: {cp['finding'][: max(30, w - len(cp['title']) - 8)]}")
+
+    if recs:
+        lines.append(_c("1;33", "TOP RECOMMENDATIONS", col_on))
+        for r in recs[:4]:
+            lines.append(f"  [{r['priority'].upper():<6}] {r['title']} -> {r['command']}")
+    if logs:
+        lines.append(_c("90", sep, col_on))
+        lines.append(_c("1;33", "RECENT OPTIMIZER LOG", col_on))
+        for ln in logs[-3:]:
+            lines.append("  " + ln[: w - 2])
+    lines.append(_c("1;36", "=" * w, col_on))
+    return "\n".join(lines)
+
+
+def _safe_json_for_script(obj: Any) -> str:
+    raw = json.dumps(obj, separators=(",", ":"))
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+_HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ORBIT Command Center — sysopt v__VERSION__</title>
+<style>
+  :root {
+    --bg: #070b12;
+    --bg-elev: #0c1320;
+    --card: #111a2b;
+    --card-2: #162136;
+    --border: rgba(148, 163, 184, 0.16);
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-2: #818cf8;
+    --good: #34d399;
+    --warn: #fbbf24;
+    --bad: #fb7185;
+    --font: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    --mono: "SF Mono", ui-monospace, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at 10% 0%, rgba(56,189,248,0.10), transparent 36%),
+                radial-gradient(circle at 90% 10%, rgba(129,140,248,0.09), transparent 34%),
+                var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 13.5px;
+    line-height: 1.48;
+  }
+  .wrap { max-width: 1440px; margin: 0 auto; padding: 20px 24px 48px; }
+  header {
+    display: flex; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: space-between;
+    background: linear-gradient(135deg, rgba(17,26,43,0.92), rgba(12,19,32,0.90));
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 18px; padding: 16px 22px; margin-bottom: 20px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.28);
+  }
+  .brand h1 { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.02em; }
+  .brand .sub { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+  .hdr-right { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px;
+    border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    border: 1px solid var(--border); background: rgba(255,255,255,0.03);
+  }
+  .pill.good { color: var(--good); border-color: rgba(52,211,153,0.35); background: rgba(52,211,153,0.08); }
+  .pill.warn { color: var(--warn); border-color: rgba(251,191,36,0.35); background: rgba(251,191,36,0.08); }
+  .pill.bad  { color: var(--bad);  border-color: rgba(251,113,133,0.35); background: rgba(251,113,133,0.08); }
+  .pill.info { color: var(--accent); border-color: rgba(56,189,248,0.35); background: rgba(56,189,248,0.08); }
+  .btn {
+    background: rgba(56,189,248,0.12); color: var(--accent); border: 1px solid rgba(56,189,248,0.30);
+    border-radius: 10px; padding: 7px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    transition: background 0.15s ease;
+  }
+  .btn:hover { background: rgba(56,189,248,0.22); }
+  .btn.sm { padding: 4px 9px; font-size: 11px; border-radius: 7px; }
+  .btn.copied { color: var(--good); border-color: rgba(52,211,153,0.45); background: rgba(52,211,153,0.14); }
+  .shell { display: grid; grid-template-columns: 236px 1fr; gap: 20px; align-items: start; }
+  @media (max-width: 980px) { .shell { grid-template-columns: 1fr; } }
+  .sidebar {
+    background: rgba(17,26,43,0.85); border: 1px solid var(--border); border-radius: 16px;
+    padding: 14px; position: sticky; top: 16px;
+  }
+  @media (max-width: 980px) { .sidebar { position: static; } }
+  .nav-search {
+    width: 100%; padding: 8px 11px; border-radius: 10px; border: 1px solid var(--border);
+    background: rgba(7,11,18,0.8); color: var(--text); font-size: 12.5px; margin-bottom: 12px;
+  }
+  .nav-list { display: flex; flex-direction: column; gap: 3px; max-height: 75vh; overflow-y: auto; }
+  @media (max-width: 980px) { .nav-list { flex-direction: row; flex-wrap: wrap; max-height: none; } }
+  .nav-grp {
+    font-size: 10px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+    color: rgba(148,163,184,0.65); padding: 10px 8px 4px; user-select: none;
+  }
+  .nav-grp:first-child { padding-top: 2px; }
+  @media (max-width: 980px) { .nav-grp { display: none; } }
+  .tab {
+    display: flex; justify-content: space-between; align-items: center; text-align: left;
+    padding: 8px 11px; border-radius: 10px; border: 1px solid transparent;
+    background: transparent; color: var(--muted); font-weight: 500; font-size: 13px; cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+  .tab:hover { background: rgba(255,255,255,0.04); color: var(--text); }
+  .tab.active { background: rgba(56,189,248,0.14); color: #f8fafc; font-weight: 600; border-color: rgba(56,189,248,0.38); }
+  .tab .badge {
+    display: none;
+    font-family: var(--mono); font-size: 10.5px; padding: 1px 7px; border-radius: 999px;
+    background: rgba(255,255,255,0.05); color: rgba(148,163,184,0.85);
+  }
+  .tab .badge.hot { display: inline-block; background: rgba(251,113,133,0.18); color: var(--bad); }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(12, 1fr); }
+  .col-3 { grid-column: span 3; }
+  .col-4 { grid-column: span 4; }
+  .col-6 { grid-column: span 6; }
+  .col-8 { grid-column: span 8; }
+  .col-12 { grid-column: span 12; }
+  @media (max-width: 1180px) { .col-3, .col-4, .col-6, .col-8 { grid-column: span 12; } }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 15px 17px;
+    box-shadow: 0 10px 26px rgba(0,0,0,0.24);
+  }
+  .card h2 {
+    margin: 0 0 11px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .kpi-val { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .bar-track { width: 100%; height: 8px; background: rgba(255,255,255,0.06); border-radius: 999px; overflow: hidden; margin: 7px 0; }
+  .bar-fill { height: 100%; border-radius: 999px; transition: width 0.22s ease; }
+  .row-kv { display: flex; justify-content: space-between; gap: 10px; padding: 5.5px 0; border-bottom: 1px solid rgba(255,255,255,0.05); font-size: 12.5px; }
+  .row-kv:last-child { border-bottom: none; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid rgba(255,255,255,0.06); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+  th[data-sort] { cursor: pointer; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  .search-box, select.search-box {
+    width: 220px; max-width: 100%; padding: 5.5px 9px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 12px;
+  }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .rec-card {
+    background: var(--card-2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 11px 13px; margin-bottom: 9px;
+  }
+  .cli-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 7px; }
+  .code-cmd {
+    display: inline-block; padding: 3px 8px; border-radius: 6px;
+    background: rgba(0,0,0,0.40); border: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; color: var(--accent);
+  }
+  .chart-box { width: 100%; height: 145px; }
+  .note-banner {
+    padding: 8px 11px; border-radius: 8px; background: rgba(56,189,248,0.07);
+    border: 1px solid rgba(56,189,248,0.22); font-size: 12px; color: var(--text); margin-bottom: 10px;
+  }
+  .note-warn {
+    padding: 8px 11px; border-radius: 8px; background: rgba(251,191,36,0.08);
+    border: 1px solid rgba(251,191,36,0.28); font-size: 12px; color: var(--warn); margin-bottom: 10px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>ORBIT Mac Control Center</h1>
+      <div class="sub" id="hdr-meta">ORBIT v__VERSION__ &bull; loading snapshot...</div>
+    </div>
+    <div class="hdr-right">
+      <span class="pill" id="live-pill">Snapshot</span>
+      <span class="pill info" id="profile-pill">Mode: —</span>
+      <span class="pill" id="ro-pill" style="display:none;">Read-Only GUI</span>
+      <button class="btn" id="export-json-btn" type="button">Export JSON</button>
+      <button class="btn" id="export-md-btn" type="button">Export Report</button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <input class="nav-search" id="nav-filter" placeholder="Search sections...">
+      <nav class="nav-list" id="tabs">
+        <div class="nav-grp">Overview</div>
+        <button class="tab active" data-tab="overview"><span>Home Overview</span><span class="badge" id="bdg-overview">—</span></button>
+        <button class="tab" data-tab="resources"><span>CPU &amp; Memory</span><span class="badge" id="bdg-resources">—</span></button>
+        <button class="tab" data-tab="processes"><span>Running Apps</span><span class="badge" id="bdg-processes">—</span></button>
+        <button class="tab" data-tab="storage"><span>Storage &amp; Clean</span><span class="badge" id="bdg-storage">—</span></button>
+        <button class="tab" data-tab="battery_thermal"><span>Battery &amp; Heat</span><span class="badge" id="bdg-battery">—</span></button>
+        <div class="nav-grp">Hardware &amp; Network</div>
+        <button class="tab" data-tab="display_peripherals"><span>Display &amp; USB</span><span class="badge" id="bdg-display">—</span></button>
+        <button class="tab" data-tab="sleep_wake"><span>Sleep &amp; Boot</span><span class="badge" id="bdg-sleep">—</span></button>
+        <button class="tab" data-tab="network"><span>Network &amp; Wi-Fi</span><span class="badge" id="bdg-network">—</span></button>
+        <div class="nav-grp">Security &amp; Apps</div>
+        <button class="tab" data-tab="security"><span>Security</span><span class="badge" id="bdg-security">—</span></button>
+        <button class="tab" data-tab="privacy"><span>Privacy</span><span class="badge" id="bdg-privacy">—</span></button>
+        <button class="tab" data-tab="applications"><span>Installed Apps</span><span class="badge" id="bdg-apps">—</span></button>
+        <button class="tab" data-tab="developer"><span>Dev, Docker &amp; DB</span><span class="badge" id="bdg-dev">—</span></button>
+        <button class="tab" data-tab="backups"><span>Backups</span><span class="badge" id="bdg-backups">—</span></button>
+        <div class="nav-grp">Intelligence</div>
+        <button class="tab" data-tab="incidents"><span>Crash Reports</span><span class="badge" id="bdg-incidents">—</span></button>
+        <button class="tab" data-tab="timeline"><span>Activity Log</span><span class="badge" id="bdg-timeline">—</span></button>
+        <button class="tab" data-tab="forecast_twin"><span>Forecast &amp; Sim</span><span class="badge" id="bdg-forecast">—</span></button>
+        <button class="tab" data-tab="governor_autopilot"><span>Auto-Optimize</span><span class="badge" id="bdg-gov">—</span></button>
+        <button class="tab" data-tab="alerts_approvals_plugins_copilot"><span>Alerts &amp; Copilot</span><span class="badge" id="bdg-ops">—</span></button>
+      </nav>
+    </aside>
+
+    <main>
+      <!-- 1. Overview -->
+      <section class="panel active" id="panel-overview">
+        <div class="grid">
+          <div class="card col-4">
+            <h2>System Health Score <span id="hs-grade-pill" class="pill">—</span></h2>
+            <div style="display:flex;align-items:center;gap:16px;">
+              <svg width="112" height="112" viewBox="0 0 112 112" id="hs-gauge"></svg>
+              <div style="flex:1;" id="hs-cats"></div>
+            </div>
+          </div>
+          <div class="card col-4">
+            <h2>Memory &amp; CPU <span class="mono" id="cpu-cores-lbl"></span></h2>
+            <div class="kpi-val" id="ram-kpi">—</div>
+            <div class="kpi-sub" id="ram-sub"></div>
+            <div class="bar-track"><div class="bar-fill" id="ram-bar" style="width:0%;background:var(--accent);"></div></div>
+            <div id="vm-breakdown"></div>
+          </div>
+          <div class="card col-4">
+            <h2>Storage &amp; Battery <span class="mono" id="disk-mount-lbl"></span></h2>
+            <div class="kpi-val" id="disk-kpi">—</div>
+            <div class="kpi-sub" id="disk-sub"></div>
+            <div class="bar-track"><div class="bar-fill" id="disk-bar" style="width:0%;background:var(--good);"></div></div>
+            <div id="pwr-summary"></div>
+          </div>
+          <div class="card col-8">
+            <h2>Apps Using Your Mac Right Now</h2>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead><tr><th>Coalition</th><th>Category</th><th>Procs</th><th>Footprint</th><th>RSS</th><th>CPU%</th></tr></thead>
+                <tbody id="ov-procs-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card col-4">
+            <h2>Protection &amp; Background Services</h2>
+            <div id="ov-srv-sec"></div>
+          </div>
+          <div class="card col-12">
+            <h2>Smart System Insights <span class="pill info">Evidence-Based</span></h2>
+            <div id="ov-corr"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Resources & Disk I/O -->
+      <section class="panel" id="panel-resources">
+        <div class="grid">
+          <div class="card col-4">
+            <h2>CPU Cores &amp; Mach Utilization</h2>
+            <div id="perf-cpu-meta"></div>
+            <div id="perf-cores" style="margin-top:10px;"></div>
+          </div>
+          <div class="card col-4">
+            <h2>VM Page Counters (vm_stat)</h2>
+            <div id="res-vm-pages"></div>
+          </div>
+          <div class="card col-4">
+            <h2>Disk I/O (IOBlockStorageDriver)</h2>
+            <div id="res-disk-io"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. Process Coalitions -->
+      <section class="panel" id="panel-processes">
+        <div class="grid">
+          <div class="card col-12">
+            <h2>Tracked Process Coalitions
+              <span>
+                <input class="search-box" id="proc-filter" placeholder="Filter app or category...">
+              </span>
+            </h2>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th data-sort="name">Name</th>
+                    <th data-sort="category">Category</th>
+                    <th data-sort="procs">Procs</th>
+                    <th data-sort="phys_footprint_mb">Footprint (MiB)</th>
+                    <th data-sort="rss_mb">RSS (MiB)</th>
+                    <th data-sort="logical_writes_mb">Writes (MiB)</th>
+                    <th data-sort="billed_energy">Energy</th>
+                    <th data-sort="cpu_pct">CPU %</th>
+                  </tr>
+                </thead>
+                <tbody id="all-procs-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card col-6">
+            <h2>Top I/O &amp; Energy Coalitions</h2>
+            <div id="proc-io-energy"></div>
+          </div>
+          <div class="card col-6">
+            <h2>Runaway CPU &amp; Allowlisted Orphans</h2>
+            <div id="proc-runaway-orphans"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. Storage & Caches -->
+      <section class="panel" id="panel-storage">
+        <div class="grid">
+          <div class="card col-6">
+            <h2>Reclaimable Developer &amp; User Caches</h2>
+            <div id="sto-caches"></div>
+          </div>
+          <div class="card col-6">
+            <h2>Protected Boundaries &amp; Ecosystem Caches</h2>
+            <div id="sto-protected"></div>
+          </div>
+          <div class="card col-12">
+            <h2>Top ~/Library/Caches &amp; APFS Local Snapshots</h2>
+            <div id="sto-top-snaps"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. Battery & Thermal -->
+      <section class="panel" id="panel-battery_thermal">
+        <div class="grid">
+          <div class="card col-6">
+            <h2>AppleSmartBattery &amp; Calibrated Health</h2>
+            <div id="bat-detail"></div>
+          </div>
+          <div class="card col-6">
+            <h2>Thermal State &amp; Sleep Assertions</h2>
+            <div id="therm-detail"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. Display & Peripherals -->
+      <section class="panel" id="panel-display_peripherals">
+        <div class="grid">
+          <div class="card col-6">
+            <h2>Apple Silicon GPU &amp; Displays</h2>
+            <div id="disp-detail"></div>
+          </div>
+          <div class="card col-6">
+            <h2>Internal SSD SMART &amp; NVMe Wear</h2>
+            <div id="ssd-detail"></div>
+          </div>
+          <div class="card col-12">
+            <h2>USB, Bluetooth &amp; Audio Peripherals</h2>
+            <div id="periph-detail"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 7. Sleep, Wake & Boot -->
+      <section class="panel" id="panel-sleep_wake">
+        <div class="grid">
+          <div class="card col-6">
+            <h2>Sleep / DarkWake / UserWake &amp; Battery Drain</h2>
+            <div id="sw-summary"></div>
+          </div>
+          <div class="card col-6">
+            <h2>Boot History (kern.boottime &amp; last -10 reboot)</h2>
+            <div id="boot-summary"></div>
+          </div>
+          <div class="card col-12">
+            <h2>Recent pmset Sleep/Wake Transitions</h2>
+            <div id="sw-events"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 8. Network Intelligence -->
+      <section class="panel" id="panel-network">
+        <div class="grid">
+          <div class="card col-5">
+            <h2>Routing, DNS, Proxy &amp; Wi-Fi TCC Status</h2>
+            <div id="net-summary"></div>
+          </div>
+          <div class="card col-7">
+            <h2>Network Interfaces (netstat -ibn &amp; Private MAC)</h2>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead><tr><th>Iface</th><th>Status</th><th>MTU</th><th>Private MAC</th><th>RX</th><th>TX</th><th>Errs</th></tr></thead>
+                <tbody id="net-ifaces-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card col-12">
+            <h2>Active Socket Flows (netstat -anv, Zero Packet Capture)
+              <input class="search-box" id="net-flow-filter" placeholder="Filter process, state, addr...">
+            </h2>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead><tr><th>Proto</th><th>Local</th><th>Foreign</th><th>State</th><th>Process</th><th>RX</th><th>TX</th></tr></thead>
+                <tbody id="net-flows-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 9. Security Watchdog -->
+      <section class="panel" id="panel-security">
+        <div class="grid">
+          <div class="card col-4">
+            <h2>Posture, Permissions &amp; SHA-256 Baseline</h2>
+            <div id="sec-posture"></div>
+          </div>
+          <div class="card col-8">
+            <h2>Listening Sockets (netstat -anv)
+              <input class="search-box" id="sec-net-filter" placeholder="Filter port or process...">
+            </h2>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead><tr><th>Proto</th><th>Local Address</th><th>Process</th><th>PID</th><th>Exposure</th></tr></thead>
+                <tbody id="sec-net-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card col-12">
+            <h2>LaunchAgents / Persistence Watchdog</h2>
+            <div id="sec-persist"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 10. Privacy & TCC -->
+      <section class="panel" id="panel-privacy">
+        <div class="grid">
+          <div class="card col-6">
+            <h2>SSH, Stealth Mode, Sharing &amp; Symlinks</h2>
+            <div id="priv-ssh-share"></div>
+          </div>
+          <div class="card col-6">
+            <h2>Sensitive Dotfile Permissions &amp; TCC Boundaries</h2>
+            <div id="priv-dotfiles-tcc"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 11. Applications & Rosetta 2 -->
+      <section class="panel" id="panel-applications">
+        <div class="grid">
+          <div class="card col-4">
+            <h2>Apple Silicon &amp; Rosetta 2 Posture</h2>
+            <div id="apps-summary"></div>
+          </div>
+          <div class="card col-8">
+            <h2>Installed Applications (Info.plist + Mach-O)
+              <span style="display:flex;gap:6px;flex-wrap:wrap;">
+                <select class="search-box" id="apps-compat-filter" style="width:165px;">
+                  <option value="all">All Classes</option>
+                  <option value="apple_silicon_native">Apple Silicon Native</option>
+                  <option value="universal">Universal</option>
+                  <option value="rosetta_only">Rosetta Only</option>
+                  <option value="legacy_unsupported">Legacy</option>
+                </select>
+                <input class="search-box" id="apps-filter" placeholder="Filter app or bundle ID...">
+              </span>
+            </h2>
+            <div style="overflow-x:auto;max-height:460px;">
+              <table>
+                <thead><tr><th>App</th><th>Version</th><th>Archs</th><th>Class</th><th>Bundle ID</th></tr></thead>
+                <tbody id="apps-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 12. Developer, Docker & Postgres -->
+      <section class="panel" id="panel-developer">
+        <div class="grid">
+          <div class="card col-4">
+            <h2>Docker &amp; Colima VM (Zero Cold-Start)</h2>
+            <div id="dev-docker"></div>
+          </div>
+          <div class="card col-4">
+            <h2>Postgres 19 Cluster &amp; Logs</h2>
+            <div id="dev-postgres"></div>
+          </div>
+          <div class="card col-4">
+            <h2>LaunchAgent, PATH &amp; Git Repo Health</h2>
+            <div id="srv-detail"></div>
+          </div>
+          <div class="card col-12">
+            <h2>Developer Toolchain Audit <input class="search-box" id="dev-filter" placeholder="Filter tool..."></h2>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead><tr><th>Tool</th><th>Status</th><th>Version</th><th>Path</th></tr></thead>
+                <tbody id="dev-tools-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 13. Backups & Time Machine -->
+      <section class="panel" id="panel-backups">
+        <div class="grid">
+          <div class="card col-6">
+            <h2>SHA-256 Verified Config Snapshots</h2>
+            <div id="bkp-configs"></div>
+          </div>
+          <div class="card col-6">
+            <h2>Time Machine &amp; APFS Local Snapshots</h2>
+            <div id="bkp-tm"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 14. Incidents & Crashes -->
+      <section class="panel" id="panel-incidents">
+        <div class="grid">
+          <div class="card col-6">
+            <h2>Observed Evidence (DiagnosticReports &amp; Boots)</h2>
+            <div id="inc-evidence"></div>
+          </div>
+          <div class="card col-6">
+            <h2>Repeated Failures &amp; Diagnostic Hypotheses</h2>
+            <div id="inc-hypotheses"></div>
+          </div>
+          <div class="card col-12">
+            <h2>Parsed Diagnostic Reports (.ips / .diag / .crash / .shutdownStall)
+              <input class="search-box" id="inc-filter" placeholder="Filter subject or kind...">
+            </h2>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead><tr><th>Time</th><th>Scope</th><th>Kind</th><th>Subject</th><th>Summary</th></tr></thead>
+                <tbody id="inc-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 15. Unified Timeline -->
+      <section class="panel" id="panel-timeline">
+        <div class="grid">
+          <div class="card col-12">
+            <h2>Unified Cross-Domain Timeline
+              <span style="display:flex;gap:6px;flex-wrap:wrap;">
+                <select class="search-box" id="tl-domain-filter" style="width:150px;"><option value="all">All Domains</option></select>
+                <input class="search-box" id="tl-text-filter" placeholder="Filter events...">
+              </span>
+            </h2>
+            <div style="overflow-x:auto;max-height:520px;">
+              <table>
+                <thead><tr><th>Timestamp</th><th>Domain</th><th>Severity</th><th>Source</th><th>Summary</th></tr></thead>
+                <tbody id="tl-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 16. Forecast & Digital Twin -->
+      <section class="panel" id="panel-forecast_twin">
+        <div class="grid">
+          <div class="card col-12">
+            <h2>Multi-Resource OLS Forecast Horizons &amp; Time-Series</h2>
+            <div id="pred-summary" style="margin-bottom:10px;"></div>
+            <div class="grid">
+              <div class="card col-6" style="background:var(--bg-elev);"><h2>Free RAM %</h2><svg class="chart-box" id="chart-ram"></svg></div>
+              <div class="card col-6" style="background:var(--bg-elev);"><h2>CPU Busy %</h2><svg class="chart-box" id="chart-cpu"></svg></div>
+              <div class="card col-6" style="background:var(--bg-elev);"><h2>Disk Free GiB</h2><svg class="chart-box" id="chart-disk"></svg></div>
+              <div class="card col-6" style="background:var(--bg-elev);"><h2>Battery %</h2><svg class="chart-box" id="chart-batt"></svg></div>
+            </div>
+          </div>
+          <div class="card col-6">
+            <h2>Cross-Resource Correlation Engine <span class="pill warn">correlation != causation</span></h2>
+            <div id="ft-correlations"></div>
+          </div>
+          <div class="card col-6">
+            <h2>Digital Twin What-If Simulator (Zero Side Effects)</h2>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+              <select class="search-box" id="whatif-select" style="width:205px;">
+                <option value="docker_up">docker_up</option>
+                <option value="colima_4cpu_4gb">colima_4cpu_4gb</option>
+                <option value="browser_tabs_plus_20">browser_tabs_plus_20</option>
+                <option value="xcode_build">xcode_build</option>
+                <option value="on_battery_eco">on_battery_eco</option>
+                <option value="cleanup_deep">cleanup_deep</option>
+                <option value="idle_all_dev">idle_all_dev</option>
+              </select>
+              <input class="search-box" id="whatif-custom" placeholder="or ram_delta_mb=1024,disk_delta_gb=2">
+              <button class="btn" id="whatif-run-btn" type="button">Simulate</button>
+            </div>
+            <div id="whatif-output"></div>
+          </div>
+          <div class="card col-6">
+            <h2>Digital Twin Learned Baselines (p50 / p90)</h2>
+            <div id="twin-baselines"></div>
+          </div>
+          <div class="card col-6">
+            <h2>Subsystem Dependency Graph</h2>
+            <div id="twin-graph"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 17. Governor & Self-Heal -->
+      <section class="panel" id="panel-governor_autopilot">
+        <div class="grid">
+          <div class="card col-6">
+            <h2>Governor Profiles (Copy-CLI to Switch)</h2>
+            <div id="gov-profiles"></div>
+          </div>
+          <div class="card col-6">
+            <h2>Self-Heal Effectiveness Log (Pre/Post Impact)</h2>
+            <div id="gov-effectiveness"></div>
+          </div>
+          <div class="card col-12">
+            <h2>Deterministic Recommendations (Class A / B)</h2>
+            <div id="rec-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 18. Alerts, Approvals, Plugins & Copilot -->
+      <section class="panel" id="panel-alerts_approvals_plugins_copilot">
+        <div class="grid">
+          <div class="card col-6">
+            <h2>Smart Alert Center <select class="search-box" id="alert-status-filter" style="width:125px;"><option value="all">All</option><option value="open">Open</option><option value="acked">Acked</option><option value="resolved">Resolved</option></select></h2>
+            <div id="ops-alerts"></div>
+          </div>
+          <div class="card col-6">
+            <h2>Class B Approval Queue (Copy-CLI to Approve/Reject)</h2>
+            <div id="ops-approvals"></div>
+          </div>
+          <div class="card col-5">
+            <h2>Sandboxed Plugins (READ_ONLY)</h2>
+            <div id="ops-plugins"></div>
+          </div>
+          <div class="card col-7">
+            <h2>Local-First Copilot (Deterministic Evidence Citations)</h2>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+              <button class="btn sm copilot-preset" data-q="Why is my Mac slow?">Why slow?</button>
+              <button class="btn sm copilot-preset" data-q="What is consuming my RAM?">RAM usage?</button>
+              <button class="btn sm copilot-preset" data-q="Why is Docker running?">Docker?</button>
+              <button class="btn sm copilot-preset" data-q="How much disk space can safely be recovered?">Recover disk?</button>
+              <button class="btn sm copilot-preset" data-q="Is my system healthy?">Health?</button>
+              <button class="btn sm copilot-preset" data-q="Is my backup healthy?">Backups?</button>
+            </div>
+            <div style="display:flex;gap:8px;margin-bottom:10px;">
+              <input class="search-box" id="copilot-input" style="flex:1;" placeholder="Ask about slowness, RAM, Docker, disk, crashes, backups...">
+              <button class="btn" id="copilot-ask-btn" type="button">Ask Copilot</button>
+            </div>
+            <div id="copilot-output"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<script id="sysopt-data" type="application/json">__EMBEDDED_JSON__</script>
+<script>
+(function() {
+  let DATA = JSON.parse(document.getElementById("sysopt-data").textContent);
+  let procSort = { key: "phys_footprint_mb", dir: -1 };
+
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const fmtBytes = (b) => {
+    const num = Number(b) || 0;
+    const kb = num / 1024;
+    if (kb >= 1048576) return (kb / 1048576).toFixed(1) + " GiB";
+    if (kb >= 1024) return (kb / 1024).toFixed(1) + " MiB";
+    return Math.round(kb) + " KiB";
+  };
+  const kv = (k, v, cls="") => `<div class="row-kv"><span>${esc(k)}</span><span class="mono ${cls}">${esc(v)}</span></div>`;
+  const scoreCol = (s) => s >= 90 ? "var(--good)" : (s >= 75 ? "var(--accent)" : (s >= 55 ? "var(--warn)" : "var(--bad)"));
+  const cliAction = (cmd, label="Copy CLI") => `
+    <div class="cli-bar">
+      <span class="code-cmd">${esc(cmd)}</span>
+      <button class="btn sm copy-cli-btn" type="button" data-cli="${esc(cmd)}">${esc(label)}</button>
+    </div>`;
+
+  async function copyText(text, btn) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      if (btn) {
+        const old = btn.textContent;
+        btn.textContent = "Copied!";
+        btn.classList.add("copied");
+        setTimeout(() => { btn.textContent = old; btn.classList.remove("copied"); }, 1400);
+      }
+    } catch (_) {}
+  }
+
+  function renderGauge(score) {
+    const svg = document.getElementById("hs-gauge");
+    const r = 44, c = 2 * Math.PI * r;
+    const pct = Math.max(0, Math.min(100, Number(score) || 0));
+    const dash = (pct / 100) * c;
+    const col = scoreCol(pct);
+    svg.innerHTML = `
+      <circle cx="56" cy="56" r="${r}" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="10" />
+      <circle cx="56" cy="56" r="${r}" fill="none" stroke="${col}" stroke-width="10"
+        stroke-dasharray="${dash} ${c}" stroke-linecap="round" transform="rotate(-90 56 56)" />
+      <text x="56" y="54" text-anchor="middle" fill="#e2e8f0" font-size="24" font-weight="700">${pct}</text>
+      <text x="56" y="72" text-anchor="middle" fill="#94a3b8" font-size="11">/ 100</text>
+    `;
+  }
+
+  function renderSpark(svgId, points, color, unit) {
+    const svg = document.getElementById(svgId);
+    const w = 520, h = 138, pad = 16;
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    const vals = points.filter(v => v !== null && v !== undefined && !Number.isNaN(Number(v))).map(Number);
+    if (vals.length < 2) {
+      svg.innerHTML = `<text x="50%" y="52%" text-anchor="middle" fill="#94a3b8" font-size="12">Need >= 2 SQLite snapshots (run sysopt --collect)</text>`;
+      return;
+    }
+    const minV = Math.min(...vals), maxV = Math.max(...vals);
+    const span = (maxV - minV) || 1;
+    const coords = vals.map((v, i) => {
+      const x = pad + (i * (w - pad * 2)) / (vals.length - 1);
+      const y = h - pad - ((v - minV) / span) * (h - pad * 2);
+      return [x, y];
+    });
+    const poly = coords.map(p => p.join(",")).join(" ");
+    const area = `${pad},${h - pad} ${poly} ${w - pad},${h - pad}`;
+    svg.innerHTML = `
+      <polygon points="${area}" fill="${color}" fill-opacity="0.14"></polygon>
+      <polyline points="${poly}" fill="none" stroke="${color}" stroke-width="2.4" stroke-linejoin="round"></polyline>
+      <text x="${pad}" y="13" fill="#94a3b8" font-size="11">min ${minV.toFixed(1)}${unit} &bull; max ${maxV.toFixed(1)}${unit} &bull; latest ${vals[vals.length-1].toFixed(1)}${unit}</text>
+    `;
+  }
+
+  function renderAll() {
+    const s = DATA.snapshot || {};
+    const h = DATA.history || {};
+    const tel = s.telemetry || {};
+    const mem = tel.memory || {};
+    const cpu = tel.cpu || {};
+    const cpuUse = s.cpu_usage || {};
+    const disk = tel.disk || {};
+    const diskIo = tel.disk_io || {};
+    const pwr = tel.power || {};
+    const sysload = tel.sysload || {};
+    const hs = s.health_score || { total: 0, grade: "Unknown", categories: {} };
+    const sto = s.storage || {};
+    const pdet = s.battery_detail || {};
+    const sec = s.security || {};
+    const priv = s.privacy || {};
+    const srv = s.services || {};
+    const dev = s.developer || {};
+    const dck = s.docker || {};
+    const pgd = s.postgres || {};
+    const procs = s.processes || {};
+    const preds = s.predictions || {};
+    const fcast = s.forecast || {};
+    const disp = s.display || {};
+    const periph = s.peripherals || {};
+    const sw = s.sleep_wake || {};
+    const boot = s.boot || {};
+    const net = s.network || {};
+    const apps = s.applications || {};
+    const compat = s.compatibility || {};
+    const bkp = s.backups || {};
+    const inc = s.incidents || {};
+    const tl = s.timeline || {};
+    const twin = s.twin || {};
+    const gov = s.governor || {};
+    const eff = s.effectiveness || {};
+    const alerts = s.alerts || [];
+    const approvals = s.approvals || [];
+    const plugins = s.plugins || {};
+
+    const openAlerts = alerts.filter(a => a.status === "open").length;
+    const pendApp = approvals.filter(a => a.status === "pending").length;
+    const activeProf = gov.active_profile || (pdet.adaptive_profile || {}).profile || "balanced";
+
+    document.getElementById("hdr-meta").textContent = `sysopt v${s.version || "3.0.0"} • ${tel.timestamp || "—"} • Load ${(cpu.load_1m || 0).toFixed(2)}/${(cpu.load_5m || 0).toFixed(2)}/${(cpu.load_15m || 0).toFixed(2)}`;
+    document.getElementById("profile-pill").textContent = "Profile: " + activeProf;
+
+    // Sidebar badges
+    document.getElementById("bdg-overview").textContent = `${hs.total}/100`;
+    document.getElementById("bdg-resources").textContent = `${mem.free_pct ?? "—"}%`;
+    document.getElementById("bdg-processes").textContent = `${procs.total_coalitions ?? 0}`;
+    document.getElementById("bdg-storage").textContent = `${disk.avail_gib ?? "—"}G`;
+    document.getElementById("bdg-battery").textContent = `${pwr.battery_pct ?? "—"}%`;
+    document.getElementById("bdg-display").textContent = `${disp.display_count ?? 0}d`;
+    document.getElementById("bdg-sleep").textContent = `${(sw.stats || {}).dark_wake_count ?? 0}dw`;
+    document.getElementById("bdg-network").textContent = `${net.primary_interface || "—"}`;
+    document.getElementById("bdg-security").textContent = `${(sec.integrity || {}).drift_count ?? 0}d`;
+    document.getElementById("bdg-privacy").textContent = `${(priv.dotfiles || {}).issue_count ?? 0}i`;
+    document.getElementById("bdg-apps").textContent = `${apps.total_apps ?? 0}`;
+    document.getElementById("bdg-dev").textContent = dck.running ? "VM:UP" : "VM:OFF";
+    document.getElementById("bdg-backups").textContent = `${(bkp.config_backups || {}).count ?? 0}`;
+    document.getElementById("bdg-incidents").textContent = `${inc.total_reports ?? 0}`;
+    document.getElementById("bdg-timeline").textContent = `${(tl.events || []).length}`;
+    document.getElementById("bdg-forecast").textContent = fcast.status === "ready" ? "OLS" : "WAIT";
+    document.getElementById("bdg-gov").textContent = activeProf;
+    const opsBadge = document.getElementById("bdg-ops");
+    opsBadge.textContent = `${openAlerts}/${pendApp}`;
+    opsBadge.className = "badge" + (openAlerts > 0 ? " hot" : "");
+
+    // 1. Overview
+    renderGauge(hs.total);
+    const gradePill = document.getElementById("hs-grade-pill");
+    gradePill.textContent = hs.grade;
+    gradePill.className = "pill " + (hs.total >= 75 ? "good" : (hs.total >= 55 ? "warn" : "bad"));
+    const catNames = {resources:"Resources", storage:"Storage", battery_thermal:"Battery/Therm", security:"Security", services_dev:"Services/Dev"};
+    document.getElementById("hs-cats").innerHTML = Object.entries(hs.categories || {}).map(([k, c]) => {
+      const pct = Math.round((c.score / Math.max(1, c.max)) * 100);
+      return `<div style="margin-bottom:5px;">
+        <div style="display:flex;justify-content:space-between;font-size:11.5px;"><span>${esc(catNames[k] || k)}</span><span class="mono">${c.score}/${c.max}</span></div>
+        <div class="bar-track" style="height:5px;margin:2px 0;"><div class="bar-fill" style="width:${pct}%;background:${scoreCol(pct)};"></div></div>
+      </div>`;
+    }).join("");
+
+    document.getElementById("cpu-cores-lbl").textContent = `${cpu.hw_ncpu || 0} cores (${cpu.p_cores || 0}P+${cpu.e_cores || 0}E)`;
+    document.getElementById("ram-kpi").textContent = `${mem.free_pct ?? "—"}% free RAM`;
+    const cpuBusy = cpuUse.busy_pct !== null && cpuUse.busy_pct !== undefined ? `${cpuUse.busy_pct}% CPU busy` : "CPU sampling";
+    document.getElementById("ram-sub").textContent = `${mem.total_gib} GiB • Pressure: ${mem.vm_pressure_label} • Swap: ${mem.swap_used} • ${cpuBusy}`;
+    document.getElementById("ram-bar").style.width = Math.max(0, 100 - (mem.free_pct || 0)) + "%";
+    const vmb = (mem.vm_stat || {}).bytes || {};
+    document.getElementById("vm-breakdown").innerHTML =
+      kv("Active / Wired", `${fmtBytes(vmb.active)} / ${fmtBytes(vmb.wired)}`) +
+      kv("Compressed / Purgeable", `${fmtBytes(vmb.compressor_occupied)} / ${fmtBytes(vmb.purgeable)}`);
+
+    document.getElementById("disk-mount-lbl").textContent = disk.mount || "/";
+    document.getElementById("disk-kpi").textContent = `${disk.avail_gib ?? "—"} GiB free`;
+    document.getElementById("disk-sub").textContent = `${disk.capacity_pct ?? 0}% used • Reclaimable: ${sto.total_reclaimable_human || "0 KiB"}`;
+    document.getElementById("disk-bar").style.width = (disk.capacity_pct || 0) + "%";
+    document.getElementById("pwr-summary").innerHTML =
+      kv("Battery", `${pwr.batt_log_tag || "—"} (${pwr.battery_state || "—"}) • Health ${pdet.effective_health_pct ?? "—"}%`) +
+      kv("Thermal / Cycles", `${sysload.thermal || "—"} (${sysload.thermal_state_label || "—"}) • ${pdet.cycle_count ?? "—"} cycles`);
+
+    document.getElementById("ov-procs-body").innerHTML = (procs.top_coalitions || []).slice(0, 8).map(p => `
+      <tr><td>${esc(p.name)}</td><td><span class="pill">${esc(p.category)}</span></td><td class="mono">${p.procs}</td>
+      <td class="mono">${Number(p.phys_footprint_mb || 0).toFixed(1)} MiB</td><td class="mono">${Number(p.rss_mb || 0).toFixed(1)} MiB</td><td class="mono">${Number(p.cpu_pct || 0).toFixed(1)}%</td></tr>
+    `).join("");
+
+    const post = sec.posture || {};
+    document.getElementById("ov-srv-sec").innerHTML =
+      kv("LaunchAgent", (srv.launch_agent || {}).loaded ? `loaded (runs=${srv.launch_agent.runs})` : "not loaded") +
+      kv("Colima VM", (srv.colima || {}).running ? `running (${srv.colima.containers_running} containers)` : "stopped") +
+      kv("Postgres 5432", (srv.postgres || {}).healthy ? "listening" : "stopped") +
+      kv("SIP / GK / FW / FV", `${post.sip_enabled ? "ON" : "OFF"} / ${post.gatekeeper_enabled ? "ON" : "OFF"} / ${post.firewall_enabled ? "ON" : "OFF"} / ${post.filevault_enabled ? "ON" : "OFF"}`) +
+      kv("Network / Flows", `${net.primary_interface || "—"} • ${(net.flows || {}).external_flow_count ?? 0} external`) +
+      kv("M3 Governor", `${((s.governor_m3 || {}).state) || "—"} (mode=${((s.governor_m3 || {}).governor_mode) || "smooth_daily"})`) +
+      kv("M5 App Advisories", `${(((s.app_policies || {}).advisories) || []).length} advisory-only alert(s)`) +
+      kv("Alerts / Approvals", `${openAlerts} open / ${pendApp} pending`) +
+      kv("Backups / Reports", `${(bkp.config_backups || {}).count ?? 0} verified / ${inc.total_reports ?? 0} diag`);
+
+    const corrPairs = ((fcast.correlations || {}).pairs) || [];
+    document.getElementById("ov-corr").innerHTML = corrPairs.map(cp => `
+      <div class="rec-card">
+        <div style="display:flex;justify-content:space-between;gap:8px;">
+          <strong>${esc(cp.title)}</strong>
+          <span class="pill">${esc(cp.strength)}</span>
+        </div>
+        <div class="kpi-sub" style="margin-top:4px;">${esc(cp.finding)}</div>
+      </div>
+    `).join("") || "<div class='kpi-sub'>Run sysopt --collect to populate correlation history.</div>";
+
+    // 2. Resources & Disk I/O
+    document.getElementById("perf-cpu-meta").innerHTML =
+      kv("User / Sys / Idle", `${cpuUse.user_pct ?? "—"}% / ${cpuUse.sys_pct ?? "—"}% / ${cpuUse.idle_pct ?? "—"}%`) +
+      kv("Load Avg (1/5/15m)", `${(cpu.load_1m || 0).toFixed(2)} / ${(cpu.load_5m || 0).toFixed(2)} / ${(cpu.load_15m || 0).toFixed(2)}`) +
+      kv("Baseline Source", `${cpuUse.source || "—"} (age ${cpuUse.baseline_age_seconds ?? "—"}s)`);
+    document.getElementById("perf-cores").innerHTML = (cpuUse.cores || []).map(c => {
+      const bp = c.busy_pct ?? 0;
+      return `<div style="margin-bottom:5px;"><div style="display:flex;justify-content:space-between;font-size:11.5px;"><span>Core ${c.core}</span><span class="mono">${c.busy_pct !== undefined ? c.busy_pct.toFixed(1) + "%" : "—"}</span></div>
+        <div class="bar-track" style="height:5px;margin:2px 0;"><div class="bar-fill" style="width:${bp}%;background:var(--accent-2);"></div></div></div>`;
+    }).join("");
+    const vmp = (mem.vm_stat || {}).pages || {};
+    document.getElementById("res-vm-pages").innerHTML =
+      kv("Page Size", `${(mem.vm_stat || {}).page_size || 16384} B`) +
+      kv("Active / Inactive", `${fmtBytes(vmb.active)} / ${fmtBytes(vmb.inactive)}`) +
+      kv("Wired / Anonymous", `${fmtBytes(vmb.wired)} / ${fmtBytes(vmb.anonymous)}`) +
+      kv("Compressor Stored/Occ", `${fmtBytes(vmb.compressor_stored)} / ${fmtBytes(vmb.compressor_occupied)}`) +
+      kv("Pageins / Pageouts", `${vmp.pageins ?? 0} / ${vmp.pageouts ?? 0}`) +
+      kv("Swapins / Swapouts", `${vmp.swapins ?? 0} / ${vmp.swapouts ?? 0}`);
+    const dioD = diskIo.delta || {};
+    document.getElementById("res-disk-io").innerHTML = diskIo.available ? (
+      kv("Drivers Tracked", String(diskIo.driver_count || 0)) +
+      kv("Cumulative Read / Write", `${fmtBytes(diskIo.read_bytes)} / ${fmtBytes(diskIo.write_bytes)}`) +
+      kv("Cumulative Ops (R/W)", `${diskIo.read_ops} / ${diskIo.write_ops}`) +
+      kv("Avg Latency (R/W)", `${diskIo.avg_read_latency_ms} ms / ${diskIo.avg_write_latency_ms} ms`) +
+      kv("Errors / Retries", `${diskIo.total_errors} / ${(diskIo.read_retries || 0) + (diskIo.write_retries || 0)}`) +
+      kv("Delta Rate (R / W)", diskIo.delta_available ? `${fmtBytes(dioD.read_bytes_per_sec)}/s / ${fmtBytes(dioD.write_bytes_per_sec)}/s` : "Needs 2nd sample")
+    ) : "<div class='kpi-sub'>IOBlockStorageDriver unavailable</div>";
+
+    // 3. Processes
+    renderProcTable();
+    document.getElementById("proc-io-energy").innerHTML =
+      `<div class="kpi-sub" style="margin-bottom:6px;">Top Logical Disk Writes (Mach rusage)</div>` +
+      ((procs.top_io || []).slice(0, 6).map(x => kv(x.name, `${x.logical_writes_mb} MiB writes (${x.pageins} pageins)`)).join("") || "<div class='kpi-sub'>None recorded</div>") +
+      `<div class="kpi-sub" style="margin:10px 0 6px;">Top Billed Energy Coalitions</div>` +
+      ((procs.top_energy || []).slice(0, 6).map(x => kv(x.name, `energy=${x.billed_energy}, CPU=${x.cpu_pct}%`)).join("") || "<div class='kpi-sub'>None recorded</div>");
+    const runCpu = procs.runaway_cpu || {};
+    const orphans = procs.orphan_candidates || [];
+    document.getElementById("proc-runaway-orphans").innerHTML =
+      kv("Runaway Processes (>=90% CPU)", String(runCpu.count || 0)) +
+      kv("Runaway Coalitions (>=200% CPU)", String(runCpu.coalition_count || 0)) +
+      (runCpu.processes || []).slice(0, 5).map(p => kv(`PID ${p.pid} (${p.name})`, `${p.cpu_pct}% CPU, ${p.phys_footprint_mb} MiB${p.protected ? " [protected]" : ""}`)).join("") +
+      kv("Allowlisted Orphans (ppid=1)", String(orphans.length)) +
+      orphans.slice(0, 5).map(o => kv(`PID ${o.pid}`, o.command)).join("");
+
+    // 4. Storage
+    const ckb = sto.caches_kb || {};
+    document.getElementById("sto-caches").innerHTML =
+      kv("Total Safely Reclaimable", sto.total_reclaimable_human || "0 KiB") +
+      kv("npm _cacache", fmtBytes((ckb.npm_cacache || 0) * 1024)) +
+      kv("~/.cache", fmtBytes((ckb.dot_cache || 0) * 1024)) +
+      kv("uv cache", fmtBytes((ckb.uv_cache || 0) * 1024)) +
+      kv("bun cache", fmtBytes((ckb.bun_cache || 0) * 1024)) +
+      kv("pnpm store", fmtBytes((ckb.pnpm_store || 0) * 1024)) +
+      kv("~/Library/Caches (readable)", fmtBytes((ckb.library_caches_readable || 0) * 1024)) +
+      kv("~/Library/Logs (reclaimable / total)", `${fmtBytes(sto.library_logs_reclaimable_bytes || 0)} / ${fmtBytes(sto.library_logs_bytes || 0)}`) +
+      kv("TCC Skipped Dirs", String(sto.tcc_denied_count || 0));
+    const eco = sto.ecosystem_caches || {};
+    const pb = sto.protected_bytes || {};
+    document.getElementById("sto-protected").innerHTML =
+      kv("ms-playwright [protected]", fmtBytes((ckb.protected_ms_playwright || 0) * 1024)) +
+      kv("colima cache [protected]", fmtBytes((ckb.protected_colima_cache || 0) * 1024)) +
+      kv("~/.colima VM disk [protected]", fmtBytes(pb.colima_vm_disk || 0)) +
+      kv("~/.local/pgdata [protected]", fmtBytes(pb.pgdata || 0)) +
+      kv("Antigravity / Cursor logs [protected]", `${fmtBytes(pb.antigravity_logs || 0)} / ${fmtBytes(pb.cursor_logs || 0)}`) +
+      kv("Xcode DerivedData", (eco.xcode_derived_data || {}).installed ? eco.xcode_derived_data.disk_human : "not installed") +
+      kv("Yarn Cache", (eco.yarn || {}).installed ? eco.yarn.disk_human : "not installed") +
+      kv("Homebrew Cache", (eco.homebrew || {}).installed ? eco.homebrew.disk_human : "not installed");
+    const snapsInfo = sto.snapshots || {};
+    document.getElementById("sto-top-snaps").innerHTML =
+      kv("Time Machine / Root APFS Snapshots", `${snapsInfo.tm_count ?? "—"} / ${snapsInfo.root_apfs_snapshots_count ?? "—"}`) +
+      (sto.top_library_caches || []).slice(0, 10).map(x => kv(x.name + (x.protected ? " [protected]" : ""), x.disk_human)).join("");
+
+    // 5. Battery & Thermal
+    const ioreg = pdet.ioreg || {};
+    document.getElementById("bat-detail").innerHTML =
+      kv("Charge / State", `${pwr.battery_pct ?? "—"}% (${pwr.battery_state || "—"})`) +
+      kv("Calibrated Health", `${pdet.effective_health_pct ?? "—"}% (${pdet.health_status || "—"})`) +
+      kv("Cycle Count", String(pdet.cycle_count ?? "—")) +
+      kv("Design / Nominal / RawMax", `${ioreg.design_capacity_mah ?? "—"} / ${ioreg.nominal_capacity_mah ?? "—"} / ${ioreg.raw_max_capacity_mah ?? "—"} mAh`) +
+      kv("Voltage / Amperage / Power", `${ioreg.voltage_mv ?? "—"} mV / ${ioreg.amperage_ma ?? "—"} mA / ${pdet.power_watts ?? "—"} W`);
+    const asserts = (pdet.assertions || {}).preventing_sleep || [];
+    document.getElementById("therm-detail").innerHTML =
+      kv("sysload Thermal / Combined", `${sysload.thermal || "—"} / ${sysload.combined || "—"}`) +
+      kv("NSProcessInfo thermalState", `${sysload.thermal_state_label || "—"} (${sysload.thermal_state ?? "—"})`) +
+      kv("Low Power Mode", String(pwr.low_power_mode ?? 0)) +
+      `<div class="kpi-sub" style="margin:8px 0 4px;">Active Sleep Assertions (${asserts.length})</div>` +
+      (asserts.slice(0, 6).map(a => kv(`${a.process} (${a.pid})`, `${a.assertion} [${a.duration}]`)).join("") || "<div class='kpi-sub'>None</div>");
+
+    // 6. Display & Peripherals
+    document.getElementById("disp-detail").innerHTML =
+      kv("Data Source", disp.source || "unavailable") +
+      (disp.gpus || []).map(g => kv(`GPU: ${g.name}`, `${g.cores || "?"} cores (${g.metal_support || "Metal"})`)).join("") +
+      (disp.displays || []).map(d => kv(`Display: ${d.name}`, `${d.resolution || d.pixels || "—"} (${d.connection_type || "internal"}, online=${d.online})`)).join("");
+    const ssd = periph.storage_smart || {};
+    const nvme = ssd.nvme_smart || {};
+    document.getElementById("ssd-detail").innerHTML = ssd.available ? (
+      kv("Device / Model", `${ssd.device} (${ssd.model || "Apple SSD"})`) +
+      kv("SMART Status", ssd.smart_status || "Unknown") +
+      kv("Total Size / Bus", `${fmtBytes(ssd.total_size_bytes)} (${ssd.bus_protocol || "Apple Fabric"})`) +
+      kv("NVMe % Used / Spare", `${nvme.percentage_used ?? "n/a"}% / ${nvme.available_spare ?? "n/a"}%`) +
+      kv("Power-On Hours / Unsafe Shutdowns", `${nvme.power_on_hours ?? "n/a"}h / ${nvme.unsafe_shutdowns ?? "n/a"}`)
+    ) : "<div class='kpi-sub'>SSD SMART unavailable</div>";
+    const bt = periph.bluetooth || {};
+    document.getElementById("periph-detail").innerHTML =
+      kv("USB Devices", `${periph.usb_count ?? 0}` + ((periph.usb_devices || []).length ? ": " + periph.usb_devices.map(u => u.name).join(", ") : " (none)")) +
+      kv("Bluetooth Connected", `${bt.connected_count ?? 0} of ${(bt.devices || []).length} paired`) +
+      (bt.devices || []).slice(0, 6).map(d => kv(`BT: ${d.name}`, `${d.connected ? "connected" : "disconnected"}${d.battery_pct ? " (" + d.battery_pct + ")" : ""}`)).join("") +
+      `<div class="kpi-sub" style="margin:8px 0 4px;">Audio Endpoints (${periph.audio_count ?? 0})</div>` +
+      (periph.audio_devices || []).slice(0, 6).map(a => kv(a.name || "Audio", `in=${a.input_channels} out=${a.output_channels} ${a.sample_rate || ""}Hz${a.default_output ? " [default out]" : ""}${a.default_input ? " [default in]" : ""}`)).join("");
+
+    // 7. Sleep/Wake & Boot
+    const swStats = sw.stats || {};
+    const swLog = sw.log_analysis || {};
+    document.getElementById("sw-summary").innerHTML =
+      kv("Sleep / DarkWake / UserWake", `${swStats.sleep_count ?? 0} / ${swStats.dark_wake_count ?? 0} / ${swStats.user_wake_count ?? 0}`) +
+      kv("DarkWake Battery Impact", String(swLog.dark_wake_battery_impact || "unavailable")) +
+      kv("Battery Drain Events", String((swLog.sleep_battery_drain_events || []).length)) +
+      Object.entries(swLog.dark_wake_reasons || {}).slice(0, 5).map(([k, v]) => kv("DarkWake reason", `${k} (${v}x)`)).join("");
+    document.getElementById("boot-summary").innerHTML =
+      kv("Current Boot Time", boot.boottime_iso || "—") +
+      kv("Uptime", boot.uptime_human || "—") +
+      kv("Reboots / Shutdowns (wtmp)", `${boot.reboot_count ?? 0} / ${boot.shutdown_count ?? 0}`) +
+      kv("Unclean Reboots Suspected", String((boot.unclean_reboots_suspected || []).length)) +
+      (boot.recent_events || []).slice(0, 6).map(b => kv(b.kind, b.timestamp_text)).join("");
+    document.getElementById("sw-events").innerHTML =
+      (swLog.events || []).slice(-12).reverse().map(e => kv(`${e.timestamp} [${e.kind}]`, `${e.power_source || "—"} ${e.charge_pct != null ? e.charge_pct + "%" : ""} — ${e.reason}`)).join("") || "<div class='kpi-sub'>No sleep/wake events parsed</div>";
+
+    // 8. Network
+    const dr = net.default_route || {};
+    const wifi = net.wifi_summary || {};
+    const dns = net.dns || {};
+    const prx = net.proxy || {};
+    document.getElementById("net-summary").innerHTML =
+      (wifi.redacted_fields && wifi.redacted_fields.length ? `<div class="note-warn">TCC Note: ${esc(wifi.tcc_note || "SSID/BSSID redacted by macOS Location Services")}</div>` : "") +
+      kv("Primary Interface / Gateway", `${net.primary_interface || "—"} / ${dr.gateway || "—"}`) +
+      kv("SSID / Security", `${wifi.ssid || "—"} / ${wifi.security || "—"}`) +
+      kv("DNS Nameservers", (dns.primary_nameservers || []).join(", ") || "—") +
+      kv("Proxy Active", String(prx.proxy_active ?? false)) +
+      kv("External Flows / Capture", `${(net.flows || {}).external_flow_count ?? 0} / ${net.packet_capture || "disabled"}`);
+    document.getElementById("net-ifaces-body").innerHTML = (net.interfaces || []).map(i => `
+      <tr>
+        <td class="mono">${esc(i.iface)}</td>
+        <td><span class="pill ${i.status === "active" ? "good" : ""}">${esc(i.status)}</span></td>
+        <td class="mono">${esc(i.mtu)}</td>
+        <td>${i.private_mac_active ? "<span class='pill info'>Private</span>" : "HW"}</td>
+        <td class="mono">${esc(i.rx_human)}</td>
+        <td class="mono">${esc(i.tx_human)}</td>
+        <td class="mono">${(i.rx_errors || 0) + (i.tx_errors || 0)}</td>
+      </tr>
+    `).join("");
+    renderNetFlows();
+
+    // 9. Security
+    document.getElementById("sec-posture").innerHTML =
+      kv("SIP / Gatekeeper", `${post.sip_enabled ? "Enabled" : "Disabled"} / ${post.gatekeeper_enabled ? "Enabled" : "Disabled"}`) +
+      kv("Firewall / FileVault", `${post.firewall_enabled ? "Enabled" : "Disabled"} / ${post.filevault_enabled ? "On" : "Off (advisory)"}`) +
+      kv("Permission Issues", String((sec.permissions || {}).issue_count ?? 0)) +
+      kv("Baseline Status", sec.baseline_initialized ? `Active (${(sec.integrity || {}).monitored_count ?? 0} files)` : "Uninitialized") +
+      kv("Integrity Drift", String((sec.integrity || {}).drift_count ?? 0)) +
+      cliAction("sysopt --security --accept-baseline", "Copy Accept-Baseline CLI");
+    renderSecNet();
+    const pItems = (sec.persistence || {}).plist_items || [];
+    document.getElementById("sec-persist").innerHTML =
+      kv("User LaunchAgents / System Items", `${(sec.persistence || {}).user_agents_count ?? 0} / ${(sec.persistence || {}).system_items_count ?? 0}`) +
+      pItems.slice(0, 12).map(p => kv(p.subject || p.label || p.path, `${p.scope || "user"}`)).join("");
+
+    // 10. Privacy
+    const ssh = priv.ssh || {};
+    const fwSt = priv.firewall_stealth || {};
+    const shr = priv.sharing || {};
+    const syms = priv.symlinks || {};
+    document.getElementById("priv-ssh-share").innerHTML =
+      kv("~/.ssh Mode / Keys", `${ssh.dir_mode || "missing"} / ${ssh.private_keys_checked ?? 0} keys (issues=${(ssh.issues || []).length})`) +
+      kv("ssh-add Agent", `${ssh.agent_status || "—"} (${ssh.agent_identities_count ?? 0} identities)`) +
+      kv("Firewall Stealth Mode", fwSt.enabled ? "Enabled" : `Off (${fwSt.detail || ""})`) +
+      kv("AirDrop Discoverable", String(shr.airdrop_discoverable_mode || "—")) +
+      kv("sysopt / orbit Symlinks", `${(syms.sysopt || {}).status || "—"} / ${(syms.orbit || {}).status || "—"}`) +
+      kv("External Outbound Flows", `${(priv.outbound_flows || {}).external_flows_count ?? 0} (${(priv.outbound_flows || {}).unique_remote_hosts_count ?? 0} unique hosts)`);
+    const dotf = priv.dotfiles || {};
+    const tccb = priv.tcc_boundaries || {};
+    document.getElementById("priv-dotfiles-tcc").innerHTML =
+      `<div class="note-banner">${esc(tccb.tcc_db_note || "TCC.db intentionally untouched")}</div>` +
+      kv("Dotfiles Checked / Issues", `${dotf.checked_count ?? 0} / ${dotf.issue_count ?? 0}`) +
+      (dotf.items || []).slice(0, 10).map(d => kv(d.path, `${d.mode || "symlink"} (${d.secure ? "ok" : d.issue})`)).join("");
+
+    // 11. Applications & Rosetta
+    const ros = compat.rosetta || apps.rosetta || {};
+    const ccnt = compat.compat_counts || apps.compat_counts || {};
+    document.getElementById("apps-summary").innerHTML =
+      kv("Total .app Bundles", String(apps.total_apps ?? 0)) +
+      kv("Apple Silicon Ready", `${compat.apple_silicon_ready_pct ?? "—"}%`) +
+      kv("Native / Universal", `${ccnt.apple_silicon_native ?? 0} / ${ccnt.universal ?? 0}`) +
+      kv("Rosetta-Only / Legacy", `${ccnt.rosetta_only ?? 0} / ${ccnt.legacy_unsupported ?? 0}`) +
+      kv("oahd Running / Translated", `${ros.oahd_running ?? false} / ${ros.current_proc_translated ?? 0}`) +
+      kv("Rosetta Binaries Present", String(ros.rosetta_binaries_present ?? false));
+    renderAppsTable();
+
+    // 12. Developer, Docker & Postgres
+    const dCfg = dck.colima_config || {};
+    document.getElementById("dev-docker").innerHTML =
+      kv("Colima VM State", dck.running ? `RUNNING (${dck.containers_running} containers)` : "STOPPED (cold-start avoided)") +
+      kv("Idle Guard / Limit", `${dck.idle_seconds ?? -1}s / ${dck.idle_limit ?? 90}s (${dck.idle_limit_source || "default"})`) +
+      kv("Active Docker Cmds", String(dck.active_docker_cmds ?? 0)) +
+      kv("Colima Spec", dCfg.present ? `${dCfg.cpu || "?"} vCPU, ${dCfg.memory || "?"} GiB, ${dCfg.vmType || "vz"}/${dCfg.arch || "aarch64"}` : "missing") +
+      kv("Images / Volumes", dck.running ? `${dck.images_count} / ${dck.volumes_count}` : "n/a while stopped");
+    const pgCl = pgd.cluster || {};
+    document.getElementById("dev-postgres").innerHTML =
+      kv("Postgres 5432", pgd.healthy ? "HEALTHY (listening)" : "DOWN") +
+      kv("Cluster Version", pgCl.version || "19") +
+      kv("pg_isready", pgd.pg_isready || "—") +
+      kv("pgdata Disk / pglogs >10M", `${fmtBytes(pgCl.pgdata_disk_bytes || 0)} / ${pgCl.oversized_logs_count ?? 0}`) +
+      kv("psql Query", `${pgd.psql_query_ok ? "OK" : (pgd.psql_note || "stopped")} (conns=${pgd.total_connections ?? 0})`) +
+      (pgd.databases || []).slice(0, 5).map(db => kv(`DB: ${db.name}`, fmtBytes(db.size_bytes))).join("");
+    const repo = dev.repo_health || {};
+    document.getElementById("srv-detail").innerHTML =
+      kv("LaunchAgent", `${(srv.launch_agent || {}).state || "—"} (${(srv.launch_agent || {}).spawn_type || "—"})`) +
+      kv("Runs / Last Exit", `${(srv.launch_agent || {}).runs ?? 0} / ${(srv.launch_agent || {}).last_exit_code ?? "—"}`) +
+      kv("Clean env -i PATH", dev.clean_env_zsh_ok ? "OK" : "Failed") +
+      kv("Tracked Git Repo Status", repo.exists ? (repo.clean ? "Clean" : `${repo.dirty_count} dirty`) : "N/A") +
+      kv("Git fsmonitor", repo.fsmonitor_daemon || "unknown");
+    renderDevTools();
+
+    // 13. Backups
+    const cfgB = bkp.config_backups || {};
+    const tm = bkp.time_machine || {};
+    document.getElementById("bkp-configs").innerHTML =
+      kv("Snapshots / Verified", `${cfgB.count ?? 0} / ${cfgB.verified_count ?? 0}`) +
+      kv("Recoverable", String(bkp.recoverable ?? false)) +
+      (cfgB.snapshots || []).slice(0, 6).map(sn => `
+        <div class="rec-card">
+          <div style="display:flex;justify-content:space-between;">
+            <strong class="mono">${esc(sn.backup_id)}</strong>
+            <span class="pill ${sn.verified ? "good" : "bad"}">${sn.verified ? "SHA-256 OK" : "FAILED"}</span>
+          </div>
+          <div class="kpi-sub">${esc(sn.created_at)} • ${sn.item_count} items • reason=${esc(sn.reason)}</div>
+          ${cliAction(`sysopt --rollback ${sn.backup_id} --dry-run`, "Copy Dry-Run Rollback")}
+        </div>
+      `).join("") +
+      cliAction("sysopt --backup --reason manual", "Copy New Backup CLI");
+    document.getElementById("bkp-tm").innerHTML =
+      kv("TM Destinations Configured", String(tm.destinations_configured ?? false)) +
+      kv("TM Running", String(tm.running ?? false)) +
+      kv("TM Latest Backup", tm.latest_backup || `${tm.latest_backup_status || "unavailable"} (${tm.latest_backup_note || "none"})`) +
+      kv("Local APFS Snapshots", String(tm.local_snapshot_count ?? 0));
+
+    // 14. Incidents
+    document.getElementById("inc-evidence").innerHTML =
+      (inc.observed_evidence || []).slice(0, 10).map(e => kv(`[${e.kind}] ${e.timestamp}`, e.fact)).join("") || "<div class='kpi-sub'>No crash or anomaly evidence observed</div>";
+    document.getElementById("inc-hypotheses").innerHTML =
+      (inc.repeated_failures || []).map(rf => kv(`Repeated: ${rf.subject}`, `${rf.count}x ${rf.kind}`)).join("") +
+      (inc.hypotheses || []).map(hy => `
+        <div class="rec-card">
+          <div><strong>${esc(hy.subject)}</strong> <span class="pill">${esc(hy.confidence)}</span></div>
+          <div class="kpi-sub">Basis: ${esc(hy.basis)}</div>
+          <div style="font-size:12px;margin-top:4px;">${esc(hy.hypothesis)}</div>
+        </div>
+      `).join("") || "<div class='kpi-sub'>No repeated failures or diagnostic hypotheses.</div>";
+    renderIncidentsTable();
+
+    // 15. Timeline
+    const domSel = document.getElementById("tl-domain-filter");
+    const curDom = domSel.value;
+    const doms = Array.from(new Set((tl.events || []).map(e => e.domain))).sort();
+    domSel.innerHTML = `<option value="all">All Domains</option>` + doms.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join("");
+    if (doms.includes(curDom)) domSel.value = curDom;
+    renderTimelineTable();
+
+    // 16. Forecast & Twin
+    const hor = fcast.horizons || {};
+    document.getElementById("pred-summary").innerHTML =
+      kv("Forecast Gate Status", `${fcast.status || preds.status || "insufficient_data"} (${fcast.sample_count ?? preds.sample_count ?? 0}/${fcast.min_samples ?? 6} samples, ${Math.round((fcast.span_seconds || 0)/60)}m span)`) +
+      kv("Disk Horizon", `${(hor.disk || {}).status || "—"} (${(hor.disk || {}).mib_per_day ?? 0} MiB/d, 7d=${(hor.disk || {}).projected_7d_avail_gib ?? "—"} GiB)`) +
+      kv("Cache / Swap Horizon", `cache ${(hor.cache || {}).mib_per_day ?? 0} MiB/d | swap ${(hor.swap || {}).mb_per_hour ?? 0} MiB/h`) +
+      kv("RAM / Battery Horizon", `RAM ${(hor.ram || {}).pct_per_hour ?? 0}%/h | Batt ${(hor.battery || {}).status || "—"}`) +
+      kv("Sustained RSS Leaks", `${(fcast.rss_leaks || preds.rss_leaks || []).length} flagged`);
+    const histTel = h.telemetry || [];
+    renderSpark("chart-ram", histTel.map(r => r.free_pct), "#34d399", "%");
+    renderSpark("chart-cpu", histTel.map(r => (r.cpu_user_pct !== null && r.cpu_sys_pct !== null) ? (r.cpu_user_pct + r.cpu_sys_pct) : null), "#38bdf8", "%");
+    renderSpark("chart-disk", histTel.map(r => r.disk_avail_bytes ? r.disk_avail_bytes / 1073741824 : null), "#818cf8", "G");
+    renderSpark("chart-batt", histTel.map(r => r.battery_pct), "#fbbf24", "%");
+
+    document.getElementById("ft-correlations").innerHTML =
+      `<div class="note-banner">${esc(fcast.correlation_disclaimer || "Observed statistical/telemetry associations only; correlation != causation.")}</div>` +
+      corrPairs.map(cp => `
+        <div class="rec-card">
+          <div style="display:flex;justify-content:space-between;"><strong>${esc(cp.title)}</strong><span class="pill">${esc(cp.strength)}</span></div>
+          <div style="font-size:12px;margin-top:4px;">${esc(cp.finding)}</div>
+          <div class="kpi-sub">${esc(cp.causation_note)}</div>
+        </div>
+      `).join("");
+
+    const blines = Object.values(twin.baselines || {});
+    document.getElementById("twin-baselines").innerHTML =
+      kv("Twin Ready / Samples", `${twin.ready ?? false} / ${twin.sample_count ?? 0} (${twin.baseline_source || "—"})`) +
+      blines.slice(0, 8).map(b => kv(b.metric_key, `p50=${b.p50} p90=${b.p90} [${b.min_val}..${b.max_val}]`)).join("");
+    const dg = twin.dependency_graph || {};
+    document.getElementById("twin-graph").innerHTML =
+      (dg.nodes || []).map(n => kv(`${n.label} [${n.state}]`, n.metric)).join("") +
+      `<div class="kpi-sub" style="margin-top:8px;">Coupling Edges (${(dg.edges || []).length})</div>` +
+      (dg.edges || []).slice(0, 5).map(e => kv(`${e.from} -> ${e.to}`, e.effect)).join("");
+
+    // 17. Governor & Self-Heal
+    const allProfs = gov.available_profiles || [];
+    const gm3 = s.governor_m3 || {};
+    const m3Tr = (gm3.transitions || []).slice(0, 5).map(t => `<div class="kpi-sub mono">${esc(t.from_mode)} -> ${esc(t.to_mode)} (${esc(t.reason)})</div>`).join("");
+    document.getElementById("gov-profiles").innerHTML =
+      kv("M3 Governor State", `${gm3.state || "—"} (smoothness_first=${gm3.smoothness_first ?? true}, deferred=${(gm3.deferred_tasks || []).length})`) +
+      m3Tr +
+      kv("Active Profile / Mode", `${activeProf} (${gov.mode || "auto"}, idle=${gov.idle_seconds ?? 90}s)`) +
+      kv("Live Recommendation", `${((gov.recommended || {}).profile) || activeProf} — ${((gov.recommended || {}).reason) || "—"}`) +
+      allProfs.map(pr => `
+        <div class="rec-card">
+          <div style="display:flex;justify-content:space-between;">
+            <strong>${esc(pr.name)} ${pr.name === activeProf ? "(Active)" : ""}</strong>
+            <span class="mono">idle=${pr.idle_seconds}s</span>
+          </div>
+          <div class="kpi-sub">${esc(pr.description)}</div>
+          ${cliAction(`sysopt --profile ${pr.name}`, "Copy Set-Profile CLI")}
+        </div>
+      `).join("");
+    document.getElementById("gov-effectiveness").innerHTML =
+      kv("Logged Executions", String(eff.total_entries ?? 0)) +
+      kv("Total Reclaimed / Avg Time", `${eff.total_bytes_reclaimed_human || "0 KiB"} / ${eff.avg_elapsed_ms ?? 0} ms`) +
+      (eff.entries || []).slice(0, 8).map(e => `
+        <div class="rec-card">
+          <div style="display:flex;justify-content:space-between;"><strong>${esc(e.rule_id)}</strong><span class="mono">${esc(e.ts_iso)}</span></div>
+          <div class="kpi-sub">${esc(e.delta_summary)}</div>
+        </div>
+      `).join("") || "<div class='kpi-sub'>No effectiveness entries recorded yet (run sysopt --self-heal or --clean).</div>";
+
+    document.getElementById("rec-list").innerHTML = (s.recommendations || []).map(r => `
+      <div class="rec-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>${esc(r.title)}</strong>
+          <span class="pill ${r.priority === "high" ? "bad" : (r.priority === "medium" ? "warn" : "good")}">${esc(r.priority)} • risk:${esc(r.risk)}</span>
+        </div>
+        <div class="kpi-sub" style="margin-top:4px;">${esc(r.detail)} &bull; Impact: ${esc(r.estimated_savings)}</div>
+        ${cliAction(r.command, "Copy Command")}
+      </div>
+    `).join("") || "<div class='kpi-sub'>System optimal — no pending recommendations.</div>";
+
+    // 18. Alerts, Approvals, Plugins & Copilot
+    renderAlerts();
+    document.getElementById("ops-approvals").innerHTML = approvals.map(a => `
+      <div class="rec-card">
+        <div style="display:flex;justify-content:space-between;">
+          <strong>#${a.id} [Class ${esc(a.risk_class)}] ${esc(a.title)}</strong>
+          <span class="pill ${a.status === "pending" ? "warn" : (a.status === "executed" || a.status === "approved" ? "good" : "bad")}">${esc(a.status)}</span>
+        </div>
+        <div class="kpi-sub">${esc(a.reason)}</div>
+        ${a.status === "pending" ? cliAction(`sysopt --approvals --approve ${a.id}`, "Copy Approve CLI") + cliAction(`sysopt --approvals --reject ${a.id}`, "Copy Reject CLI") : `<div class="kpi-sub">Note: ${esc(a.decision_note || "—")}</div>`}
+      </div>
+    `).join("") || "<div class='kpi-sub'>No Class B proposals queued in SQLite approvals.</div>";
+
+    document.getElementById("ops-plugins").innerHTML =
+      kv("Plugins Dir / Safe", `${plugins.plugins_dir || "—"} (exists=${plugins.exists ?? false}, safe=${plugins.dir_safe ?? true})`) +
+      kv("Valid / Rejected", `${plugins.valid_count ?? 0} / ${plugins.rejected_count ?? 0}`) +
+      (plugins.plugins || []).map(p => kv(p.id, `${p.valid ? "VALID READ_ONLY" : "REJECTED: " + (p.errors || []).join("; ")}`)).join("") +
+      "<div class='kpi-sub' style='margin-top:6px;'>Only READ_ONLY plugins owned by current UID without 0o022 write bits are permitted.</div>";
+  }
+
+  function renderProcTable() {
+    const q = (document.getElementById("proc-filter").value || "").toLowerCase();
+    const list = ((DATA.snapshot.processes || {}).top_coalitions || []).filter(p =>
+      !q || String(p.name).toLowerCase().includes(q) || String(p.category).toLowerCase().includes(q)
+    );
+    list.sort((a, b) => {
+      const av = a[procSort.key], bv = b[procSort.key];
+      if (typeof av === "string") return av.localeCompare(String(bv)) * procSort.dir;
+      return ((Number(av) || 0) - (Number(bv) || 0)) * procSort.dir;
+    });
+    document.getElementById("all-procs-body").innerHTML = list.map(p => `
+      <tr>
+        <td>${esc(p.name)}</td><td><span class="pill">${esc(p.category)}</span></td>
+        <td class="mono">${p.procs}</td><td class="mono">${Number(p.phys_footprint_mb || 0).toFixed(1)}</td>
+        <td class="mono">${Number(p.rss_mb || 0).toFixed(1)}</td><td class="mono">${Number(p.logical_writes_mb || 0).toFixed(1)}</td>
+        <td class="mono">${p.billed_energy ?? 0}</td><td class="mono">${Number(p.cpu_pct || 0).toFixed(1)}%</td>
+      </tr>
+    `).join("");
+  }
+
+  function renderNetFlows() {
+    const q = (document.getElementById("net-flow-filter").value || "").toLowerCase();
+    const flows = (((DATA.snapshot.network || {}).flows || {}).top_flows || []).filter(f =>
+      !q || [f.process, f.state, f.local_addr, f.foreign_addr, f.proto].some(v => String(v || "").toLowerCase().includes(q))
+    );
+    document.getElementById("net-flows-body").innerHTML = flows.map(f => `
+      <tr>
+        <td class="mono">${esc(f.proto)}</td><td class="mono">${esc(f.local_addr)}</td>
+        <td class="mono">${esc(f.foreign_addr)}</td><td><span class="pill ${f.external ? "info" : ""}">${esc(f.state)}</span></td>
+        <td>${esc(f.process)} (${f.pid})</td><td class="mono">${fmtBytes(f.rx_bytes)}</td><td class="mono">${fmtBytes(f.tx_bytes)}</td>
+      </tr>
+    `).join("") || "<tr><td colspan='7' class='kpi-sub'>No matching flows</td></tr>";
+  }
+
+  function renderSecNet() {
+    const q = (document.getElementById("sec-net-filter").value || "").toLowerCase();
+    const listeners = (((DATA.snapshot.security || {}).network || {}).listeners || []).filter(n =>
+      !q || [n.process, n.local_addr, n.proto, n.pid].some(v => String(v || "").toLowerCase().includes(q))
+    );
+    document.getElementById("sec-net-body").innerHTML = listeners.slice(0, 40).map(n => `
+      <tr><td class="mono">${esc(n.proto)}</td><td class="mono">${esc(n.local_addr)}</td><td>${esc(n.process)}</td><td class="mono">${n.pid}</td>
+      <td><span class="pill ${n.wildcard ? "warn" : "good"}">${n.wildcard ? "wildcard" : (n.loopback ? "loopback" : "bound")}</span></td></tr>
+    `).join("");
+  }
+
+  function renderAppsTable() {
+    const q = (document.getElementById("apps-filter").value || "").toLowerCase();
+    const cls = document.getElementById("apps-compat-filter").value;
+    const apps = ((DATA.snapshot.applications || {}).apps || []).filter(a => {
+      if (cls !== "all" && a.compat_class !== cls) return false;
+      return !q || [a.name, a.bundle_id, a.path].some(v => String(v || "").toLowerCase().includes(q));
+    });
+    document.getElementById("apps-body").innerHTML = apps.map(a => `
+      <tr>
+        <td>${esc(a.name)}</td><td class="mono">${esc(a.version || "—")}</td>
+        <td class="mono">${esc((a.archs || []).join(",") || "—")}</td>
+        <td><span class="pill ${a.rosetta_only ? "warn" : "good"}">${esc(a.compat_class)}</span></td>
+        <td class="mono">${esc(a.bundle_id || "—")}</td>
+      </tr>
+    `).join("");
+  }
+
+  function renderDevTools() {
+    const q = (document.getElementById("dev-filter").value || "").toLowerCase();
+    const tools = ((DATA.snapshot.developer || {}).tools || []).filter(t =>
+      !q || String(t.name).toLowerCase().includes(q) || String(t.path).toLowerCase().includes(q)
+    );
+    document.getElementById("dev-tools-body").innerHTML = tools.map(t => `
+      <tr><td class="mono">${esc(t.name)}</td><td><span class="pill ${t.present ? "good" : ""}">${t.present ? "present" : "missing"}</span></td>
+      <td class="mono">${esc(t.version || "—")}</td><td class="mono">${esc(t.path || "—")}</td></tr>
+    `).join("");
+  }
+
+  function renderIncidentsTable() {
+    const q = (document.getElementById("inc-filter").value || "").toLowerCase();
+    const reps = ((DATA.snapshot.incidents || {}).reports || []).filter(r =>
+      !q || [r.subject, r.kind, r.summary, r.scope].some(v => String(v || "").toLowerCase().includes(q))
+    );
+    document.getElementById("inc-body").innerHTML = reps.map(r => `
+      <tr><td class="mono">${esc(r.ts_iso)}</td><td>${esc(r.scope)}</td><td><span class="pill">${esc(r.kind)}</span></td>
+      <td>${esc(r.subject)}</td><td>${esc(r.summary)}</td></tr>
+    `).join("") || "<tr><td colspan='5' class='kpi-sub'>No matching diagnostic reports</td></tr>";
+  }
+
+  function renderTimelineTable() {
+    const dom = document.getElementById("tl-domain-filter").value;
+    const q = (document.getElementById("tl-text-filter").value || "").toLowerCase();
+    const evs = ((DATA.snapshot.timeline || {}).events || []).filter(e => {
+      if (dom !== "all" && e.domain !== dom) return false;
+      return !q || [e.domain, e.kind, e.summary, e.source_table].some(v => String(v || "").toLowerCase().includes(q));
+    });
+    document.getElementById("tl-body").innerHTML = evs.map(e => `
+      <tr><td class="mono">${esc(e.ts_iso)}</td><td><span class="pill">${esc(e.domain)}</span></td>
+      <td>${esc(e.severity)}</td><td class="mono">${esc(e.source_table)}</td><td>${esc(e.summary)}</td></tr>
+    `).join("") || "<tr><td colspan='5' class='kpi-sub'>No matching timeline events</td></tr>";
+  }
+
+  function renderAlerts() {
+    const st = document.getElementById("alert-status-filter").value;
+    const list = (DATA.snapshot.alerts || []).filter(a => st === "all" || a.status === st);
+    document.getElementById("ops-alerts").innerHTML = list.map(a => `
+      <div class="rec-card">
+        <div style="display:flex;justify-content:space-between;">
+          <strong>#${a.id} [${esc(a.domain)}] ${esc(a.title)}</strong>
+          <span class="pill ${a.status === "open" ? "bad" : (a.status === "acked" ? "warn" : "good")}">${esc(a.severity)} • ${esc(a.status)}</span>
+        </div>
+        <div class="kpi-sub">${esc(a.ts_iso)} • rule=${esc(a.rule_id)}</div>
+        ${a.status !== "resolved" ? cliAction(`sysopt --alerts --ack ${a.id}`, "Copy Ack CLI") + cliAction(`sysopt --alerts --resolve ${a.id}`, "Copy Resolve CLI") : ""}
+      </div>
+    `).join("") || "<div class='kpi-sub'>No alerts matching filter.</div>";
+  }
+
+  function offlineSimulate(sc) {
+    const s = DATA.snapshot || {};
+    const tel = s.telemetry || {};
+    const mem = tel.memory || {};
+    const disk = tel.disk || {};
+    const cpu = tel.cpu || {};
+    const pdet = s.battery_detail || {};
+    const freePct = Number(mem.free_pct ?? 35);
+    const totalMb = Number(mem.total_gib || 16) * 1024;
+    let dRam = 0, dDisk = 0, dLoad = 0, dWatt = 0, note = "Offline deterministic projection";
+    if (sc === "docker_up") { dRam = (s.colima || {}).running ? 0 : 1536; dDisk = 0.25; dLoad = 0.45; dWatt = 3.5; }
+    else if (sc === "colima_4cpu_4gb") { dRam = (s.colima || {}).running ? 2048 : 4096; dDisk = 0.5; dLoad = 1.2; dWatt = 5.5; }
+    else if (sc === "browser_tabs_plus_20") { dRam = 1800; dLoad = 0.65; dWatt = 1.8; }
+    else if (sc === "xcode_build") { dRam = 3072; dDisk = 2.5; dLoad = 4.5; dWatt = 12.0; }
+    else if (sc === "on_battery_eco") { dRam = (s.colima || {}).running ? -1024 : 0; dWatt = -2.5; }
+    else if (sc === "cleanup_deep") { dDisk = -Number(((s.storage || {}).total_reclaimable_bytes || 0) / 1073741824); }
+    else if (sc === "idle_all_dev") { dRam = (s.colima || {}).running ? -1536 : -128; dWatt = -3.0; }
+    const projFree = Math.max(0, Math.min(100, (((freePct / 100) * totalMb - dRam) * 100) / totalMb)).toFixed(1);
+    const projDisk = Math.max(0, Number(disk.avail_gib || 0) - dDisk).toFixed(2);
+    const projLoad = Math.max(0, Number(cpu.load_1m || 0) + dLoad).toFixed(2);
+    const projWatt = Math.max(1, Math.abs(Number(pdet.power_watts || 6)) + dWatt).toFixed(2);
+    return { ok: true, scenario: sc, side_effects: "none (offline JS simulation)", projected: { free_pct: projFree, disk_avail_gib: projDisk, load_1m: projLoad, power_watts: projWatt }, notes: [note] };
+  }
+
+  async function runWhatIf() {
+    const custom = (document.getElementById("whatif-custom").value || "").trim();
+    const sc = custom || document.getElementById("whatif-select").value;
+    let res = null;
+    if (window.location.protocol.startsWith("http")) {
+      try {
+        const r = await fetch("/api/what-if?scenario=" + encodeURIComponent(sc));
+        res = await r.json();
+      } catch (_) {}
+    }
+    if (!res) res = offlineSimulate(sc);
+    const el = document.getElementById("whatif-output");
+    if (!res.ok) {
+      el.innerHTML = `<div class="note-warn">${esc(res.error || "Unknown scenario")}</div>`;
+      return;
+    }
+    const p = res.projected || {};
+    el.innerHTML =
+      kv("Scenario", `${res.scenario} (${res.side_effects})`) +
+      kv("Projected Free RAM", `${p.free_pct}%`) +
+      kv("Projected APFS Free", `${p.disk_avail_gib} GiB`) +
+      kv("Projected Load / Power", `${p.load_1m} / ${p.power_watts} W`) +
+      (p.health_score !== undefined ? kv("Projected Health Score", `${p.health_score}/100`) : "") +
+      (res.risk_assessment || res.notes || []).map(n => `<div class="kpi-sub">&bull; ${esc(n)}</div>`).join("");
+  }
+
+  function offlineCopilot(q) {
+    const s = DATA.snapshot || {};
+    const low = (q || "").toLowerCase();
+    const hs = s.health_score || {};
+    const mem = (s.telemetry || {}).memory || {};
+    const sto = s.storage || {};
+    const top = ((s.processes || {}).top_coalitions || [])[0] || {};
+    let ans = `System Health is ${hs.total}/100 (${hs.grade}). Free RAM ${mem.free_pct}% (${mem.vm_pressure_label}), reclaimable ${sto.total_reclaimable_human}.`;
+    let cmds = ["sysopt --health", `sysopt --copilot --ask ${JSON.stringify(q)}`];
+    if (low.includes("ram") || low.includes("memory")) {
+      ans = `RAM is ${mem.free_pct}% free (${mem.vm_pressure_label}, swap ${mem.swap_used}). Top coalition: ${top.name || "—"} (${top.phys_footprint_mb || 0} MiB).`;
+      cmds = ["sysopt --performance", "sysopt --twin --what-if idle_all_dev"];
+    } else if (low.includes("docker") || low.includes("colima")) {
+      const col = s.colima || {};
+      ans = col.running ? `Colima/Docker is running (${col.containers_running} containers, active_cmds=${col.active_docker_cmds}).` : "Colima/Docker VM is stopped (zero VM RAM overhead).";
+      cmds = ["sysopt --docker", "sysopt --services"];
+    } else if (low.includes("disk") || low.includes("recover") || low.includes("space")) {
+      ans = `Safely reclaimable caches/logs: ${sto.total_reclaimable_human || "0 KiB"} (protected paths preserved).`;
+      cmds = ["sysopt --storage", "sysopt --clean --dry-run"];
+    } else if (low.includes("backup")) {
+      const b = s.backups || {};
+      ans = `SHA-256 config backups: ${(b.config_backups || {}).count ?? 0} (recoverable=${b.recoverable}); Time Machine configured=${(b.time_machine || {}).destinations_configured ?? false}.`;
+      cmds = ["sysopt --backups"];
+    } else if (low.includes("crash") || low.includes("incident")) {
+      const inc = s.incidents || {};
+      ans = `DiagnosticReports scanned: ${inc.total_reports ?? 0}.`;
+      cmds = ["sysopt --incidents"];
+    }
+    return { question: q, mode: "offline_snapshot_js", confidence: 0.85, safety_tier: "READ_ONLY", answer: ans, evidence: [{ source: "embedded_snapshot", timestamp: s.timestamp, value: ans }], commands: cmds };
+  }
+
+  async function askCopilot(qText) {
+    const q = (qText || document.getElementById("copilot-input").value || "").trim() || "Is my system healthy?";
+    document.getElementById("copilot-input").value = q;
+    let res = null;
+    if (window.location.protocol.startsWith("http")) {
+      try {
+        const r = await fetch("/api/copilot?q=" + encodeURIComponent(q));
+        if (r.ok) res = await r.json();
+      } catch (_) {}
+    }
+    if (!res) res = offlineCopilot(q);
+    document.getElementById("copilot-output").innerHTML = `
+      <div class="rec-card">
+        <div style="display:flex;justify-content:space-between;gap:8px;">
+          <strong>${esc(res.question)}</strong>
+          <span class="pill good">${esc(res.mode)} • conf=${res.confidence} • ${esc(res.safety_tier)}</span>
+        </div>
+        <div style="margin:6px 0;font-size:13px;">${esc(res.answer)}</div>
+        <div class="kpi-sub">Evidence:</div>
+        ${(res.evidence || []).map(ev => `<div class="mono" style="font-size:11.5px;">&bull; [${esc(ev.source)}] ${esc(ev.value)} (${esc(ev.timestamp)})</div>`).join("")}
+        ${(res.commands || []).slice(0, 3).map(c => cliAction(c, "Copy CLI")).join("")}
+      </div>
+    `;
+  }
+
+  function buildMarkdownReport() {
+    const s = DATA.snapshot || {};
+    const tel = s.telemetry || {};
+    const hs = s.health_score || {};
+    const mem = tel.memory || {};
+    const disk = tel.disk || {};
+    const sec = (s.security || {}).posture || {};
+    const lines = [
+      `# ORBIT System Report (sysopt v${s.version || "3.0.0"})`,
+      `- Timestamp: ${s.timestamp || "—"}`,
+      `- Health Score: **${hs.total ?? 0}/100 (${hs.grade || "—"})**`,
+      `- Memory: ${mem.free_pct ?? "—"}% free of ${mem.total_gib ?? "—"} GiB (Pressure: ${mem.vm_pressure_label || "—"}, Swap: ${mem.swap_used || "—"})`,
+      `- APFS Disk: ${disk.avail_gib ?? "—"} GiB free (${disk.capacity_pct ?? 0}% used), Reclaimable: ${(s.storage || {}).total_reclaimable_human || "0 KiB"}`,
+      `- Security: SIP=${sec.sip_enabled}, Gatekeeper=${sec.gatekeeper_enabled}, Firewall=${sec.firewall_enabled}, FileVault=${sec.filevault_enabled}`,
+      `- Applications: ${(s.applications || {}).total_apps ?? 0} total (${(s.compatibility || {}).rosetta_only_count ?? 0} Rosetta-only)`,
+      `- Incidents: ${(s.incidents || {}).total_reports ?? 0} diagnostic reports`,
+      `- Alerts: ${(s.alerts || []).filter(a => a.status === "open").length} open | Pending Approvals: ${(s.approvals || []).filter(a => a.status === "pending").length}`,
+      ``,
+      `## Top Recommendations`,
+      ...(s.recommendations || []).map(r => `- **[${r.priority}]** ${r.title} (${r.detail}) — \\`${r.command}\\``),
+    ];
+    return lines.join("\\n") + "\\n";
+  }
+
+  function downloadFile(filename, mime, content) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = filename; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  document.getElementById("tabs").addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".tab");
+    if (!btn) return;
+    document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+    document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
+    btn.classList.add("active");
+    const panel = document.getElementById("panel-" + btn.dataset.tab);
+    if (panel) panel.classList.add("active");
+  });
+
+  document.getElementById("nav-filter").addEventListener("input", (ev) => {
+    const q = (ev.target.value || "").toLowerCase();
+    document.querySelectorAll("#tabs .tab").forEach(btn => {
+      btn.style.display = (!q || btn.textContent.toLowerCase().includes(q)) ? "flex" : "none";
+    });
+  });
+
+  document.addEventListener("click", (ev) => {
+    const cp = ev.target.closest(".copy-cli-btn");
+    if (cp) { copyText(cp.dataset.cli || "", cp); return; }
+    const pre = ev.target.closest(".copilot-preset");
+    if (pre) { askCopilot(pre.dataset.q || ""); }
+  });
+
+  document.getElementById("proc-filter").addEventListener("input", renderProcTable);
+  document.getElementById("net-flow-filter").addEventListener("input", renderNetFlows);
+  document.getElementById("sec-net-filter").addEventListener("input", renderSecNet);
+  document.getElementById("apps-filter").addEventListener("input", renderAppsTable);
+  document.getElementById("apps-compat-filter").addEventListener("change", renderAppsTable);
+  document.getElementById("dev-filter").addEventListener("input", renderDevTools);
+  document.getElementById("inc-filter").addEventListener("input", renderIncidentsTable);
+  document.getElementById("tl-domain-filter").addEventListener("change", renderTimelineTable);
+  document.getElementById("tl-text-filter").addEventListener("input", renderTimelineTable);
+  document.getElementById("alert-status-filter").addEventListener("change", renderAlerts);
+  document.getElementById("whatif-run-btn").addEventListener("click", runWhatIf);
+  document.getElementById("copilot-ask-btn").addEventListener("click", () => askCopilot());
+  document.getElementById("copilot-input").addEventListener("keydown", (ev) => { if (ev.key === "Enter") askCopilot(); });
+
+  document.querySelectorAll("#panel-processes th[data-sort]").forEach(th => {
+    th.addEventListener("click", () => {
+      const k = th.dataset.sort;
+      procSort.dir = procSort.key === k ? -procSort.dir : -1;
+      procSort.key = k;
+      renderProcTable();
+    });
+  });
+
+  document.getElementById("export-json-btn").addEventListener("click", () => {
+    downloadFile("sysopt-orbit-snapshot.json", "application/json", JSON.stringify(DATA.snapshot, null, 2));
+  });
+  document.getElementById("export-md-btn").addEventListener("click", () => {
+    downloadFile("sysopt-orbit-report.md", "text/markdown;charset=utf-8", buildMarkdownReport());
+  });
+
+  renderAll();
+  runWhatIf();
+
+  // Only poll relative endpoints when running over HTTP via `sysopt --serve` (never file://)
+  if (window.location.protocol.startsWith("http")) {
+    const lp = document.getElementById("live-pill");
+    lp.textContent = "Live Real-Time (1s)";
+    lp.className = "pill good";
+    let tick = 0;
+    setInterval(async () => {
+      if (document.visibilityState !== "visible") return;
+      tick += 1;
+      try {
+        const sr = await fetch("/api/snapshot");
+        if (sr.ok) DATA.snapshot = await sr.json();
+        if (tick % 5 === 0) {
+          const hr = await fetch("/api/history");
+          if (hr.ok) DATA.history = await hr.json();
+        }
+        renderAll();
+      } catch (_) {}
+    }, 1000);
+  }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def generate_dashboard_html(
+    snapshot: Dict[str, Any], history_data: Optional[Dict[str, Any]] = None
+) -> str:
+    """Build self-contained offline 18-section dark-mode HTML dashboard (zero CDNs, zero file:// fetch)."""
+    payload = {
+        "snapshot": snapshot,
+        "history": history_data or {"telemetry": [], "cleanup_events": []},
+    }
+    embedded_json = _safe_json_for_script(payload)
+    ver = html.escape(str(snapshot.get("version", "3.0.0")))
+    return (
+        _HTML_TEMPLATE.replace("__VERSION__", ver).replace("__EMBEDDED_JSON__", embedded_json)
+    )
+
+
+def write_gui_dashboard(
+    snapshot: Dict[str, Any],
+    history_data: Dict[str, Any],
+    dry_run: bool = False,
+    open_browser: bool = True,
+) -> Dict[str, Any]:
+    """Atomically write offline dashboard.html and optionally open it via macOS `open`."""
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "path": DASHBOARD_HTML,
+            "opened": False,
+            "message": f"[dry-run] Would generate {DASHBOARD_HTML}"
+            + (" and open in browser" if open_browser else ""),
+        }
+    content = generate_dashboard_html(snapshot, history_data)
+    atomic_write_text(DASHBOARD_HTML, content, mode=0o644)
+    opened = False
+    if open_browser:
+        try:
+            subprocess.Popen(
+                ["open", DASHBOARD_HTML],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            opened = True
+        except OSError:
+            opened = False
+    return {
+        "ok": True,
+        "dry_run": False,
+        "path": DASHBOARD_HTML,
+        "bytes": len(content.encode("utf-8")),
+        "opened": opened,
+    }
+
+
+_ALLOWED_SECTION_SLUGS = frozenset(
+    {
+        "overview",
+        "resources",
+        "processes",
+        "storage",
+        "battery_thermal",
+        "display_peripherals",
+        "sleep_wake",
+        "network",
+        "security",
+        "privacy",
+        "applications",
+        "developer",
+        "docker",
+        "postgres",
+        "backups",
+        "incidents",
+        "timeline",
+        "forecast_twin",
+        "governor_autopilot",
+        "alerts_approvals_plugins_copilot",
+        "health",
+        "performance",
+        "battery",
+        "thermal",
+        "services",
+        "compatibility",
+        "predictions",
+        "forecast",
+        "twin",
+        "governor",
+        "alerts",
+        "approvals",
+        "effectiveness",
+        "plugins",
+        "recommendations",
+        "history",
+    }
+)
+
+
+def _build_section_mapping(snap: Dict[str, Any], history_fn: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
+    """Return mapping covering all 18 Command Center sections + docker/postgres + legacy v2 aliases."""
+    tel = snap.get("telemetry") or {}
+    return {
+        # Canonical 18 Command Center sections
+        "overview": {
+            "health_score": snap.get("health_score"),
+            "memory": snap.get("memory"),
+            "disk": snap.get("disk"),
+            "power": snap.get("power"),
+            "sysload": snap.get("sysload"),
+            "colima": snap.get("colima"),
+            "top_apps": snap.get("top_apps"),
+            "alerts_open": sum(1 for a in (snap.get("alerts") or []) if a.get("status") == "open"),
+            "approvals_pending": sum(1 for a in (snap.get("approvals") or []) if a.get("status") == "pending"),
+            "correlations": (snap.get("forecast") or {}).get("correlations"),
+        },
+        "resources": {
+            "cpu_usage": snap.get("cpu_usage"),
+            "cpu": tel.get("cpu"),
+            "memory": tel.get("memory"),
+            "disk_io": tel.get("disk_io"),
+        },
+        "processes": snap.get("processes"),
+        "storage": snap.get("storage"),
+        "battery_thermal": {
+            "power": tel.get("power"),
+            "sysload": tel.get("sysload"),
+            "battery_detail": snap.get("battery_detail"),
+        },
+        "display_peripherals": {
+            "display": snap.get("display"),
+            "peripherals": snap.get("peripherals"),
+        },
+        "sleep_wake": {
+            "sleep_wake": snap.get("sleep_wake"),
+            "boot": snap.get("boot"),
+        },
+        "network": snap.get("network"),
+        "security": snap.get("security"),
+        "privacy": snap.get("privacy"),
+        "applications": {
+            "applications": snap.get("applications"),
+            "compatibility": snap.get("compatibility"),
+        },
+        "developer": {
+            "developer": snap.get("developer"),
+            "services": snap.get("services"),
+            "docker": snap.get("docker"),
+            "postgres": snap.get("postgres"),
+        },
+        "docker": snap.get("docker"),
+        "postgres": snap.get("postgres"),
+        "backups": snap.get("backups"),
+        "incidents": snap.get("incidents"),
+        "timeline": snap.get("timeline"),
+        "forecast_twin": {
+            "predictions": snap.get("predictions"),
+            "forecast": snap.get("forecast"),
+            "twin": snap.get("twin"),
+            "history": history_fn(),
+        },
+        "governor_autopilot": {
+            "governor": snap.get("governor"),
+            "effectiveness": snap.get("effectiveness"),
+            "recommendations": snap.get("recommendations"),
+        },
+        "alerts_approvals_plugins_copilot": {
+            "alerts": snap.get("alerts"),
+            "approvals": snap.get("approvals"),
+            "plugins": snap.get("plugins"),
+            "copilot": {"mode": "local_deterministic", "endpoint": "/api/copilot?q=..."},
+        },
+        # Legacy v2 & individual domain aliases
+        "health": snap.get("health_score"),
+        "performance": {
+            "cpu_usage": snap.get("cpu_usage"),
+            "cpu": tel.get("cpu"),
+            "memory": tel.get("memory"),
+            "disk_io": tel.get("disk_io"),
+            "processes": snap.get("processes"),
+        },
+        "battery": snap.get("battery_detail"),
+        "thermal": {
+            "sysload": tel.get("sysload"),
+            "adaptive_profile": (snap.get("battery_detail") or {}).get("adaptive_profile"),
+        },
+        "services": snap.get("services"),
+        "compatibility": snap.get("compatibility"),
+        "predictions": snap.get("predictions"),
+        "forecast": snap.get("forecast"),
+        "twin": snap.get("twin"),
+        "governor": snap.get("governor"),
+        "alerts": snap.get("alerts"),
+        "approvals": snap.get("approvals"),
+        "effectiveness": snap.get("effectiveness"),
+        "plugins": snap.get("plugins"),
+        "recommendations": snap.get("recommendations"),
+        "history": history_fn(),
+    }
+
+
+def serve_dashboard(
+    cfg: Dict[str, int],
+    snapshot_fn: Callable[[], Dict[str, Any]],
+    history_fn: Callable[[], Dict[str, Any]],
+    open_browser: bool = True,
+    copilot_fn: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
+    what_if_fn: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
+) -> int:
+    """Start read-only 127.0.0.1:0 HTTP dashboard server (refuses LaunchAgent)."""
+    if is_launched_by_launchd():
+        sys.stderr.write("sys-auto-optimize: --serve is interactive-only and cannot run inside LaunchAgent.\n")
+        return 1
+
+    idle_timeout = int(cfg.get("SERVE_IDLE_TIMEOUT", 600))
+    state = {"last_activity": time.monotonic()}
+    snap_cache: Dict[str, Any] = {"ts": 0.0, "data": None}
+    snap_lock = threading.Lock()
+    stop_event = threading.Event()
+
+    def _get_snap() -> Dict[str, Any]:
+        with snap_lock:
+            now_m = time.monotonic()
+            if snap_cache["data"] is not None and (now_m - snap_cache["ts"]) < 1.0:
+                return snap_cache["data"]
+            fresh = snapshot_fn()
+            snap_cache["data"] = fresh
+            snap_cache["ts"] = time.monotonic()
+            return fresh
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        timeout = 5.0
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _valid_host(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            port = self.server.server_port
+            return host in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+        def _send_bytes(self, code: int, ctype: str, data: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if ctype.startswith("text/html"):
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'",
+                )
+                self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            if not self._valid_host():
+                self._send_bytes(403, "text/plain; charset=utf-8", b"Forbidden Host\n")
+                return
+            state["last_activity"] = time.monotonic()
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            if path == "/" or path == "/index.html":
+                snap = _get_snap()
+                hist = history_fn()
+                body = generate_dashboard_html(snap, hist).encode("utf-8")
+                self._send_bytes(200, "text/html; charset=utf-8", body)
+            elif path == "/api/snapshot":
+                snap = _get_snap()
+                self._send_bytes(200, "application/json; charset=utf-8", json.dumps(snap).encode("utf-8"))
+            elif path == "/api/history":
+                hist = history_fn()
+                self._send_bytes(200, "application/json; charset=utf-8", json.dumps(hist).encode("utf-8"))
+            elif path == "/api/copilot":
+                q = (qs.get("q") or [""])[0].strip()
+                if not q or len(q) > 512:
+                    err = (
+                        "Missing required query parameter 'q'"
+                        if not q
+                        else "Query parameter 'q' exceeds 512 characters"
+                    )
+                    self._send_bytes(
+                        400,
+                        "application/json; charset=utf-8",
+                        json.dumps({"ok": False, "error": err}).encode("utf-8"),
+                    )
+                    return
+                snap = _get_snap()
+                if copilot_fn is not None:
+                    res = copilot_fn(q, snap)
+                else:
+                    from sys_optimizer.copilot import answer_question
+
+                    res = answer_question(q, snapshot=snap)
+                self._send_bytes(200, "application/json; charset=utf-8", json.dumps(res).encode("utf-8"))
+            elif path == "/api/what-if":
+                scenario = (qs.get("scenario") or [""])[0].strip()
+                if not scenario or len(scenario) > 512:
+                    err = (
+                        "Missing required query parameter 'scenario'"
+                        if not scenario
+                        else "Query parameter 'scenario' exceeds 512 characters"
+                    )
+                    self._send_bytes(
+                        400,
+                        "application/json; charset=utf-8",
+                        json.dumps({"ok": False, "error": err}).encode("utf-8"),
+                    )
+                    return
+                snap = _get_snap()
+                if what_if_fn is not None:
+                    res = what_if_fn(scenario, snap)
+                else:
+                    from sys_optimizer.twin import simulate_what_if
+
+                    res = simulate_what_if(scenario, snapshot=snap)
+                code = 200 if res.get("ok") else 400
+                self._send_bytes(code, "application/json; charset=utf-8", json.dumps(res).encode("utf-8"))
+            elif path.startswith("/api/section/"):
+                sec_name = path[len("/api/section/") :].strip("/")
+                if sec_name not in _ALLOWED_SECTION_SLUGS:
+                    self._send_bytes(404, "application/json; charset=utf-8", b'{"error":"unknown_section"}')
+                    return
+                snap = _get_snap()
+                mapping = _build_section_mapping(snap, history_fn)
+                if sec_name not in mapping:
+                    self._send_bytes(404, "application/json; charset=utf-8", b'{"error":"unknown_section"}')
+                    return
+                self._send_bytes(200, "application/json; charset=utf-8", json.dumps(mapping[sec_name]).encode("utf-8"))
+            else:
+                self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found\n")
+
+        def _reject(self) -> None:
+            if not self._valid_host():
+                self._send_bytes(403, "text/plain; charset=utf-8", b"Forbidden Host\n")
+                return
+            self._send_bytes(405, "text/plain; charset=utf-8", b"Method Not Allowed (read-only)\n")
+
+        do_POST = _reject
+        do_PUT = _reject
+        do_DELETE = _reject
+        do_PATCH = _reject
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.daemon_threads = True
+    port = server.server_port
+    url = f"http://127.0.0.1:{port}/"
+
+    def _shutdown_monitor() -> None:
+        while not stop_event.wait(2.0):
+            if time.monotonic() - state["last_activity"] >= idle_timeout:
+                stop_event.set()
+                server.shutdown()
+                break
+
+    def _sig_handler(signum, frame) -> None:
+        stop_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    old_int = signal.signal(signal.SIGINT, _sig_handler)
+    old_term = signal.signal(signal.SIGTERM, _sig_handler)
+
+    mon = threading.Thread(target=_shutdown_monitor, daemon=True)
+    mon.start()
+
+    sys.stdout.write(f"Listening on {url} (read-only 127.0.0.1, idle auto-shutdown={idle_timeout}s)\n")
+    sys.stdout.flush()
+
+    if open_browser:
+        try:
+            subprocess.Popen(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        stop_event.set()
+        server.server_close()
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGTERM, old_term)
+    return 0

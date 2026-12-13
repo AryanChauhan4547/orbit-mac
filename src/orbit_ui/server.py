@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""ORBIT 2.0 Local-Only Zero-Daemon Web UI Server (127.0.0.1, Python 3.14 stdlib only)."""
+
+import concurrent.futures
+import gzip
+import json
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
+
+HOME = os.path.expanduser("~")
+OPT_DIR = os.path.join(HOME, ".local", "share", "sys-optimizer")
+DB_PATH = os.path.join(OPT_DIR, "history.db")
+BACKUPS_DIR = os.path.join(OPT_DIR, "backups")
+SYSOPT_BIN = os.path.join(HOME, ".local", "bin", "sysopt")
+EMERGENCY_FILE = os.path.join(HOME, ".config", "sys-optimizer.emergency-disable")
+UI_DIR = os.path.join(HOME, ".local", "share", "orbit-ui")
+INDEX_HTML_PATH = os.path.join(UI_DIR, "index.html")
+REBOOT_BASELINE_PATH = os.path.join(UI_DIR, "reboot_baseline.json")
+
+PROTECTED_PATHS = (
+    ("Colima VM", os.path.join(HOME, ".colima")),
+    ("PostgreSQL Data", os.path.join(HOME, ".local", "pgdata")),
+    ("Postgres.app", os.path.join(HOME, "Applications", "Postgres.app")),
+    ("Playwright Cache", os.path.join(HOME, "Library", "Caches", "ms-playwright")),
+    ("Safari Data", os.path.join(HOME, "Library", "Safari")),
+)
+
+
+def open_ro_db(db_path: str = DB_PATH) -> sqlite3.Connection:
+    """Open history.db in strict read-only URI mode with PRAGMA query_only = ON."""
+    uri = f"file:{urllib.request.pathname2url(os.path.abspath(db_path))}?mode=ro&immutable=0"
+    conn = sqlite3.connect(uri, uri=True, timeout=3.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -8000")
+    return conn
+
+
+def _run_cmd(cmd: List[str], timeout: float = 15.0) -> Tuple[int, str, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def _run_sysopt_json(flag: str, timeout: float = 15.0) -> Dict[str, Any]:
+    rc, out, err = _run_cmd([SYSOPT_BIN, flag, "--json"], timeout=timeout)
+    if rc == 0 and out.strip():
+        try:
+            return json.loads(out)
+        except ValueError:
+            return {"_error": "invalid_json", "_raw": out[:300]}
+    return {"_error": err.strip() or f"rc={rc}"}
+
+
+def get_launchagent_info() -> Dict[str, Any]:
+    uid = os.getuid()
+    rc, out, _ = _run_cmd(["launchctl", "print", f"gui/{uid}/com.user.sys-optimizer"], timeout=5.0)
+    runs = None
+    last_exit = None
+    state = "unknown"
+    interval = 300
+    if rc == 0 and out:
+        m = re.search(r"runs\s*=\s*(\d+)", out)
+        if m:
+            runs = int(m.group(1))
+        m = re.search(r"last exit code\s*=\s*(-?\d+)", out)
+        if m:
+            last_exit = int(m.group(1))
+        m = re.search(r"^\s*state\s*=\s*(.+)$", out, re.MULTILINE)
+        if m:
+            state = m.group(1).strip()
+        m = re.search(r"run interval\s*=\s*(\d+)", out)
+        if m:
+            interval = int(m.group(1))
+    return {
+        "loaded": rc == 0,
+        "state": state,
+        "runs": runs,
+        "last_exit_code": last_exit,
+        "interval_sec": interval,
+    }
+
+
+def query_db_summary(db_path: str = DB_PATH) -> Dict[str, Any]:
+    conn = open_ro_db(db_path)
+    try:
+        schema_ver = conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0]
+        counts = {}
+        for tbl in ("telemetry_samples", "network_samples", "governor_transitions", "cleanup_events", "effectiveness_log", "benchmark_runs"):
+            counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+
+        latest_tel = conn.execute("SELECT epoch, ts_iso FROM telemetry_samples ORDER BY epoch DESC LIMIT 1").fetchone()
+        min_tel = conn.execute("SELECT MIN(epoch) FROM telemetry_samples").fetchone()[0]
+        max_tel = conn.execute("SELECT MAX(epoch) FROM telemetry_samples").fetchone()[0]
+        elapsed_hrs = round(max(0, int(max_tel) - int(min_tel)) / 3600.0, 2) if (min_tel and max_tel) else 0.0
+
+        # Real cleanup stats (only actual unlink/cleanup rules, not snapshot/accept_baseline)
+        cleanup_rows = [dict(r) for r in conn.execute(
+            "SELECT id, epoch, ts_iso, source, rule_id, action, target, bytes_reclaimed, status, detail_json "
+            "FROM cleanup_events ORDER BY id DESC LIMIT 50"
+        ).fetchall()]
+        real_bytes = sum(int(r.get("bytes_reclaimed") or 0) for r in cleanup_rows)
+        real_deletions = sum(
+            1 for r in cleanup_rows
+            if r.get("rule_id") in ("orbit_housekeeping", "orbit_micro_housekeeping", "orbit_deep_housekeeping", "heavy_cleanup")
+            and int(r.get("bytes_reclaimed") or 0) > 0
+        )
+
+        # Latest benchmark
+        bench_rows = [dict(r) for r in conn.execute(
+            "SELECT id, epoch, suite, profile, status, duration_ms, network_down_mbps, network_up_mbps, network_rpm "
+            "FROM benchmark_runs ORDER BY id DESC LIMIT 15"
+        ).fetchall()]
+
+        # Circuit breaker
+        cb_row = conn.execute("SELECT payload_json FROM kv_cache WHERE key='orbit_m6_circuit_breaker'").fetchone()
+        cb_open = False
+        now = int(time.time())
+        if cb_row and cb_row[0]:
+            try:
+                cb_data = json.loads(cb_row[0])
+                for v in (cb_data.values() if isinstance(cb_data, dict) else []):
+                    if isinstance(v, dict) and now < int(v.get("open_until") or 0):
+                        cb_open = True
+            except ValueError:
+                pass
+
+        # Latest network_samples row for resilient fallback
+        latest_net_row = conn.execute(
+            "SELECT iface, dns_latency_ms, gateway_rtt_ms, link_speed_mbps, vpn_active FROM network_samples ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        latest_net = dict(latest_net_row) if latest_net_row else None
+
+        # Daily latency baseline & daily 8-point self-test from kv_cache
+        daily_lat = None
+        daily_st = None
+        for kv_k in ("orbit_daily_latency_last_run", "orbit_daily_selftest_last_run"):
+            kv_r = conn.execute("SELECT payload_json FROM kv_cache WHERE key = ?", (kv_k,)).fetchone()
+            if kv_r and kv_r[0]:
+                try:
+                    parsed_kv = json.loads(kv_r[0])
+                    if kv_k == "orbit_daily_latency_last_run":
+                        daily_lat = parsed_kv
+                    else:
+                        daily_st = parsed_kv
+                except ValueError:
+                    pass
+
+        return {
+            "schema_version": str(schema_ver),
+            "counts": counts,
+            "last_telemetry_epoch": int(latest_tel["epoch"]) if latest_tel else None,
+            "last_telemetry_iso": latest_tel["ts_iso"] if latest_tel else None,
+            "burnin_elapsed_hours": elapsed_hrs,
+            "cleanup_real_bytes_reclaimed": real_bytes,
+            "cleanup_real_deletion_events": real_deletions,
+            "latest_benchmark": bench_rows[0] if bench_rows else None,
+            "latest_network_sample": latest_net,
+            "circuit_breaker": "OPEN" if cb_open else "CLOSED",
+            "daily_latency_last_run": daily_lat,
+            "daily_selftest_last_run": daily_st,
+        }
+    finally:
+        conn.close()
+
+
+def query_history_data(db_path: str = DB_PATH, range_key: str = "24h") -> Dict[str, Any]:
+    now = int(time.time())
+    cutoffs = {"1h": now - 3600, "6h": now - 21600, "24h": now - 86400, "all": 0}
+    since = cutoffs.get(range_key, cutoffs["24h"])
+
+    conn = open_ro_db(db_path)
+    try:
+        tel = [dict(r) for r in conn.execute(
+            "SELECT epoch, ts_iso, free_pct, vm_pressure, cpu_user_pct, cpu_sys_pct, load_1m, "
+            "disk_avail_bytes, disk_cap_pct, battery_pct, on_battery, battery_power_mw, health_score "
+            "FROM telemetry_samples WHERE epoch >= ? ORDER BY epoch ASC LIMIT 500",
+            (since,),
+        ).fetchall()]
+
+        net = [dict(r) for r in conn.execute(
+            "SELECT epoch, iface, rx_bytes, tx_bytes, dns_latency_ms, gateway_rtt_ms, link_speed_mbps, vpn_active, quality_source "
+            "FROM network_samples WHERE epoch >= ? ORDER BY epoch ASC LIMIT 500",
+            (since,),
+        ).fetchall()]
+
+        gov = [dict(r) for r in conn.execute(
+            "SELECT id, epoch, from_mode, to_mode, reason, trigger_metric, trigger_value, power_source "
+            "FROM governor_transitions ORDER BY id DESC LIMIT 30"
+        ).fetchall()]
+
+        clean = [dict(r) for r in conn.execute(
+            "SELECT id, epoch, ts_iso, source, rule_id, action, target, bytes_reclaimed, status "
+            "FROM cleanup_events ORDER BY id DESC LIMIT 30"
+        ).fetchall()]
+
+        bench = [dict(r) for r in conn.execute(
+            "SELECT id, epoch, suite, profile, status, duration_ms, network_down_mbps, network_up_mbps, network_rpm "
+            "FROM benchmark_runs ORDER BY id DESC LIMIT 20"
+        ).fetchall()]
+
+        eff = [dict(r) for r in conn.execute(
+            "SELECT id, epoch, rule_id, action, delta_summary, bytes_reclaimed "
+            "FROM effectiveness_log ORDER BY id DESC LIMIT 20"
+        ).fetchall()]
+
+        return {
+            "range": range_key,
+            "telemetry": tel,
+            "network": net,
+            "events": {
+                "governor": gov,
+                "cleanup": clean,
+                "benchmarks": bench,
+                "effectiveness": eff,
+            },
+        }
+    finally:
+        conn.close()
+
+
+def collect_live_snapshot(db_path: str = DB_PATH, emergency_file: str = EMERGENCY_FILE) -> Dict[str, Any]:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        f_status = ex.submit(_run_sysopt_json, "--status", 15.0)
+        f_gov = ex.submit(_run_sysopt_json, "--governor", 15.0)
+        f_net = ex.submit(_run_sysopt_json, "--network-diagnose", 15.0)
+        f_app = ex.submit(_run_sysopt_json, "--app-policies", 15.0)
+        f_la = ex.submit(get_launchagent_info)
+        status_d = f_status.result()
+        gov_d = f_gov.result()
+        net_d = f_net.result()
+        app_d = f_app.result()
+        la_d = f_la.result()
+
+    db_sum = query_db_summary(db_path)
+    now = int(time.time())
+    last_ep = db_sum.get("last_telemetry_epoch")
+    next_tick_sec = None
+    if last_ep:
+        rem = (int(last_ep) + int(la_d.get("interval_sec") or 300)) - now
+        next_tick_sec = max(0, rem)
+
+    backups: List[str] = []
+    if os.path.isdir(BACKUPS_DIR):
+        backups = sorted(
+            [d for d in os.listdir(BACKUPS_DIR) if os.path.isdir(os.path.join(BACKUPS_DIR, d))],
+            reverse=True,
+        )[:12]
+
+    reboot_base = None
+    if os.path.isfile(REBOOT_BASELINE_PATH):
+        try:
+            with open(REBOOT_BASELINE_PATH, "r", encoding="utf-8") as f:
+                reboot_base = json.load(f)
+        except Exception:
+            reboot_base = None
+
+    gov_obj = gov_d.get("governor_m3") or status_d.get("governor_m3") or {}
+    if not gov_obj.get("self_resource_budget"):
+        import resource as _res
+        self_mb = round(float(_res.getrusage(_res.RUSAGE_SELF).ru_maxrss) / (1024.0 * 1024.0), 2)
+        gov_obj = {**gov_obj, "self_resource_budget": {"ok": self_mb <= 128.0, "self_rss_mb": self_mb, "budget_mb": 128.0}}
+
+    net_obj = net_d.get("network_diagnose") or {}
+    if not (net_obj.get("dns_probe") or {}).get("latency_ms") and db_sum.get("latest_network_sample"):
+        ln = db_sum["latest_network_sample"]
+        net_obj = {
+            **net_obj,
+            "primary_interface": net_obj.get("primary_interface") or ln.get("iface"),
+            "dns_probe": net_obj.get("dns_probe") or {"status": "from_db", "latency_ms": ln.get("dns_latency_ms")},
+            "gateway_probe": net_obj.get("gateway_probe") or {"status": "from_db", "rtt_ms": ln.get("gateway_rtt_ms")},
+            "vpn": net_obj.get("vpn") or {"vpn_active": ln.get("vpn_active")},
+        }
+
+    return {
+        "ts_epoch": now,
+        "ts_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "emergency_paused": os.path.exists(emergency_file),
+        "launchagent": {**la_d, "next_tick_sec": next_tick_sec},
+        "status": status_d,
+        "governor": gov_obj,
+        "network": net_obj,
+        "app_policies": app_d.get("app_policies") or status_d.get("app_policies") or {},
+        "db": db_sum,
+        "protected_paths": [{"label": lbl, "path": p, "intact": os.path.exists(p)} for lbl, p in PROTECTED_PATHS],
+        "backups": backups,
+        "reboot_baseline": reboot_base,
+    }
+
+
+def toggle_emergency_pause(emergency_file: str = EMERGENCY_FILE) -> Dict[str, Any]:
+    """Safely toggle ONLY the emergency-disable sentinel file; never edits sys-optimizer.conf."""
+    if os.path.exists(emergency_file):
+        os.unlink(emergency_file)
+        return {"ok": True, "emergency_paused": False, "action": "resumed"}
+    os.makedirs(os.path.dirname(os.path.abspath(emergency_file)), exist_ok=True)
+    with open(emergency_file, "w", encoding="utf-8") as f:
+        f.write(f"paused_by_orbit_ui={int(time.time())}\n")
+    os.chmod(emergency_file, 0o600)
+    return {"ok": True, "emergency_paused": True, "action": "paused"}
+
+
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 47821,
+    db_path: str = DB_PATH,
+    emergency_file: str = EMERGENCY_FILE,
+    index_html_path: str = INDEX_HTML_PATH,
+) -> Tuple[ThreadingHTTPServer, str]:
+    if host not in ("127.0.0.1", "localhost"):
+        raise ValueError("orbit-ui strictly binds to 127.0.0.1 only")
+    token = secrets.token_urlsafe(24)
+
+    # Stale-While-Revalidate (SWR) in-memory cache (exists ONLY while UI server runs)
+    cache_lock = threading.Lock()
+    snap_state: Dict[str, Any] = {"data": None, "ts": 0.0, "refreshing": False}
+    hist_state: Dict[str, Dict[str, Any]] = {}
+    SNAP_TTL_SEC = 10.0
+    HIST_TTL_SEC = 15.0
+
+    def _refresh_snapshot_bg() -> None:
+        try:
+            fresh = collect_live_snapshot(db_path=db_path, emergency_file=emergency_file)
+            with cache_lock:
+                snap_state["data"] = fresh
+                snap_state["ts"] = time.monotonic()
+        except Exception:
+            pass
+        finally:
+            with cache_lock:
+                snap_state["refreshing"] = False
+
+    def _get_snapshot_swr(force: bool = False) -> Dict[str, Any]:
+        t0 = time.monotonic()
+        if force:
+            fresh = collect_live_snapshot(db_path=db_path, emergency_file=emergency_file)
+            with cache_lock:
+                snap_state["data"] = fresh
+                snap_state["ts"] = time.monotonic()
+                snap_state["refreshing"] = False
+            out = dict(fresh)
+            out["api_latency_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+            out["cache_status"] = "forced"
+            return out
+
+        now_m = time.monotonic()
+        with cache_lock:
+            cached = snap_state["data"]
+            age = now_m - snap_state["ts"]
+            if cached is not None:
+                status = "hit"
+                if age >= SNAP_TTL_SEC:
+                    status = "stale"
+                    if not snap_state["refreshing"]:
+                        snap_state["refreshing"] = True
+                        threading.Thread(target=_refresh_snapshot_bg, daemon=True).start()
+                out = dict(cached)
+                out["api_latency_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+                out["cache_status"] = status
+                return out
+
+        # Cold miss: populate synchronously once
+        fresh = collect_live_snapshot(db_path=db_path, emergency_file=emergency_file)
+        with cache_lock:
+            snap_state["data"] = fresh
+            snap_state["ts"] = time.monotonic()
+            snap_state["refreshing"] = False
+        out = dict(fresh)
+        out["api_latency_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+        out["cache_status"] = "miss"
+        return out
+
+    def _get_history_swr(rng: str, force: bool = False) -> Dict[str, Any]:
+        now_m = time.monotonic()
+        if not force:
+            with cache_lock:
+                ent = hist_state.get(rng)
+                if ent is not None and (now_m - ent["ts"]) < HIST_TTL_SEC:
+                    return ent["data"]
+        fresh = query_history_data(db_path=db_path, range_key=rng)
+        with cache_lock:
+            hist_state[rng] = {"data": fresh, "ts": time.monotonic()}
+        return fresh
+
+    def _invalidate_caches() -> None:
+        with cache_lock:
+            snap_state["ts"] = 0.0
+            snap_state["data"] = None
+            hist_state.clear()
+
+    # Pre-warm initial snapshot on startup so first browser paint is fast
+    with cache_lock:
+        snap_state["refreshing"] = True
+    threading.Thread(target=_refresh_snapshot_bg, daemon=True).start()
+
+    class OrbitHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_bytes(self, code: int, content_type: str, raw: bytes) -> None:
+            ae = (self.headers.get("Accept-Encoding") or "").lower()
+            use_gzip = "gzip" in ae and len(raw) >= 256
+            body = gzip.compress(raw, compresslevel=5) if use_gzip else raw
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+            raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            self._send_bytes(code, "application/json; charset=utf-8", raw)
+
+        def _check_token(self) -> bool:
+            hdr = self.headers.get("X-Orbit-Token", "")
+            return bool(hdr and secrets.compare_digest(hdr, token))
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            if path in ("/", "/index.html"):
+                try:
+                    with open(index_html_path, "r", encoding="utf-8") as _f:
+                        html = _f.read()
+                    html = html.replace("__ORBIT_CSRF_TOKEN__", token)
+                    self._send_bytes(200, "text/html; charset=utf-8", html.encode("utf-8"))
+                except OSError as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+            if path == "/api/snapshot":
+                try:
+                    force_q = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(200, _get_snapshot_swr(force=force_q))
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+            if path == "/api/history":
+                rng = (qs.get("range") or ["24h"])[0]
+                force_q = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+                try:
+                    self._send_json(200, _get_history_swr(rng, force=force_q))
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(404, {"ok": False, "error": "not_found"})
+
+        def do_POST(self) -> None:
+            if not self._check_token():
+                self._send_json(403, {"ok": False, "error": "invalid_or_missing_token"})
+                return
+            path = urllib.parse.urlparse(self.path).path
+            if path == "/api/action/emergency-pause":
+                try:
+                    res = toggle_emergency_pause(emergency_file=emergency_file)
+                    _invalidate_caches()
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+            if path == "/api/action/doctor":
+                rc, out, err = _run_cmd([SYSOPT_BIN, "--doctor"], timeout=20.0)
+                self._send_json(200, {"ok": rc == 0, "rc": rc, "output": out, "stderr": err})
+                return
+            if path == "/api/action/network-quality":
+                rc, out, err = _run_cmd([SYSOPT_BIN, "--network-quality", "--confirm", "--json"], timeout=45.0)
+                _invalidate_caches()
+                parsed_out: Any = None
+                try:
+                    parsed_out = json.loads(out) if out.strip() else None
+                except ValueError:
+                    parsed_out = None
+                self._send_json(200, {"ok": rc == 0, "rc": rc, "result": parsed_out, "stderr": err[:300]})
+                return
+            if path == "/api/action/shutdown":
+                self._send_json(200, {"ok": True, "message": "shutting_down"})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            self._send_json(404, {"ok": False, "error": "unknown_action"})
+
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", port), OrbitHandler)
+    except OSError:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), OrbitHandler)
+    return srv, token

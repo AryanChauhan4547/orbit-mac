@@ -1,0 +1,143 @@
+# ORBIT 2.1 — Autonomous, Zero-Sudo macOS Optimization & Telemetry
+
+[![macOS](https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon%20%26%20Intel-000000?logo=apple)](https://www.apple.com/macos/)
+[![Python](https://img.shields.io/badge/Python-3.9%E2%80%933.14%20(stdlib%20only)-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Zero Sudo](https://img.shields.io/badge/Privileges-Zero%20Sudo-brightgreen.svg)](#honest-scope)
+[![Zero Daemon](https://img.shields.io/badge/UI%20Architecture-Zero%20Daemon%20(0%20MB%20Idle)-blue.svg)](#architecture)
+
+ORBIT is a lightweight, local-first, zero-sudo macOS maintenance, adaptive resource governance, network diagnostics, and telemetry platform built with Python's standard library and SQLite WAL.
+
+It runs a closed, verifiable autonomous loop inside a single macOS user LaunchAgent (`StartInterval = 300s`, `Nice = 15`, `ProcessType = Background`):
+
+```text
+MONITOR ──▶ DIAGNOSE ──▶ DECIDE ──▶ ACT ──▶ MEASURE ──▶ VERIFY ──▶ RECOVER
+```
+
+---
+
+## Honest Scope
+
+ORBIT is engineered for **real, measurable, Apple-Silicon-safe reliability** — never placebo tweaks or destructive "cleaner" tricks.
+
+| What ORBIT Does | What ORBIT Intentionally Never Does |
+|---|---|
+| **6-State Smoothness-First Governor** (`NORMAL`, `CONSERVE`, `LOW_POWER`, `THERMAL_PROTECT`, `MEMORY_PROTECT`, `RECOVERY`) with hysteresis, debounce, and observation-based recovery | Never force-kills, suspends, or signals Safari, WebKit, or any user application (`advisory_only=True` is absolute) |
+| **Tiered Safe Cache Housekeeping** on strictly allowlisted ORBIT + regenerable dev caches (`pip`, `Homebrew/downloads`, `npm/_cacache`, aged user `DiagnosticReports`) with symlink/traversal/TOCTOU/open-handle guards | Never touches `~/Documents`, `~/Desktop`, `~/Downloads`, `~/.colima`, `Postgres.app`, `~/.local/pgdata`, `ms-playwright`, `~/Library/Safari`, `~/Library/Keychains`, `.git`, `.zshrc`, or `.zshenv` |
+| **Non-Root DNS Self-Healing** via `/usr/bin/dscacheutil -flushcache` only when VPN is confirmed inactive, gateway RTT `< 25 ms`, and DNS degrades for 2 consecutive ticks | Never runs `sudo`, never disables SIP/Gatekeeper/TCC/FileVault, never modifies system DNS/Wi-Fi settings, and never disconnects VPN |
+| **Automated 24h Latency Baseline** (`networkQuality -c`, skipped on VPN / low battery / thermal pressure) + **Daily 8-Point Working Self-Test** | Never runs a permanent background UI daemon or polling loop; never runs fake "RAM purgers" against macOS unified memory compression |
+| **On-Demand Read-Only Local Web UI (`orbit-ui`)** bound strictly to `127.0.0.1` with SWR caching, gzip, and `X-Orbit-Token` CSRF protection | Never uploads telemetry, never opens external ports, and never writes to SQLite from the UI (`mode=ro`, `PRAGMA query_only = ON`) |
+
+---
+
+## Architecture
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│  macOS LaunchAgent: com.user.sys-optimizer (Every 300s, Nice 15, BG)    │
+└───────────────────────────────┬─────────────────────────────────────────┘
+                                │
+                                ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│  M3 Smoothness-First Governor (6 states, hysteresis, 128 MiB RSS cap)   │
+│  ├─ Tiered Housekeeping: micro (≤25f/15MiB) & deep (≤300f/250MiB)       │
+│  ├─ Network Intelligence: passive DNS/GW/VPN + non-root DNS self-heal   │
+│  ├─ 24h Daily Latency Baseline (networkQuality -c) & 8-pt Self-Test     │
+│  └─ App Policies: Safari + WebKit coalition advisories (advisory-only)  │
+└───────────────────────────────┬─────────────────────────────────────────┘
+                                │ WAL Writer (Schema V4)
+                                ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│  SQLite Schema V4 (~/.local/share/sys-optimizer/history.db)             │
+│  telemetry_samples • network_samples • governor_transitions • kv_cache  │
+│  cleanup_events • effectiveness_log • benchmark_runs                    │
+└───────────────────────────────┬─────────────────────────────────────────┘
+                                │ Strict mode=ro + PRAGMA query_only=ON
+                                ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│  On-Demand Local Web UI: orbit-ui (127.0.0.1, SWR cache, gzip, CSRF)    │
+│  0 MB RAM when closed • Closes cleanly via "Stop UI Server" or Ctrl+C   │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Measured Performance (MacBook Air M3, 16 GB Unified Memory, Python 3.14.11)
+
+| Metric / Endpoint | Real Measured Value |
+|---|---|
+| Active ORBIT Self-RSS | **~29 MiB** (hard cap: `128 MiB`) |
+| Idle RAM when UI closed | **0 MB** (zero-daemon architecture) |
+| `sysopt --network-diagnose --json` | **~70 ms** (parallelized probes) |
+| `sysopt --governor --json` | **~99 ms** (lock-free read-only fast path) |
+| `sysopt --app-policies --json` | **~146 ms** |
+| `sysopt --status --json` | **~151 ms** |
+| `orbit-ui GET /api/snapshot` (warm SWR + gzip) | **~3.1 ms** |
+| `orbit-ui GET /api/history` (warm SWR + gzip) | **~1.9 ms** |
+
+---
+
+## Quick Start
+
+```bash
+git clone https://github.com/AryanChauhan4547/orbit-mac.git
+cd orbit-mac
+
+# Preview installation without modifying your system
+./scripts/install.sh --dry-run
+
+# Install (zero sudo, creates ~/.local/share/sys-optimizer/venv & 300s LaunchAgent)
+./scripts/install.sh
+```
+
+Ensure `~/.local/bin` is in your `PATH`, then verify:
+
+```bash
+sysopt --status
+sysopt --dry-run-optimize
+sysopt --daily-selftest
+```
+
+---
+
+## CLI Cheatsheet
+
+| Command | Description |
+|---|---|
+| `sysopt --status [--json]` | Live system health, governor state, memory, disk, and power summary |
+| `sysopt --dry-run-optimize [--json]` | Read-only preview of eligible dev-cache files, DNS self-heal, and notification status |
+| `sysopt --daily-selftest [--json]` | Run the 8-point live working self-test (strictly read-only) |
+| `sysopt --governor [--json]` | Inspect M3 governor state, hysteresis signals, and recent transitions |
+| `sysopt --network-diagnose [--json]` | Parallel DNS latency, gateway RTT, link speed, and VPN posture |
+| `sysopt --network-quality --confirm` | Run an explicit on-demand Apple `networkQuality` benchmark |
+| `sysopt --doctor` | Run comprehensive environment and integrity diagnostics |
+| `orbit-ui` | Launch the on-demand local-only (`127.0.0.1`) web dashboard |
+| `orbit-verify-gates --pre-reboot` | Capture a pre-reboot baseline (`--post-reboot` and `--burnin` verify survival) |
+
+---
+
+## Emergency Pause & Uninstall
+
+Pause all automatic optimizations immediately without uninstalling ORBIT or editing config:
+
+```bash
+touch ~/.config/sys-optimizer.emergency-disable
+# Resume anytime:
+rm -f ~/.config/sys-optimizer.emergency-disable
+```
+
+Uninstall cleanly (preserves `history.db` and backups by default; pass `--purge` to delete everything):
+
+```bash
+./scripts/uninstall.sh
+# Or full removal:
+./scripts/uninstall.sh --purge
+```
+
+---
+
+## Contributing & Security
+
+- See [CONTRIBUTING.md](CONTRIBUTING.md) for local development, isolated testing, and architecture guardrails.
+- See [SECURITY.md](SECURITY.md) for ORBIT's safety boundaries, denylist design, and vulnerability reporting.
+- Licensed under the [MIT License](LICENSE).

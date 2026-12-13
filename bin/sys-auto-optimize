@@ -1,0 +1,326 @@
+#!/bin/zsh
+setopt NULL_GLOB
+export PATH="$HOME/.local/bin:$HOME/.local/node/bin:$HOME/Applications/Postgres.app/Contents/Versions/19/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+zmodload zsh/system 2>/dev/null || true
+
+SCRIPT_DIR="${0:A:h}"
+PY_LIB="${SCRIPT_DIR:h}/lib"
+[[ -d "$PY_LIB/sys_optimizer" ]] || PY_LIB="${SCRIPT_DIR:h}/src"
+[[ -d "$PY_LIB/sys_optimizer" ]] || PY_LIB="$HOME/.local/lib"
+
+SHARE_DIR="$HOME/.local/share"
+LOG_FILE="$SHARE_DIR/sys-optimizer.log"
+LOCK_FILE="$SHARE_DIR/sys-optimizer.lock"
+PY_BIN="/usr/bin/python3"
+if [[ "${SYSOPT_USE_FALLBACK_PYTHON:-0}" == "1" ]]; then
+  PY_BIN="/usr/bin/python3"
+elif [[ -n "${ORBIT_PYTHON:-}" && -x "${ORBIT_PYTHON}" ]]; then
+  PY_BIN="${ORBIT_PYTHON}"
+elif [[ -x "$HOME/.local/share/sys-optimizer/venv/bin/python3" ]]; then
+  PY_BIN="$HOME/.local/share/sys-optimizer/venv/bin/python3"
+else
+  # Pick newest matching ~/.local/share/sys-optimizer/venv-*/bin/python3 if present
+  _venv_candidates=("$HOME"/.local/share/sys-optimizer/venv-*/bin/python3(NOn))
+  if (( ${#_venv_candidates} > 0 )) && [[ -x "${_venv_candidates[1]}" ]]; then
+    PY_BIN="${_venv_candidates[1]}"
+  elif command -v python3 >/dev/null 2>&1; then
+    PY_BIN="$(command -v python3)"
+  fi
+fi
+
+# Parse ALL CLI flags FIRST before any directory creation, flock, SQLite, or HTML writes.
+MODE="run"
+DRY_RUN=0
+FORCE_CLEAN=0
+MANUAL_MODE=0
+ACCEPT_BASELINE=0
+PROFILE_SET=0
+ALERT_MUTATE=0
+APPROVAL_MUTATE=0
+HAS_JSON=0
+LINES_VAL=30
+HAS_LINES=0
+HAS_DUPES=0
+HAS_PATH=0
+HAS_RULE=0
+HAS_REASON=0
+HAS_ASK=0
+HAS_WHAT_IF=0
+HAS_VERIFY_PLUGINS=0
+HAS_PLUGIN_ID=0
+
+argv_copy=("$@")
+idx=1
+argc=${#argv_copy}
+
+while (( idx <= argc )); do
+  tok="${argv_copy[$idx]}"
+  case "$tok" in
+    -h|--help)
+      MODE="help"
+      ;;
+    --status)
+      MODE="status"
+      ;;
+    --json)
+      HAS_JSON=1
+      ;;
+    --logs)
+      MODE="logs"
+      ;;
+    --doctor)
+      MODE="doctor"
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      ;;
+    --clean|--deep-clean)
+      FORCE_CLEAN=1
+      MANUAL_MODE=1
+      ;;
+    --dashboard|--tui)
+      if [[ "$MODE" != "gui" && "$MODE" != "serve" ]]; then
+        MODE="dashboard"
+      fi
+      ;;
+    --gui)
+      MODE="gui"
+      ;;
+    --serve)
+      MODE="serve"
+      ;;
+    --no-open|--verify-hashes|--deep|--confirm)
+      ;;
+    --dupes)
+      HAS_DUPES=1
+      ;;
+    --verify-plugins)
+      HAS_VERIFY_PLUGINS=1
+      [[ "$MODE" == "run" ]] && MODE="plugins"
+      ;;
+    --accept-baseline)
+      ACCEPT_BASELINE=1
+      MANUAL_MODE=1
+      if [[ "$MODE" == "run" ]]; then
+        MODE="security"
+      fi
+      ;;
+    --health|--performance|--storage|--battery|--thermal|--security|--services|--developer|--history|--recommend|--network|--network-diagnose|--privacy|--applications|--app-policies|--compatibility|--docker|--postgres|--backups|--incidents|--timeline|--forecast|--profiles|--governor|--plugins|--copilot|--full-audit|--display|--peripherals|--sleep-wake|--alerts|--approvals|--effectiveness|--twin|--dry-run-optimize|--daily-selftest)
+      MODE="${${tok#--}//-/_}"
+      ;;
+    --self-heal|--network-quality|--network-optimize)
+      MODE="${${tok#--}//-/_}"
+      MANUAL_MODE=1
+      ;;
+    --backup|--collect)
+      MODE="${tok#--}"
+      MANUAL_MODE=1
+      ;;
+    --rollback)
+      MODE="rollback"
+      MANUAL_MODE=1
+      if (( idx + 1 <= argc )) && [[ "${argv_copy[$((idx + 1))]}" != -* ]]; then
+        (( idx++ ))
+      fi
+      ;;
+    --watch)
+      if (( idx + 1 <= argc )) && [[ "${argv_copy[$((idx + 1))]}" == <-> ]]; then
+        if (( ${argv_copy[$((idx + 1))]} <= 0 )); then
+          echo "sys-auto-optimize: --watch interval must be > 0" >&2
+          exit 2
+        fi
+        (( idx++ ))
+      fi
+      ;;
+    --lines|--limit|--hours)
+      if (( idx + 1 > argc )) || [[ "${argv_copy[$((idx + 1))]}" != <-> ]] || (( ${argv_copy[$((idx + 1))]} <= 0 )); then
+        echo "sys-auto-optimize: $tok requires a positive integer" >&2
+        exit 2
+      fi
+      if [[ "$tok" == "--lines" ]]; then
+        HAS_LINES=1
+        LINES_VAL="${argv_copy[$((idx + 1))]}"
+      fi
+      (( idx++ ))
+      ;;
+    --ack|--resolve)
+      if (( idx + 1 > argc )) || [[ "${argv_copy[$((idx + 1))]}" != <-> ]] || (( ${argv_copy[$((idx + 1))]} <= 0 )); then
+        echo "sys-auto-optimize: $tok requires a positive integer" >&2
+        exit 2
+      fi
+      ALERT_MUTATE=1
+      MANUAL_MODE=1
+      (( idx++ ))
+      ;;
+    --approve|--reject)
+      if (( idx + 1 > argc )) || [[ "${argv_copy[$((idx + 1))]}" != <-> ]] || (( ${argv_copy[$((idx + 1))]} <= 0 )); then
+        echo "sys-auto-optimize: $tok requires a positive integer" >&2
+        exit 2
+      fi
+      APPROVAL_MUTATE=1
+      MANUAL_MODE=1
+      (( idx++ ))
+      ;;
+    --path|--reason)
+      if (( idx + 1 > argc )); then
+        echo "sys-auto-optimize: $tok requires an argument" >&2
+        exit 2
+      fi
+      [[ "$tok" == "--path" ]] && HAS_PATH=1
+      [[ "$tok" == "--reason" ]] && HAS_REASON=1
+      (( idx++ ))
+      ;;
+    --ask)
+      if (( idx + 1 > argc )); then
+        echo "sys-auto-optimize: --ask requires a question string" >&2
+        exit 2
+      fi
+      HAS_ASK=1
+      [[ "$MODE" == "run" ]] && MODE="copilot"
+      (( idx++ ))
+      ;;
+    --what-if)
+      if (( idx + 1 > argc )) || [[ "${argv_copy[$((idx + 1))]}" == --* ]]; then
+        echo "sys-auto-optimize: --what-if requires a scenario name" >&2
+        exit 2
+      fi
+      HAS_WHAT_IF=1
+      [[ "$MODE" == "run" ]] && MODE="twin"
+      (( idx++ ))
+      ;;
+    --rule)
+      if (( idx + 1 > argc )) || [[ "${argv_copy[$((idx + 1))]}" == -* ]]; then
+        echo "sys-auto-optimize: --rule requires a rule identifier" >&2
+        exit 2
+      fi
+      HAS_RULE=1
+      (( idx++ ))
+      ;;
+    --profile)
+      if (( idx + 1 > argc )) || [[ "${argv_copy[$((idx + 1))]}" == -* ]]; then
+        echo "sys-auto-optimize: --profile requires a profile name" >&2
+        exit 2
+      fi
+      PROFILE_SET=1
+      MANUAL_MODE=1
+      [[ "$MODE" == "run" ]] && MODE="profiles"
+      (( idx++ ))
+      ;;
+    --plugin-id)
+      if (( idx + 1 > argc )) || [[ "${argv_copy[$((idx + 1))]}" == -* ]]; then
+        echo "sys-auto-optimize: --plugin-id requires a plugin id" >&2
+        exit 2
+      fi
+      HAS_PLUGIN_ID=1
+      [[ "$MODE" == "run" ]] && MODE="plugins"
+      (( idx++ ))
+      ;;
+    *)
+      echo "sys-auto-optimize: unknown option '$tok'" >&2
+      echo "Run 'sysopt --help' for usage." >&2
+      exit 2
+      ;;
+  esac
+  (( idx++ ))
+done
+
+# Reject orphan sub-flags before any directory creation, lock, or Python startup
+if (( HAS_RULE )) && [[ "$MODE" != "self_heal" ]]; then
+  echo "sys-auto-optimize: --rule requires --self-heal" >&2
+  exit 2
+fi
+if (( HAS_DUPES || HAS_PATH )) && [[ "$MODE" != "storage" ]]; then
+  echo "sys-auto-optimize: --dupes/--path requires --storage" >&2
+  exit 2
+fi
+if (( ALERT_MUTATE )) && [[ "$MODE" != "alerts" ]]; then
+  echo "sys-auto-optimize: --ack/--resolve requires --alerts" >&2
+  exit 2
+fi
+if (( APPROVAL_MUTATE )) && [[ "$MODE" != "approvals" ]]; then
+  echo "sys-auto-optimize: --approve/--reject requires --approvals" >&2
+  exit 2
+fi
+if (( HAS_ASK )) && [[ "$MODE" != "copilot" ]]; then
+  echo "sys-auto-optimize: --ask requires --copilot (or standalone --ask)" >&2
+  exit 2
+fi
+if (( HAS_WHAT_IF )) && [[ "$MODE" != "twin" ]]; then
+  echo "sys-auto-optimize: --what-if requires --twin (or standalone --what-if)" >&2
+  exit 2
+fi
+if (( HAS_REASON )) && [[ "$MODE" != "backup" && "$MODE" != "profiles" && "$MODE" != "approvals" ]]; then
+  echo "sys-auto-optimize: --reason requires --backup, --profile, or --approvals" >&2
+  exit 2
+fi
+if (( HAS_LINES )) && [[ "$MODE" != "logs" ]]; then
+  echo "sys-auto-optimize: --lines requires --logs" >&2
+  exit 2
+fi
+if (( HAS_VERIFY_PLUGINS || HAS_PLUGIN_ID )) && [[ "$MODE" != "plugins" ]]; then
+  echo "sys-auto-optimize: --verify-plugins/--plugin-id requires --plugins" >&2
+  exit 2
+fi
+
+# Standalone --json is strictly read-only
+if [[ "$HAS_JSON" -eq 1 && "$MODE" == "run" && "$FORCE_CLEAN" -eq 0 ]]; then
+  MODE="status"
+fi
+
+# Ultra-fast read-only zsh fast-path for --logs (plain text) without touching disk or Python
+if [[ "$MODE" == "logs" && "$HAS_JSON" -eq 0 ]]; then
+  if [[ -f "$LOG_FILE" ]]; then
+    tail -n "$LINES_VAL" "$LOG_FILE"
+  else
+    echo "(no logs yet at $LOG_FILE)"
+  fi
+  exit 0
+fi
+
+# Determine whether this invocation may mutate system state or SQLite DB
+IS_MUTATING=0
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  case "$MODE" in
+    run|collect|self_heal|backup|rollback)
+      IS_MUTATING=1
+      ;;
+    security)
+      [[ "$ACCEPT_BASELINE" -eq 1 ]] && IS_MUTATING=1
+      ;;
+    profiles)
+      [[ "$PROFILE_SET" -eq 1 ]] && IS_MUTATING=1
+      ;;
+    alerts)
+      [[ "$ALERT_MUTATE" -eq 1 ]] && IS_MUTATING=1
+      ;;
+    approvals)
+      [[ "$APPROVAL_MUTATE" -eq 1 ]] && IS_MUTATING=1
+      ;;
+  esac
+  [[ "$FORCE_CLEAN" -eq 1 && "$MODE" == "run" ]] && IS_MUTATING=1
+fi
+
+unset PYTHONPATH PYTHONHOME
+export PYTHONPATH="$PY_LIB"
+
+if [[ "$IS_MUTATING" -eq 0 ]]; then
+  # Strictly read-only (or explicit --gui/--serve): zero mkdir, zero flock, -B prevents __pycache__
+  exec "$PY_BIN" -B -s -m sys_optimizer.cli "$@"
+fi
+
+# Mutating modes acquire non-blocking flock before touching SQLite/files/caches
+mkdir -p "$SHARE_DIR"
+: >> "$LOCK_FILE" 2>/dev/null || true
+lfd=""
+if ! zsystem flock -t 0 -f lfd "$LOCK_FILE" 2>/dev/null; then
+  if [[ "$MANUAL_MODE" -eq 1 || -t 1 ]]; then
+    echo "sys-auto-optimize: another run is already in progress (lock busy); exiting cleanly."
+  fi
+  exit 0
+fi
+
+export SYSOPT_FLOCK_HELD=1
+"$PY_BIN" -B -s -m sys_optimizer.cli "$@"
+rc=$?
+zsystem flock -u "$lfd" 2>/dev/null || true
+exit $rc

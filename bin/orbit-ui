@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Launcher for ORBIT 2.1 Zero-Daemon Local Web UI (127.0.0.1 only)."""
+
+import argparse
+import glob
+import os
+import signal
+import sys
+import threading
+import webbrowser
+
+
+def _maybe_reexec_venv() -> None:
+    if os.environ.get("_ORBIT_VENV_REEXEC") == "1":
+        return
+    candidates = []
+    env_py = os.environ.get("ORBIT_PYTHON", "").strip()
+    if env_py:
+        candidates.append(env_py)
+    home = os.path.expanduser("~")
+    candidates.append(os.path.join(home, ".local", "share", "sys-optimizer", "venv", "bin", "python3"))
+    candidates.extend(sorted(glob.glob(os.path.join(home, ".local", "share", "sys-optimizer", "venv-*", "bin", "python3")), reverse=True))
+    cur = os.path.realpath(sys.executable)
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            if os.path.realpath(cand) != cur:
+                env = dict(os.environ)
+                env["_ORBIT_VENV_REEXEC"] = "1"
+                os.execve(cand, [cand, os.path.abspath(__file__)] + sys.argv[1:], env)
+            return
+
+
+sys.path.insert(0, os.path.expanduser("~/.local/share/orbit-ui"))
+from server import create_server
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Launch ORBIT 2.0 Local Web UI (127.0.0.1 only, zero daemon)")
+    ap.add_argument("--port", type=int, default=47821, help="Local port (default 47821, auto-fallback if busy)")
+    ap.add_argument("--no-browser", action="store_true", help="Do not open browser automatically")
+    args = ap.parse_args()
+
+    srv, _token = create_server(host="127.0.0.1", port=args.port)
+    actual_port = srv.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/"
+
+    def _handle_sig(_signum, _frame):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    print(f"ORBIT 2.0 UI listening on {url} (127.0.0.1 only, Ctrl+C or 'Stop UI Server' to exit)", flush=True)
+    if not args.no_browser:
+        threading.Timer(0.3, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever(poll_interval=0.25)
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    _maybe_reexec_venv()
+    sys.exit(main())

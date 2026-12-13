@@ -1,0 +1,42 @@
+name: ORBIT macOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Zero-warning Python compile & shell syntax check
+        run: |
+          python3 -W error::SyntaxWarning -m py_compile src/sys_optimizer/*.py src/orbit_ui/*.py tests/*.py
+          zsh -n bin/sys-auto-optimize
+          bash -n scripts/install.sh
+          bash -n scripts/uninstall.sh
+
+      - name: Run full isolated backend & UI test suites
+        run: |
+          TMP_HOME="$(mktemp -d)"
+          HOME="$TMP_HOME" python3 -m unittest discover -s tests -p "test_*.py" -v
+          rm -rf "$TMP_HOME"
+
+      - name: Isolated install & uninstall smoke test
+        run: |
+          TMP_HOME="$(mktemp -d)"
+          HOME="$TMP_HOME" ./scripts/install.sh --no-launchd
+          test "$(stat -f '%Lp' "$TMP_HOME/.config/sys-optimizer.conf")" = "600"
+          plutil -lint "$TMP_HOME/Library/LaunchAgents/com.user.sys-optimizer.plist"
+          HOME="$TMP_HOME" "$TMP_HOME/.local/bin/sysopt" --help >/dev/null
+          HOME="$TMP_HOME" ./scripts/uninstall.sh --purge --no-launchd
+          rm -rf "$TMP_HOME"
