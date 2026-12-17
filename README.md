@@ -16,6 +16,17 @@ MONITOR ──▶ DIAGNOSE ──▶ DECIDE ──▶ ACT ──▶ MEASURE ─�
 
 ---
 
+## Verify a local macOS build
+
+From the repository root, [build the disk image](scripts/build-release.sh) and check its SHA-256 digest before distributing it.
+
+```bash
+bash scripts/build-release.sh 2.1.0
+(cd dist && shasum -a 256 -c SHA256SUMS.txt)
+```
+
+The build writes `ORBIT-2.1.0-macOS.dmg` and its checksum into `dist/`. After installation, run `sysopt --daily-selftest` for a read-only check. See [Contributing](CONTRIBUTING.md) for isolated tests with a temporary home directory.
+
 ## Honest Scope
 
 ORBIT is engineered for **real, measurable, Apple-Silicon-safe reliability** — never placebo tweaks or destructive "cleaner" tricks.
