@@ -216,7 +216,7 @@ def query_history_data(db_path: str = DB_PATH, range_key: str = "24h") -> Dict[s
             "FROM effectiveness_log ORDER BY id DESC LIMIT 20"
         ).fetchall()]
 
-        return {
+        hist_payload: Dict[str, Any] = {
             "range": range_key,
             "telemetry": tel,
             "network": net,
@@ -229,6 +229,20 @@ def query_history_data(db_path: str = DB_PATH, range_key: str = "24h") -> Dict[s
         }
     finally:
         conn.close()
+    # Graph-ready labelled series (RAM/CPU/SSD/network) from the same
+    # real rows; unavailable per-series when a metric has no samples.
+    builder = _load_adaptive_builder()
+    if builder is not None:
+        try:
+            from sys_optimizer.dashboard import build_history_graphs
+
+            hist_payload["graphs"] = build_history_graphs(hist_payload)
+        except Exception:
+            hist_payload["graphs"] = {"kind": "unavailable"}
+    else:
+        hist_payload["graphs"] = {"kind": "unavailable",
+                                  "reason": "sys_optimizer not importable"}
+    return hist_payload
 
 
 def collect_live_snapshot(db_path: str = DB_PATH, emergency_file: str = EMERGENCY_FILE) -> Dict[str, Any]:
@@ -284,10 +298,21 @@ def collect_live_snapshot(db_path: str = DB_PATH, emergency_file: str = EMERGENC
             "vpn": net_obj.get("vpn") or {"vpn_active": ln.get("vpn_active")},
         }
 
+    try:
+        hist_24h = query_history_data(db_path=db_path, range_key="24h")
+    except Exception:
+        hist_24h = {}
+    snap_like = dict(status_d) if isinstance(status_d, dict) else {}
+    snap_like.setdefault("governor", gov_obj)
+    snap_like.setdefault("network", net_obj)
+    snap_like["emergency_paused"] = os.path.exists(emergency_file)
+    adaptive = build_adaptive_section(snap_like, hist_24h)
+
     return {
         "ts_epoch": now,
         "ts_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
         "emergency_paused": os.path.exists(emergency_file),
+        "adaptive": adaptive,
         "launchagent": {**la_d, "next_tick_sec": next_tick_sec},
         "status": status_d,
         "governor": gov_obj,
@@ -298,6 +323,112 @@ def collect_live_snapshot(db_path: str = DB_PATH, emergency_file: str = EMERGENC
         "backups": backups,
         "reboot_baseline": reboot_base,
     }
+
+
+CONFIG_FILE = os.path.join(HOME, ".config", "sys-optimizer.conf")
+UNDO_DIR = os.path.join(OPT_DIR, "dev-cache-undo")
+_ADAPTIVE_BUILDER = None
+_ADAPTIVE_BUILDER_TRIED = False
+
+
+def _load_adaptive_builder():
+    """dashboard.build_adaptive_ui_data if the sys_optimizer package is
+    importable (repo src/ layout or installed ~/.local/lib). The UI
+    server also runs standalone, so failure degrades to an honest
+    'unavailable' section instead of crashing."""
+    global _ADAPTIVE_BUILDER, _ADAPTIVE_BUILDER_TRIED
+    if _ADAPTIVE_BUILDER_TRIED:
+        return _ADAPTIVE_BUILDER
+    _ADAPTIVE_BUILDER_TRIED = True
+    import sys as _sys
+
+    candidates = [
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        os.path.join(HOME, ".local", "lib"),
+    ]
+    for cand in candidates:
+        if cand and cand not in _sys.path and os.path.isdir(
+                os.path.join(cand, "sys_optimizer")):
+            _sys.path.insert(0, cand)
+    try:
+        from sys_optimizer.dashboard import build_adaptive_ui_data
+
+        _ADAPTIVE_BUILDER = build_adaptive_ui_data
+    except Exception:
+        _ADAPTIVE_BUILDER = None
+    return _ADAPTIVE_BUILDER
+
+
+def read_json_file(path: str, max_bytes: int = 2 * 1024 * 1024) -> Optional[Dict[str, Any]]:
+    try:
+        if os.path.getsize(path) > max_bytes:
+            return None
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def load_undo_manifests(undo_dir: str = UNDO_DIR, limit: int = 20) -> List[Dict[str, Any]]:
+    """Latest undo manifests actually on disk (bounded, read-only)."""
+    try:
+        names = [n for n in os.listdir(undo_dir) if n.endswith(".json")]
+    except OSError:
+        return []
+    paths = sorted((os.path.join(undo_dir, n) for n in names),
+                   key=lambda p: os.path.getmtime(p)
+                   if os.path.exists(p) else 0, reverse=True)
+    out = []
+    for path in paths[:limit]:
+        data = read_json_file(path)
+        if data is not None:
+            data.setdefault("manifest_path", path)
+            out.append(data)
+    return out
+
+
+def read_config_file(path: str = CONFIG_FILE) -> Optional[Dict[str, str]]:
+    """Parse KEY=VALUE Orbit config (real values only, no defaults)."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return None
+    cfg: Dict[str, str] = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        cfg[key.strip()] = value.strip().strip('"').strip("'")
+    return cfg
+
+
+def build_adaptive_section(snapshot: Optional[Dict[str, Any]] = None,
+                           history: Optional[Dict[str, Any]] = None,
+                           state_dir: str = OPT_DIR,
+                           config_path: str = CONFIG_FILE) -> Dict[str, Any]:
+    """Adaptive UI data from real snapshot/history/state files."""
+    builder = _load_adaptive_builder()
+    if builder is None:
+        return {"kind": "unavailable",
+                "reason": "sys_optimizer package not importable from "
+                          "the UI server; adaptive sections unavailable"}
+    state: Dict[str, Any] = {}
+    for name in ("intelligence_state.json", "perf_plus_state.json"):
+        data = read_json_file(os.path.join(state_dir, name))
+        if data:
+            state.update(data)
+    undo = load_undo_manifests(os.path.join(state_dir, "dev-cache-undo"))
+    try:
+        return builder(snapshot or {}, history or {}, state=state,
+                       cfg=read_config_file(config_path),
+                       undo_manifests=undo,
+                       exists_fn=os.path.exists)
+    except Exception as exc:  # UI must stay up; label, don't fabricate
+        return {"kind": "unavailable",
+                "reason": "adaptive builder failed: {}".format(exc)}
 
 
 def toggle_emergency_pause(emergency_file: str = EMERGENCY_FILE) -> Dict[str, Any]:

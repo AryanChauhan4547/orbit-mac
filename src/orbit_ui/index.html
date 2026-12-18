@@ -127,6 +127,8 @@
   .toast { position: fixed; bottom: 18px; right: 18px; background: var(--surface-2); border: 1px solid var(--border-strong); color: var(--text); padding: 10px 14px; border-radius: 10px; font-size: 12.5px; box-shadow: var(--shadow); display: none; z-index: 80; }
   .toast.show { display: block; }
   code.cmd { font-family: var(--font-mono); font-size: 11px; background: var(--surface-2); border: 1px solid var(--border); padding: 2px 6px; border-radius: 6px; cursor: pointer; }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .kind { font-size: 10px; font-family: var(--font-mono); text-transform: uppercase; letter-spacing: 0.04em; }
 </style>
 </head>
 <body>
@@ -135,7 +137,7 @@
     <div class="brand">
       <div class="logo">O2</div>
       <div>
-        <h1>ORBIT 2.0 <span class="mono" style="font-weight:400;color:var(--muted);font-size:12px;">MacBook Air M3 • 16 GB</span></h1>
+        <h1>ORBIT 2.0 <span class="mono" style="font-weight:400;color:var(--muted);font-size:12px;">Mac Intelligence Console</span></h1>
         <small id="hdr-sub" class="mono">Connecting to 127.0.0.1…</small>
       </div>
       <span id="gov-pill" class="pill"><span class="dot"></span><span id="gov-pill-txt">—</span></span>
@@ -145,7 +147,7 @@
       <button class="btn" id="btn-refresh" title="Refresh (R)">Refresh <span class="kbd">R</span></button>
       <button class="btn" id="btn-doctor" title="Doctor (D)">Doctor <span class="kbd">D</span></button>
       <button class="btn btn-warn" id="btn-pause">Emergency Pause</button>
-      <button class="btn" id="btn-theme" title="Toggle Theme">Theme</button>
+      <button class="btn" id="btn-theme" title="Toggle dark / light theme" aria-label="Toggle dark or light theme">Theme: Dark</button>
       <button class="btn" id="btn-help" title="Shortcuts (?)"><span class="kbd">?</span></button>
       <button class="btn btn-danger" id="btn-stop">Stop UI Server</button>
     </div>
@@ -225,7 +227,7 @@
         <span class="tag tag-ok">ADVISORY ONLY</span>
       </div>
       <div class="kpi mono" id="saf-rss">— MiB</div>
-      <div class="sub" id="saf-sub">com.apple.Safari share of 16 GB unified memory</div>
+      <div class="sub" id="saf-sub">com.apple.Safari share of unified memory</div>
       <div class="kv"><span>Main / WebKit Helpers</span><span id="saf-procs" class="mono">—</span></div>
       <div class="kv"><span>Safari CPU%</span><span id="saf-cpu" class="mono">—</span></div>
       <div class="kv"><span>Active Advisories</span><span id="saf-adv" class="mono">0</span></div>
@@ -259,6 +261,24 @@
         <svg id="chart-net" class="chart" viewBox="0 0 600 185" preserveAspectRatio="none"></svg>
         <div id="tip-net" class="tooltip"></div>
       </div>
+    </div>
+  </section>
+
+  <!-- Row 2b: Adaptive Intelligence (observed / estimated / unavailable) -->
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-hdr">
+        <span class="card-title">Adaptive Intelligence</span>
+        <span class="tag tag-info">REAL DATA ONLY</span>
+      </div>
+      <div id="adaptive-main"><div class="sub">Loading adaptive data…</div></div>
+    </div>
+    <div class="card">
+      <div class="card-hdr">
+        <span class="card-title">Protection, Duplicates, Undo &amp; Modules</span>
+        <span class="tag tag-info">READ-ONLY</span>
+      </div>
+      <div id="adaptive-side"><div class="sub">Loading…</div></div>
     </div>
   </section>
 
@@ -360,6 +380,8 @@ function toast(msg) {
 function openModal(title, body, onConfirm) {
   document.getElementById("modal-title").textContent = title;
   document.getElementById("modal-body").textContent = body;
+  document.getElementById("modal-ok").textContent = onConfirm ? "Confirm" : "Close";
+  document.getElementById("modal-cancel").style.display = onConfirm ? "" : "none";
   pendingConfirmFn = onConfirm;
   document.getElementById("modal-bg").classList.add("show");
 }
@@ -371,6 +393,90 @@ function closeModal() {
 async function apiPost(path) {
   const r = await fetch(path, { method: "POST", headers: { "X-Orbit-Token": ORBIT_TOKEN } });
   return r.json();
+}
+
+function kindTag(kind) {
+  const cls = kind === "observed" ? "tag-ok" : (kind === "estimated" ? "tag-warn" : "tag-bad");
+  return `<span class="tag ${cls} kind">${esc(kind || "unavailable")}</span>`;
+}
+function kvRow(label, valueHtml) {
+  return `<div class="kv"><span>${esc(label)}</span><span class="mono">${valueHtml}</span></div>`;
+}
+function renderAdaptive(s) {
+  const main = document.getElementById("adaptive-main");
+  const side = document.getElementById("adaptive-side");
+  if (!main || !side) return;
+  const a = s.adaptive || {};
+  if (a.kind === "unavailable" || !a.workload) {
+    const msg = `<div class="sub">Adaptive data unavailable${a.reason ? " — " + esc(a.reason) : ""}.</div>`;
+    main.innerHTML = msg; side.innerHTML = msg;
+    return;
+  }
+  const wl = a.workload || {};
+  const health = a.health || {};
+  const preds = a.predictions || {};
+  const graphs = a.graphs || {};
+  const procs = a.processes || {};
+  let html = "";
+  html += kvRow("Health score", health.health_score && health.health_score.value != null
+    ? `${esc(health.health_score.value)}/100 ${kindTag(health.health_score.kind)}`
+    : `unavailable ${kindTag("unavailable")}`);
+  html += kvRow("Workload", `${esc(wl.workload || "unknown")} • confidence ${esc(wl.confidence || "none")} ${kindTag(wl.kind)}`);
+  if ((wl.evidence || []).length) html += `<div class="sub">${esc(wl.evidence.join("; "))}</div>`;
+  Object.keys(preds).forEach(k => {
+    const p = preds[k] || {};
+    if (p.kind !== "estimated") {
+      html += kvRow("Prediction: " + k, `unavailable — ${esc(p.reason || "insufficient history")} ${kindTag("unavailable")}`);
+    } else {
+      const eta = p.days_until_full != null ? ` • ~${esc(p.days_until_full)} days until full`
+        : (p.eta_hours_to_20pct != null ? ` • ~${esc(p.eta_hours_to_20pct)}h to 20%` : "");
+      html += kvRow("Prediction: " + k, `slope ${esc(p.slope_per_hour)}${esc(p.unit)}/h${eta} • ${esc(p.confidence)} (${esc(p.sample_count)} samples) ${kindTag("estimated")}`);
+    }
+  });
+  ["ram_free_pct", "cpu_busy_pct", "ssd_free_gib", "network_rx_bytes_per_sec"].forEach(k => {
+    const g = graphs[k] || {};
+    html += kvRow("History: " + k, g.sample_count
+      ? `${esc(g.sample_count)} samples • latest ${esc(g.latest)}${esc(g.unit)} ${kindTag(g.kind)}`
+      : `unavailable — no samples ${kindTag("unavailable")}`);
+  });
+  const top = (procs.by_footprint || []).slice(0, 5);
+  html += `<div class="card-title" style="margin-top:6px;">Top processes by footprint</div>`;
+  html += top.length
+    ? top.map(p => kvRow(p.name, `${esc(p.phys_footprint_mb != null ? Math.round(p.phys_footprint_mb) : "—")} MiB • ${esc(p.cpu_pct != null ? p.cpu_pct : "—")}% CPU`)).join("")
+    : `<div class="sub">unavailable — ${esc(procs.reason || "no process rows")}</div>`;
+  html += kvRow("GPU utilisation", `unavailable — no public macOS API without entitlements ${kindTag("unavailable")}`);
+  html += kvRow("Per-app bandwidth", `unavailable — needs NetworkExtension entitlement ${kindTag("unavailable")}`);
+  main.innerHTML = html;
+
+  const prot = a.protection || {};
+  const items = prot.items || {};
+  let sideHtml = "";
+  Object.keys(items).forEach(k => {
+    const it = items[k] || {};
+    sideHtml += kvRow(it.label || k, it.value == null
+      ? `unavailable ${kindTag("unavailable")}`
+      : `${it.value ? "ON" : "OFF"} ${kindTag(it.kind)}`);
+  });
+  const sec = a.security_alerts || {};
+  sideHtml += kvRow("Security alerts open", sec.open_count != null ? `${esc(sec.open_count)} ${kindTag(sec.kind)}` : `unavailable ${kindTag("unavailable")}`);
+  const dup = a.duplicates || {};
+  sideHtml += kvRow("Duplicate groups", dup.groups != null ? `${esc(dup.groups)} ${kindTag(dup.kind)}` : `unavailable — ${esc(dup.reason || "no scan result")} ${kindTag("unavailable")}`);
+  const undo = a.undo_center || {};
+  sideHtml += kvRow("Undo center", undo.total_items != null
+    ? `${esc(undo.total_items)} items • ${esc(fmtBytes(undo.total_bytes || 0))}${undo.restorable_items != null ? " • " + esc(undo.restorable_items) + " restorable" : ""} ${kindTag(undo.kind)}`
+    : `unavailable — ${esc(undo.reason || "no manifests")} ${kindTag("unavailable")}`);
+  const acts = (a.action_explanations || {}).actions || [];
+  if (acts.length) {
+    sideHtml += `<div class="card-title" style="margin-top:6px;">Recent actions explained</div>`;
+    sideHtml += acts.slice(0, 4).map(x =>
+      `<div class="sub"><span class="mono">${esc(x.action)}</span> — ${esc(x.explanation)}</div>`).join("");
+  }
+  const mods = (a.modules || {}).modules || [];
+  sideHtml += `<div class="card-title" style="margin-top:6px;">Modules (read-only; change config to toggle)</div>`;
+  sideHtml += mods.map(m =>
+    `<div class="kv"><span>${esc(m.label)}</span><span class="mono">${esc(m.state)} ${kindTag(m.kind)} <button class="btn" type="button" disabled title="${esc(m.disabled_reason)}">Toggle</button></span></div>`
+  ).join("");
+  side.innerHTML = sideHtml;
 }
 
 function renderSnapshot(s) {
@@ -457,9 +563,12 @@ function renderSnapshot(s) {
 
   // Card 4: Safari
   const safRss = Number(saf.total_rss_mb || 0);
-  const sharePct = ((safRss / 16384) * 100).toFixed(1);
+  const ramTotalGib = (((s.adaptive || {}).health || {}).ram_total_gib || {}).value;
+  const shareTxt = ramTotalGib
+    ? `${((safRss / (Number(ramTotalGib) * 1024)) * 100).toFixed(1)}% of ${ramTotalGib} GiB unified memory (observed total)`
+    : "share of unified memory unavailable (total RAM not in snapshot)";
   document.getElementById("saf-rss").textContent = `${safRss.toFixed(1)} MiB`;
-  document.getElementById("saf-sub").textContent = `${saf.bundle_id || "com.apple.Safari"} • ${sharePct}% of 16 GB unified memory`;
+  document.getElementById("saf-sub").textContent = `${saf.bundle_id || "com.apple.Safari"} • ${shareTxt}`;
   document.getElementById("saf-procs").textContent = `${saf.main_process_count ?? 0} main / ${saf.webkit_helper_count ?? 0} WebKit`;
   document.getElementById("saf-cpu").textContent = `${Number(saf.total_cpu_pct || 0).toFixed(1)}%`;
   document.getElementById("saf-adv").textContent = String((ap.advisories || []).length);
@@ -468,8 +577,9 @@ function renderSnapshot(s) {
   document.getElementById("schema-badge").textContent = `Schema V${db.schema_version || 4}`;
   const rb = s.reboot_baseline;
   const burnHrs = Number(db.burnin_elapsed_hours || 0);
+  const telSamples = (db.counts || {}).telemetry_samples;
   const gates = [
-    ["Backend Freeze & 59/59 Tests", "PASS", "tag-ok", "sysopt --doctor"],
+    ["Telemetry Samples Recorded", telSamples != null ? String(telSamples) : "UNKNOWN", telSamples ? "tag-ok" : "tag-warn", "sysopt --doctor"],
     ["Real networkQuality", lb ? "PASS" : "PENDING", lb ? "tag-ok" : "tag-warn", "sysopt --network-quality --confirm"],
     ["Reboot Persistence", rb ? "READY" : "PENDING", "tag-info", "orbit-verify-gates --post-reboot"],
     ["24h/72h Burn-In", burnHrs >= 24 ? "PASS" : `${burnHrs}h / 24h`, burnHrs >= 24 ? "tag-ok" : "tag-warn", "orbit-verify-gates --burnin"],
@@ -503,6 +613,8 @@ function renderSnapshot(s) {
   const bkps = s.backups || [];
   document.getElementById("bkp-cnt").textContent = String(bkps.length);
   document.getElementById("bkp-list").innerHTML = bkps.map(b => `<div>• ${esc(b)}</div>`).join("") || "None found";
+
+  renderAdaptive(s);
 }
 
 function updateCountdownPill() {
@@ -703,10 +815,14 @@ document.getElementById("btn-stop").onclick = () => {
   );
 };
 
+function applyTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  document.getElementById("btn-theme").textContent = "Theme: " + (theme === "dark" ? "Dark" : "Light");
+}
 document.getElementById("btn-theme").onclick = () => {
   const cur = document.documentElement.getAttribute("data-theme");
   const nxt = cur === "dark" ? "light" : "dark";
-  document.documentElement.setAttribute("data-theme", nxt);
+  applyTheme(nxt);
   localStorage.setItem("orbit-theme", nxt);
 };
 
@@ -742,7 +858,7 @@ document.addEventListener("keydown", ev => {
 
 // Init theme & load
 const savedTheme = localStorage.getItem("orbit-theme") || (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
-document.documentElement.setAttribute("data-theme", savedTheme);
+applyTheme(savedTheme === "light" ? "light" : "dark");
 refreshAll();
 setInterval(() => { if (nextTickRem != null && nextTickRem > 0) { nextTickRem--; updateCountdownPill(); } }, 1000);
 </script>

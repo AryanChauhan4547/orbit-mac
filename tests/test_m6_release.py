@@ -18,14 +18,18 @@ class TestM6ReleaseVerification(unittest.TestCase):
         shutil.rmtree(self.td, ignore_errors=True)
 
     def test_01_safari_webkit_footprint_mocked_and_live(self):
-        uid = os.getuid()
+        # Simulate the macOS GUI user (501), not os.getuid(): on a root
+        # runner the "legit" rows and the root-owned duplicate below
+        # both had uid 0, so the duplicate was counted as a second
+        # Safari main process. Root Safari is never the user's.
+        uid = 501
         mock_ps = [
             f"1001 1 {uid} 12.5 204800 /System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
             f"1002 1001 {uid} 8.0 307200 /System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent",
             f"1003 1 {uid} 1.5 51200 /System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking",
             "1004 1 0 5.0 102400 /System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
         ]
-        res = resources.collect_safari_webkit_footprint(ps_lines=mock_ps)
+        res = resources.collect_safari_webkit_footprint(ps_lines=mock_ps, my_uid=uid)
         self.assertEqual(res["bundle_id"], "com.apple.Safari")
         self.assertTrue(res["advisory_only"])
         self.assertTrue(res["safari_active"])
@@ -112,11 +116,15 @@ class TestM6ReleaseVerification(unittest.TestCase):
         self.assertTrue(res["safari"]["advisory_only"])
 
     def test_05_adversarial_pid_uncertain_task_and_invalid_config(self):
-        uid = os.getuid()
+        # Simulate the macOS GUI user (501): on a root runner
+        # os.getuid()==0 made the uid-0 lookalike indistinguishable
+        # from Orbit's own child. Root is never Orbit-managed.
+        uid = 501
         # PID reuse / foreign UID / non-ORBIT process rejected
-        self.assertFalse(governor.is_orbit_managed_pid(500, uid=0, ppid=os.getpid(), cmdline="sys-auto-optimize"))
-        self.assertFalse(governor.is_orbit_managed_pid(500, uid=uid, ppid=os.getpid(), cmdline="sys-auto-optimize", start_time="NEW", expected_start_time="OLD"))
-        self.assertFalse(governor.is_orbit_managed_pid(500, uid=uid, ppid=1, cmdline="/Applications/Safari.app/Contents/MacOS/Safari"))
+        self.assertFalse(governor.is_orbit_managed_pid(500, uid=0, ppid=os.getpid(), cmdline="sys-auto-optimize", my_uid=uid))
+        self.assertFalse(governor.is_orbit_managed_pid(500, uid=0, ppid=os.getpid(), cmdline="sys-auto-optimize", my_uid=0))
+        self.assertFalse(governor.is_orbit_managed_pid(500, uid=uid, ppid=os.getpid(), cmdline="sys-auto-optimize", start_time="NEW", expected_start_time="OLD", my_uid=uid))
+        self.assertFalse(governor.is_orbit_managed_pid(500, uid=uid, ppid=1, cmdline="/Applications/Safari.app/Contents/MacOS/Safari", my_uid=uid))
 
         # Uncertain task after crash is held, never blindly resumed
         ledger = {"job_crash": {"task": "orbit_housekeeping", "status": "running", "pid": 999999, "updated_epoch": 1000}}

@@ -1,7 +1,5 @@
 # TEST RESULTS
 
-VM (Linux) unittest discover: 174 tests, 5 failures — identical 5 failures
-on unmodified v2.2.2 (macOS-only m4/m5/m6 tests), so zero regressions from
-this milestone. Portable suites: perf_plus 75/75 + intelligence 23/23 =
-98/98 pass. py_compile clean. Existing suite on real Mac not run by Jarvis
-(no Mac shell); GitHub Actions macOS CI runs full suite on push.
+v2.4.0 VM (Linux, uid 0): 251 pass / 0 fail / 0 skip (unittest discover, 2.26s). Skips are never counted as pass; there were none.
+Prior 5 failures root-caused + fixed: (1) m4 network gate-order bug (binary check masked confirmation contract) + env; (2) m5 ownership uid-0 env + root-lookalike invariant; (3) m5 advisories uid-0 env; (4) m6 Safari count uid-0 env; (5) m6 is_orbit_managed_pid uid-0 safety invariant. Fixes: injectable my_uid, uid-0 never user/orbit-managed, gate order config>governor>confirmation>binary. No skip guards added.
+New: integration wiring 11, app protection 20, adaptive/UI 37. Incident regression included. py_compile clean. macOS CI runs on push; real-Mac suite by Jarvis unverified (no shell).

@@ -342,6 +342,12 @@ class RamGuardTests(unittest.TestCase):
             cfg={}, frontmost="Finder",
             notify_fn=lambda t, b: notes.append((t, b)),
             quit_runner=lambda argv: quits.append(argv) or 0,
+            # Clean app-protection evidence: the pre-quit gate now
+            # requires it (uncertain -> notify instead of quit). The
+            # live probe itself is covered in test_app_protection.py.
+            protection_probe=lambda cand: {
+                "children": [], "established_connections": 0,
+                "has_unsaved_changes": False, "uncertain": []},
             state_path=os.path.join(tmp, "rg_state.json"),
             allowlist_path=os.path.join(tmp, "allow.json"),
             idle_state_path=os.path.join(tmp, "idle.json"))

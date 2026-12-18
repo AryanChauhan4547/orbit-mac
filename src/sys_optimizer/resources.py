@@ -882,16 +882,29 @@ def classify_process_ownership(
     uid: Optional[int] = None,
     cmdline: Optional[str] = None,
     category: Optional[str] = None,
+    my_uid: Optional[int] = None,
 ) -> str:
-    """Differentiate orbit_owned, user_app, macos_system, and unknown (non-actionable)."""
+    """Differentiate orbit_owned, user_app, macos_system, and unknown (non-actionable).
+
+    ``my_uid`` is injectable for tests simulating a macOS GUI user (501)
+    on a root test runner; production defaults to ``os.getuid()``.
+    Root-owned processes are never orbit_owned/user_app: Orbit is a
+    per-user LaunchAgent, so a uid-0 lookalike is system/non-actionable
+    even if this process itself happens to run as root.
+    """
     if not isinstance(pid, int) or pid <= 0:
         return "unknown"
-    cl = (cmdline or "").lower()
-    if "sys-auto-optimize" in cl or "sys_optimizer" in cl:
-        return "orbit_owned"
-    if pid == 1 or (uid is not None and uid == 0) or (category or "").lower() == "system":
+    effective_my_uid = os.getuid() if my_uid is None else my_uid
+    if pid == 1 or (uid is not None and uid == 0):
         return "macos_system"
-    if uid is not None and uid == os.getuid() and (cl or category):
+    cl = (cmdline or "").lower()
+    if ("sys-auto-optimize" in cl or "sys_optimizer" in cl) and (
+        uid is None or uid == effective_my_uid
+    ):
+        return "orbit_owned"
+    if (category or "").lower() == "system":
+        return "macos_system"
+    if uid is not None and uid == effective_my_uid and (cl or category):
         return "user_app"
     return "unknown"
 
@@ -902,8 +915,14 @@ def evaluate_app_policies(
     rw_conn: Any = None,
     exclusions: Optional[Tuple[str, ...]] = None,
     now_epoch: Optional[int] = None,
+    my_uid: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Evaluate sustained per-app resource policies (strictly advisory-only for user apps)."""
+    """Evaluate sustained per-app resource policies (strictly advisory-only for user apps).
+
+    ``my_uid`` is injectable for tests (see classify_process_ownership);
+    rows without a uid are assumed to belong to that user, as before.
+    """
+    effective_my_uid = os.getuid() if my_uid is None else my_uid
     c = cfg or {}
     now = int(time.time()) if now_epoch is None else int(now_epoch)
     if int(c.get("ORBIT_APP_POLICIES", 1)) == 0:
@@ -953,7 +972,7 @@ def evaluate_app_policies(
         cat = str(app.get("category") or "")
         pid = int(app.get("pid") or 0)
         uid = app.get("uid")
-        own = classify_process_ownership(pid if pid > 0 else 1000, uid=uid if uid is not None else os.getuid(), cmdline=name, category=cat)
+        own = classify_process_ownership(pid if pid > 0 else 1000, uid=uid if uid is not None else effective_my_uid, cmdline=name, category=cat, my_uid=effective_my_uid)
         if own == "macos_system":
             continue
 
@@ -1008,7 +1027,7 @@ def evaluate_app_policies(
         "advisory_only": True,
         "epoch": now,
         "evaluated_count": len(classifications),
-        "safari": collect_safari_webkit_footprint(processes_data),
+        "safari": collect_safari_webkit_footprint(processes_data, my_uid=effective_my_uid),
         "advisories": advisories,
         "classifications": classifications,
     }
@@ -1035,8 +1054,14 @@ _SAFARI_PROTECTED_DATA_PATHS = (
 def collect_safari_webkit_footprint(
     processes_data: Optional[Dict[str, Any]] = None,
     ps_lines: Optional[List[str]] = None,
+    my_uid: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Identify Apple Safari (com.apple.Safari) and associated WebKit helpers; strictly advisory-only."""
+    """Identify Apple Safari (com.apple.Safari) and associated WebKit helpers; strictly advisory-only.
+
+    ``my_uid`` is injectable for tests simulating a macOS GUI user.
+    Root-owned Safari/WebKit processes are never counted as the user's
+    footprint, even when this process runs as root.
+    """
     bundle_id = "com.apple.Safari"
     safari_app_installed = os.path.isdir("/Applications/Safari.app") or os.path.isdir("/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app")
     lines = ps_lines
@@ -1047,7 +1072,7 @@ def collect_safari_webkit_footprint(
         )
         lines = out.splitlines() if (rc == 0 and out) else []
 
-    my_uid = os.getuid()
+    effective_my_uid = os.getuid() if my_uid is None else my_uid
     main_pids: List[int] = []
     webkit_pids: List[int] = []
     total_cpu = 0.0
@@ -1063,7 +1088,7 @@ def collect_safari_webkit_footprint(
             rss_kb = int(parts[4])
         except ValueError:
             continue
-        if uid != my_uid:
+        if uid == 0 or uid != effective_my_uid:
             continue
         cmd = parts[5]
         cl = cmd.lower()

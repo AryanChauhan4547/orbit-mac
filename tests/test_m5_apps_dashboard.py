@@ -16,11 +16,16 @@ class TestM5AppsDashboard(unittest.TestCase):
         shutil.rmtree(self.td, ignore_errors=True)
 
     def test_01_process_ownership_and_unknown_non_actionable(self):
-        uid = os.getuid()
-        self.assertEqual(resources.classify_process_ownership(1234, uid=uid, cmdline="sys-auto-optimize"), "orbit_owned")
-        self.assertEqual(resources.classify_process_ownership(1, uid=0, cmdline="/sbin/launchd"), "macos_system")
-        self.assertEqual(resources.classify_process_ownership(4321, uid=uid, cmdline="/Applications/Safari.app", category="browser"), "user_app")
-        self.assertEqual(resources.classify_process_ownership(0, uid=uid), "unknown")
+        # Simulate a macOS GUI user (501), not os.getuid(): on a root
+        # test runner uid==0, and root-owned processes are correctly
+        # macos_system, which made Safari classify as system here.
+        uid = 501
+        self.assertEqual(resources.classify_process_ownership(1234, uid=uid, cmdline="sys-auto-optimize", my_uid=uid), "orbit_owned")
+        self.assertEqual(resources.classify_process_ownership(1, uid=0, cmdline="/sbin/launchd", my_uid=uid), "macos_system")
+        self.assertEqual(resources.classify_process_ownership(4321, uid=uid, cmdline="/Applications/Safari.app", category="browser", my_uid=uid), "user_app")
+        self.assertEqual(resources.classify_process_ownership(0, uid=uid, my_uid=uid), "unknown")
+        # Root lookalikes are never orbit_owned/user_app, even for root.
+        self.assertEqual(resources.classify_process_ownership(4321, uid=0, cmdline="sys-auto-optimize", my_uid=0), "macos_system")
 
     def test_02_sustained_observation_window_cooldown_and_exclusions(self):
         procs = {
@@ -31,23 +36,26 @@ class TestM5AppsDashboard(unittest.TestCase):
                 {"name": "ExcludedCustom", "category": "dev", "cpu_pct": 95.0, "phys_footprint_mb": 2048.0},
             ],
         }
+        # my_uid=501 simulates the macOS GUI user; rows carry no uid, so
+        # on a root runner they defaulted to uid 0 -> macos_system ->
+        # skipped, and no advisory was ever emitted.
         # Obs 1 & 2: single/double spike -> no advisory yet
-        r1 = resources.evaluate_app_policies(procs, self.cfg, rw_conn=self.conn, exclusions=("ExcludedCustom",), now_epoch=1000)
+        r1 = resources.evaluate_app_policies(procs, self.cfg, rw_conn=self.conn, exclusions=("ExcludedCustom",), now_epoch=1000, my_uid=501)
         self.assertEqual(r1["advisories"], [])
         self.assertNotIn("Finder", r1["classifications"])
         self.assertNotIn("ExcludedCustom", r1["classifications"])
         procs["epoch"] = 1060
-        r2 = resources.evaluate_app_policies(procs, self.cfg, rw_conn=self.conn, exclusions=("ExcludedCustom",), now_epoch=1060)
+        r2 = resources.evaluate_app_policies(procs, self.cfg, rw_conn=self.conn, exclusions=("ExcludedCustom",), now_epoch=1060, my_uid=501)
         self.assertEqual(r2["advisories"], [])
         # Obs 3: sustained -> advisory emitted (advisory_only=True)
         procs["epoch"] = 1120
-        r3 = resources.evaluate_app_policies(procs, self.cfg, rw_conn=self.conn, exclusions=("ExcludedCustom",), now_epoch=1120)
+        r3 = resources.evaluate_app_policies(procs, self.cfg, rw_conn=self.conn, exclusions=("ExcludedCustom",), now_epoch=1120, my_uid=501)
         self.assertEqual(len(r3["advisories"]), 1)
         self.assertTrue(r3["advisories"][0]["advisory_only"])
         self.assertEqual(r3["advisories"][0]["classification"], "resource_intensive")
         # Obs 4 within cooldown -> duplicate suppressed
         procs["epoch"] = 1180
-        r4 = resources.evaluate_app_policies(procs, self.cfg, rw_conn=self.conn, exclusions=("ExcludedCustom",), now_epoch=1180)
+        r4 = resources.evaluate_app_policies(procs, self.cfg, rw_conn=self.conn, exclusions=("ExcludedCustom",), now_epoch=1180, my_uid=501)
         self.assertEqual(r4["advisories"], [])
 
     def test_03_missing_stale_telemetry_and_advisory_only_enforced(self):

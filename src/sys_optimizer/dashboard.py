@@ -256,6 +256,27 @@ def render_tui(snapshot: Dict[str, Any], width: Optional[int] = None) -> str:
         lines.append(_c("1;33", "RECENT OPTIMIZER LOG", col_on))
         for ln in logs[-3:]:
             lines.append("  " + ln[: w - 2])
+    # Adaptive summary from the same snapshot (observed signals only;
+    # predictions need history, which the TUI snapshot does not carry).
+    try:
+        adaptive = build_adaptive_ui_data(snapshot)
+        wl = adaptive["workload"]
+        prot = adaptive["protection"]
+        lines.append(_c("90", sep, col_on))
+        lines.append(
+            _c("1;33", "ADAPTIVE", col_on)
+            + f"  Workload: {wl['workload']} ({wl['kind']}, "
+              f"confidence {wl['confidence']})"
+            + (f" — {'; '.join(wl['evidence'][:2])}"
+               if wl.get("evidence") else "")
+        )
+        lines.append(
+            f"  Protection: governor={prot['governor_state']['value']} "
+            f"emergency_paused={prot['emergency_paused']['value']} "
+            f"| GPU/per-app bandwidth: unavailable (no entitlement API)"
+        )
+    except Exception:
+        pass  # TUI must never crash on the adaptive summary
     lines.append(_c("1;36", "=" * w, col_on))
     return "\n".join(lines)
 
@@ -271,8 +292,532 @@ def _safe_json_for_script(obj: Any) -> str:
     )
 
 
+# ------------------------------------------------- adaptive UI data builders
+# Pure builders over data passed in (snapshot / history / state dicts).
+# Real data only: every value is labelled observed / estimated /
+# unavailable, and missing inputs stay unavailable instead of being
+# filled with plausible-looking numbers. GPU utilisation and per-app
+# bandwidth have no public macOS API without entitlements, so they are
+# reported unavailable with the reason, never estimated.
+
+def labelled(value: Any, kind: str = "observed",
+             reason: Optional[str] = None) -> Dict[str, Any]:
+    if value is None:
+        out: Dict[str, Any] = {"value": None, "kind": "unavailable"}
+        if reason:
+            out["reason"] = reason
+        return out
+    return {"value": value, "kind": kind}
+
+
+def _num(value: Any) -> Optional[float]:
+    try:
+        if value is None:
+            return None
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if out == out else None
+
+
+def build_health_summary(snapshot: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    snap = snapshot or {}
+    hs = snap.get("health_score") or {}
+    tel = snap.get("telemetry") or {}
+    mem = tel.get("memory") or {}
+    disk = tel.get("disk") or {}
+    cpu_use = snap.get("cpu_usage") or {}
+    cats = {}
+    for name, cat in (hs.get("categories") or {}).items():
+        if isinstance(cat, dict):
+            cats[name] = {"score": cat.get("score"), "max": cat.get("max"),
+                          "kind": "observed" if cat.get("score") is not None
+                          else "unavailable"}
+    free_pct = _num(mem.get("free_pct"))
+    return {
+        "health_score": labelled(hs.get("total"),
+                                 reason="no health score in snapshot"),
+        "grade": labelled(hs.get("grade")),
+        "categories": cats,
+        "ram_free_pct": labelled(free_pct),
+        "ram_used_pct": labelled(
+            round(100.0 - free_pct, 1) if free_pct is not None else None,
+            kind="estimated"),
+        "ram_total_gib": labelled(_num(mem.get("total_gib"))),
+        "memory_pressure": labelled(mem.get("vm_pressure_label")),
+        "cpu_busy_pct": labelled(_num(cpu_use.get("busy_pct")),
+                                 reason="CPU sampling not in snapshot"),
+        "disk_free_gib": labelled(_num(disk.get("avail_gib"))),
+        "disk_used_pct": labelled(_num(disk.get("capacity_pct"))),
+        "open_alerts": labelled(
+            sum(1 for a in (snap.get("alerts") or [])
+                if isinstance(a, dict) and a.get("status") == "open")
+            if snap.get("alerts") is not None else None),
+        "gpu_utilisation": labelled(
+            None, reason="no public macOS API without entitlements"),
+        "per_app_bandwidth": labelled(
+            None, reason="needs NetworkExtension entitlement"),
+    }
+
+
+def _series(points: List[List[float]], unit: str, kind: str = "observed",
+            max_points: int = 240) -> Dict[str, Any]:
+    pts = sorted(points, key=lambda p: p[0])
+    total = len(pts)
+    if total > max_points and max_points >= 2:
+        stride = (total - 1) / float(max_points - 1)
+        pts = [pts[round(i * stride)] for i in range(max_points)]
+    if not pts:
+        return {"kind": "unavailable", "unit": unit, "points": [],
+                "sample_count": 0, "latest": None,
+                "reason": "no history samples for this metric"}
+    return {"kind": kind, "unit": unit, "points": pts,
+            "sample_count": total, "latest": pts[-1][1]}
+
+
+def build_history_graphs(history: Optional[Dict[str, Any]],
+                         max_points: int = 240) -> Dict[str, Any]:
+    """Graph-ready series from history rows passed in.
+
+    Accepts the cli history payload ({telemetry: [rows]}) and/or the
+    orbit-ui history payload ({telemetry: [...], network: [...]}).
+    Derived series (RAM used %, CPU busy %, network byte rates) are
+    labelled estimated; directly recorded columns are observed.
+    """
+    hist = history or {}
+    tel_rows = [r for r in (hist.get("telemetry") or [])
+                if isinstance(r, dict) and r.get("epoch") is not None]
+    net_rows = [r for r in (hist.get("network") or [])
+                if isinstance(r, dict) and r.get("epoch") is not None]
+
+    def col(rows, key, scale=1.0):
+        out = []
+        for r in rows:
+            v = _num(r.get(key))
+            if v is not None:
+                out.append([float(r["epoch"]), round(v * scale, 3)])
+        return out
+
+    ram_free = col(tel_rows, "free_pct")
+    cpu_busy = []
+    for r in tel_rows:
+        u, s = _num(r.get("cpu_user_pct")), _num(r.get("cpu_sys_pct"))
+        if u is not None and s is not None:
+            cpu_busy.append([float(r["epoch"]), round(u + s, 2)])
+
+    def rate(rows, key):
+        """Bytes/sec from cumulative counters; counter resets skipped."""
+        out, prev = [], None
+        for r in sorted(rows, key=lambda x: float(x["epoch"])):
+            v = _num(r.get(key))
+            if v is None:
+                continue
+            ep = float(r["epoch"])
+            if prev is not None and ep > prev[0] and v >= prev[1]:
+                out.append([ep, round((v - prev[1]) / (ep - prev[0]), 1)])
+            prev = (ep, v)
+        return out
+
+    gib = 1.0 / float(1024 ** 3)
+    return {
+        "ram_free_pct": _series(ram_free, "%", max_points=max_points),
+        "ram_used_pct": _series(
+            [[t, round(100.0 - v, 2)] for t, v in ram_free], "%",
+            kind="estimated", max_points=max_points),
+        "cpu_busy_pct": _series(cpu_busy, "%", kind="estimated",
+                                max_points=max_points),
+        "load_1m": _series(col(tel_rows, "load_1m"), "load",
+                           max_points=max_points),
+        "ssd_free_gib": _series(col(tel_rows, "disk_avail_bytes", gib),
+                                "GiB", max_points=max_points),
+        "ssd_used_pct": _series(col(tel_rows, "disk_cap_pct"), "%",
+                                max_points=max_points),
+        "battery_pct": _series(col(tel_rows, "battery_pct"), "%",
+                               max_points=max_points),
+        "health_score": _series(col(tel_rows, "health_score"), "score",
+                                max_points=max_points),
+        "network_dns_ms": _series(col(net_rows, "dns_latency_ms"), "ms",
+                                  max_points=max_points),
+        "network_gateway_ms": _series(col(net_rows, "gateway_rtt_ms"),
+                                      "ms", max_points=max_points),
+        "network_rx_bytes_per_sec": _series(
+            rate(net_rows, "rx_bytes"), "B/s", kind="estimated",
+            max_points=max_points),
+        "network_tx_bytes_per_sec": _series(
+            rate(net_rows, "tx_bytes"), "B/s", kind="estimated",
+            max_points=max_points),
+    }
+
+
+def build_process_rankings(snapshot: Optional[Dict[str, Any]],
+                           limit: int = 10) -> Dict[str, Any]:
+    snap = snapshot or {}
+    procs = snap.get("processes") or {}
+    rows = procs.get("top_coalitions") or procs.get("top_apps") or \
+        snap.get("top_apps") or []
+    clean = []
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("name"):
+            continue
+        clean.append({
+            "name": str(r["name"]),
+            "category": r.get("category") or "other",
+            "procs": r.get("procs"),
+            "phys_footprint_mb": _num(r.get("phys_footprint_mb")),
+            "rss_mb": _num(r.get("rss_mb")),
+            "cpu_pct": _num(r.get("cpu_pct")),
+        })
+    if not clean:
+        return {"kind": "unavailable", "by_footprint": [], "by_cpu": [],
+                "reason": "no process rows in snapshot"}
+    by_fp = sorted(clean, key=lambda r: -(r["phys_footprint_mb"] or 0))
+    by_cpu = sorted(clean, key=lambda r: -(r["cpu_pct"] or 0))
+    return {"kind": "observed", "by_footprint": by_fp[:limit],
+            "by_cpu": by_cpu[:limit], "total_rows": len(clean)}
+
+
+def build_protection_status(snapshot: Optional[Dict[str, Any]],
+                            emergency_paused: Optional[bool] = None
+                            ) -> Dict[str, Any]:
+    snap = snapshot or {}
+    sec = snap.get("security") or {}
+    post = sec.get("posture") or {}
+    gov = snap.get("governor") or snap.get("governor_m3") or {}
+    if emergency_paused is None:
+        emergency_paused = snap.get("emergency_paused")
+    items = {}
+    for key, label in (("sip_enabled", "System Integrity Protection"),
+                       ("gatekeeper_enabled", "Gatekeeper"),
+                       ("firewall_enabled", "Firewall"),
+                       ("filevault_enabled", "FileVault")):
+        items[key] = {"label": label,
+                      **labelled(post.get(key),
+                                 reason="posture not in snapshot")}
+    return {
+        "items": items,
+        "governor_state": labelled(gov.get("state") or
+                                   gov.get("active_profile")),
+        "circuit_breaker": labelled(
+            (snap.get("db") or {}).get("circuit_breaker")
+            or snap.get("circuit_breaker")),
+        "emergency_paused": labelled(emergency_paused),
+        "listeners": labelled((sec.get("network") or {})
+                              .get("total_listeners")),
+        "wildcard_listeners": labelled((sec.get("network") or {})
+                                       .get("wildcard_count")),
+        "integrity_drift_count": labelled((sec.get("integrity") or {})
+                                          .get("drift_count")),
+    }
+
+
+def build_security_alerts(source: Optional[Dict[str, Any]],
+                          limit: int = 20) -> Dict[str, Any]:
+    src = source or {}
+    raw = src.get("security_alerts")
+    if raw is None:
+        raw = src.get("alerts")
+    if raw is None:
+        return {"kind": "unavailable", "alerts": [], "open_count": None,
+                "reason": "no security alert data supplied"}
+    alerts = []
+    for a in raw if isinstance(raw, list) else []:
+        if isinstance(a, dict):
+            alerts.append({
+                "title": a.get("title") or a.get("name") or "alert",
+                "severity": a.get("severity") or a.get("tier"),
+                "status": a.get("status") or "open",
+                "epoch": a.get("epoch"),
+                "detail": a.get("detail") or a.get("reason"),
+            })
+        else:
+            alerts.append({"title": str(a), "severity": None,
+                           "status": "open", "epoch": None,
+                           "detail": None})
+    return {"kind": "observed", "alerts": alerts[:limit],
+            "open_count": sum(1 for a in alerts
+                              if a["status"] == "open"),
+            "total": len(alerts)}
+
+
+def build_duplicate_results(state: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    st = state or {}
+    dup = st.get("duplicate_results") or st.get("duplicates") or \
+        st.get("last_duplicate_scan")
+    if dup is None:
+        return {"kind": "unavailable", "groups": None,
+                "reclaimable_bytes": None,
+                "reason": "no duplicate scan result supplied"}
+    if isinstance(dup, (int, float)):
+        return {"kind": "observed", "groups": int(dup),
+                "reclaimable_bytes": None}
+    if isinstance(dup, list):
+        return {"kind": "observed", "groups": len(dup),
+                "reclaimable_bytes": None, "items": dup[:20]}
+    return {"kind": "observed",
+            "groups": dup.get("groups", dup.get("group_count")),
+            "exact_files": dup.get("exact_files"),
+            "visual_files": dup.get("visual_files"),
+            "reclaimable_bytes": dup.get("reclaimable_bytes",
+                                         dup.get("bytes_reclaimed")),
+            "mode": dup.get("mode"),
+            "last_scan_epoch": dup.get("epoch") or
+            dup.get("last_scan_epoch")}
+
+
+def build_undo_center(manifests: Optional[List[Dict[str, Any]]],
+                      exists_fn: Optional[Callable[[str], bool]] = None,
+                      limit: int = 20) -> Dict[str, Any]:
+    """Undo-center data from undo manifests passed in (dicts as written
+    by perf_plus: {epoch, moved: [{from, to, size_bytes, category}]}).
+    Restorable count is only claimed when exists_fn can verify the
+    Trash copy still exists; otherwise it stays unavailable."""
+    if manifests is None:
+        return {"kind": "unavailable", "manifests": [],
+                "total_items": None, "total_bytes": None,
+                "reason": "no undo manifests supplied"}
+    out, total_items, total_bytes, restorable = [], 0, 0, 0
+    for m in manifests:
+        if not isinstance(m, dict):
+            continue
+        moved = [x for x in (m.get("moved") or []) if isinstance(x, dict)]
+        m_bytes = sum(int(x.get("size_bytes") or 0) for x in moved)
+        total_items += len(moved)
+        total_bytes += m_bytes
+        if exists_fn is not None:
+            restorable += sum(1 for x in moved
+                              if x.get("to") and exists_fn(str(x["to"])))
+        out.append({"epoch": m.get("epoch"), "item_count": len(moved),
+                    "bytes": m_bytes,
+                    "items": [{"from": x.get("from"), "to": x.get("to"),
+                               "size_bytes": x.get("size_bytes"),
+                               "category": x.get("category")}
+                              for x in moved[:limit]]})
+    out.sort(key=lambda m: -(m["epoch"] or 0))
+    return {"kind": "observed", "manifests": out[:limit],
+            "total_items": total_items, "total_bytes": total_bytes,
+            "restorable_items": restorable if exists_fn is not None
+            else None,
+            "restorable_kind": "observed" if exists_fn is not None
+            else "unavailable"}
+
+
+_ACTION_EXPLANATIONS = (
+    ("ram_leak_suspect", "An app's memory kept growing across cycles; "
+     "Orbit notified only, nothing was closed."),
+    ("runaway_cpu", "An app held very high CPU across cycles; "
+     "Orbit notified only, nothing was killed."),
+    ("battery_drain_anomaly", "Battery drained faster than the learned "
+     "baseline; recorded for review."),
+    ("emergency_stop", "Emergency stop was active, so automatic "
+     "actions were paused."),
+    ("auto_clean", "Regenerable caches were moved to Trash within the "
+     "budget, with an undo manifest."),
+    ("duplicate", "Duplicate files were handled under the duplicate "
+     "policy (Trash + undo, keep-one)."),
+    ("security", "Security Guard recorded or quarantined a suspicious "
+     "change (Trash + undo for quarantine)."),
+    ("governor", "Governor profile changed based on power/thermal/"
+     "memory signals."),
+    ("idle_app", "An idle allowlisted app was gracefully quit or "
+     "flagged; protected apps are never auto-closed."),
+    ("culprit", "The app using the most memory under pressure was "
+     "named in a notification."),
+)
+
+
+def explain_action(action: Any) -> str:
+    text = str(action or "")
+    for prefix, explanation in _ACTION_EXPLANATIONS:
+        if text.startswith(prefix) or prefix in text:
+            return explanation
+    return "Recorded Orbit action; no explanation template for this type."
+
+
+def build_action_explanations(actions: Optional[List[Any]],
+                              limit: int = 20) -> Dict[str, Any]:
+    if actions is None:
+        return {"kind": "unavailable", "actions": [],
+                "reason": "no recent actions supplied"}
+    out = []
+    for a in actions[:limit]:
+        if isinstance(a, dict):
+            name = a.get("action") or a.get("name") or "action"
+            out.append({"action": name, "epoch": a.get("epoch"),
+                        "explanation": a.get("explanation") or
+                        explain_action(name)})
+        else:
+            out.append({"action": str(a), "epoch": None,
+                        "explanation": explain_action(a)})
+    return {"kind": "observed", "actions": out, "total": len(actions)}
+
+
+# Module toggles are read-only in the UI: state is shown from config,
+# changing it happens in the config file / CLI, so every toggle is
+# disabled with that reason instead of pretending to work.
+_MODULE_DEFS = (
+    ("governor", "Governor", "ORBIT_GOVERNOR_ENABLED", "1"),
+    ("network", "Network intelligence", "ORBIT_NETWORK_ENABLED", "1"),
+    ("auto_clean", "Auto-clean (Tier A)", "PERF_PLUS_AUTO_CLEAN", "1"),
+    ("ram_guard", "RAM guard", "PERF_PLUS_RAM_GUARD", "1"),
+    ("dup_clean", "Duplicate cleaner", "PERF_PLUS_DUP_CLEAN", "1"),
+    ("dup_visual", "Visual duplicates", "PERF_PLUS_DUP_VISUAL", "0"),
+    ("security_guard", "Security Guard", "PERF_PLUS_SECURITY", "1"),
+    ("governor_auto", "Governor auto-switch", "PERF_PLUS_GOVERNOR_AUTO",
+     "1"),
+    ("daily_latency", "Daily latency check",
+     "ORBIT_DAILY_LATENCY_ENABLED", "1"),
+    ("daily_selftest", "Daily self-test",
+     "ORBIT_DAILY_SELFTEST_ENABLED", "1"),
+    ("emergency_stop", "Emergency stop", "PERF_PLUS_EMERGENCY_STOP", "0"),
+)
+
+
+def _module_state(raw: Any) -> str:
+    text = str(raw).strip().lower()
+    if text in ("1", "true", "yes", "on", "full"):
+        return "on"
+    if text in ("0", "false", "no", "off"):
+        return "off"
+    if text in ("report", "report_only", "report-only"):
+        return "report_only"
+    if text in ("notify", "notify_only"):
+        return "notify_only"
+    return "unknown"
+
+
+def build_module_toggles(cfg: Optional[Dict[str, Any]] = None,
+                         env: Optional[Dict[str, Any]] = None
+                         ) -> Dict[str, Any]:
+    modules = []
+    for key, label, cfg_key, default in _MODULE_DEFS:
+        if cfg is not None and cfg_key in cfg:
+            raw, source, kind = cfg[cfg_key], "config", "observed"
+        elif env is not None and cfg_key in env:
+            raw, source, kind = env[cfg_key], "environment", "observed"
+        elif cfg is None and env is None:
+            raw, source, kind = None, None, "unavailable"
+        else:
+            raw, source, kind = default, "built-in default", "estimated"
+        modules.append({
+            "key": key, "label": label, "config_key": cfg_key,
+            "state": _module_state(raw) if raw is not None else "unknown",
+            "kind": kind, "source": source,
+            "toggleable": False,
+            "disabled_reason": "Read-only UI: change {} in the Orbit "
+                               "config file, then restart the cycle."
+                               .format(cfg_key),
+        })
+    return {"kind": "observed" if (cfg is not None or env is not None)
+            else "unavailable", "modules": modules}
+
+
+def build_adaptive_ui_data(snapshot: Optional[Dict[str, Any]] = None,
+                           history: Optional[Dict[str, Any]] = None,
+                           state: Optional[Dict[str, Any]] = None,
+                           cfg: Optional[Dict[str, Any]] = None,
+                           undo_manifests: Optional[List[Dict[str, Any]]]
+                           = None,
+                           exists_fn: Optional[Callable[[str], bool]] = None,
+                           now: Optional[float] = None) -> Dict[str, Any]:
+    """Assemble every adaptive-UI section from data passed in.
+
+    snapshot/history use the existing cli/orbit-ui shapes; state is the
+    intelligence/perf-plus state dict when the caller has it. Sections
+    without backing data are labelled unavailable, never fabricated.
+    """
+    from sys_optimizer import intelligence as _intel
+
+    snap = snapshot or {}
+    st = state or {}
+    hist = history or {}
+    tel = snap.get("telemetry") or {}
+    mem = tel.get("memory") or {}
+    disk = tel.get("disk") or {}
+    graphs = build_history_graphs(hist)
+
+    def pts(series_key):
+        return [(p[0], p[1]) for p in graphs[series_key]["points"]]
+
+    intel_history: Dict[str, Any] = {}
+    if graphs["ram_free_pct"]["points"]:
+        intel_history["ram_free_pct"] = pts("ram_free_pct")
+    if graphs["cpu_busy_pct"]["points"]:
+        intel_history["cpu_busy_pct"] = pts("cpu_busy_pct")
+    if graphs["battery_pct"]["points"]:
+        intel_history["battery_pct"] = pts("battery_pct")
+    # Disk-used GB series from telemetry rows (observed bytes column).
+    disk_used = []
+    for r in hist.get("telemetry") or []:
+        if isinstance(r, dict) and r.get("epoch") is not None:
+            v = _num(r.get("disk_used_bytes"))
+            if v is not None:
+                disk_used.append((float(r["epoch"]), v / float(1024 ** 3)))
+    if disk_used:
+        intel_history["disk_used_gb"] = disk_used
+    # RAM-used MB series derived from free % x total when both observed.
+    total_gib = _num(mem.get("total_gib"))
+    if total_gib and graphs["ram_used_pct"]["points"]:
+        intel_history["ram_used_mb"] = [
+            (t, v / 100.0 * total_gib * 1024.0)
+            for t, v in pts("ram_used_pct")]
+
+    power = tel.get("power") or {}
+    on_battery = power.get("on_battery")
+    if on_battery is None:
+        on_battery = (snap.get("battery_detail") or {}).get("on_battery")
+    current = {
+        "ram_free_pct": _num(mem.get("free_pct")),
+        "cpu_busy_pct": _num((snap.get("cpu_usage") or {})
+                             .get("busy_pct")),
+        "battery_pct": _num(power.get("battery_pct")) or
+        _num((snap.get("battery_detail") or {}).get("battery_pct")),
+        "ram_capacity_mb": total_gib * 1024.0 if total_gib else None,
+        "disk_free_gb": _num(disk.get("avail_gib")),
+        "disk_total_gb": (_num(disk.get("avail_gib")) /
+                          (1.0 - _num(disk.get("capacity_pct")) / 100.0)
+                          if _num(disk.get("avail_gib")) is not None
+                          and _num(disk.get("capacity_pct")) not in
+                          (None, 100.0) else None),
+        "on_battery": bool(on_battery) if on_battery is not None else None,
+    }
+    signals = {
+        "processes": (snap.get("processes") or {}).get("top_coalitions")
+        or snap.get("top_apps"),
+        "cpu_busy_pct": current["cpu_busy_pct"],
+        "load_1m": _num((tel.get("cpu") or {}).get("load_1m")),
+        "ncpu": (tel.get("cpu") or {}).get("hw_ncpu"),
+        "idle_seconds": snap.get("idle_seconds"),
+        "vm_pressure": mem.get("vm_pressure"),
+    }
+    adaptive = _intel.adaptive_snapshot(signals=signals,
+                                        history=intel_history,
+                                        current=current, now=now)
+    actions = st.get("recent_actions") or snap.get("recent_actions")
+    return {
+        "health": build_health_summary(snap),
+        "graphs": graphs,
+        "processes": build_process_rankings(snap),
+        "protection": build_protection_status(snap),
+        "security_alerts": build_security_alerts(
+            st if st.get("security_alerts") is not None else snap),
+        "duplicates": build_duplicate_results(st),
+        "undo_center": build_undo_center(
+            undo_manifests if undo_manifests is not None
+            else st.get("undo_manifests"), exists_fn=exists_fn),
+        "action_explanations": build_action_explanations(actions),
+        "modules": build_module_toggles(
+            cfg if cfg is not None else snap.get("config")),
+        "workload": adaptive["workload"],
+        "baselines": adaptive["baselines"],
+        "deviations": adaptive["deviations"],
+        "thresholds": adaptive["thresholds"],
+        "predictions": adaptive["predictions"],
+        "unavailable": adaptive["unavailable"],
+    }
+
+
 _HTML_TEMPLATE = """<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -294,6 +839,16 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     --font: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
     --mono: "SF Mono", ui-monospace, Menlo, monospace;
   }
+  [data-theme="light"] {
+    --bg: #f4f6fb; --bg-elev: #ffffff; --card: #ffffff; --card-2: #eef2f8;
+    --border: rgba(15, 23, 42, 0.12); --text: #0f172a; --muted: #52607a;
+    --accent: #0369a1; --accent-2: #4f46e5; --good: #047857;
+    --warn: #b45309; --bad: #be123c;
+  }
+  [data-theme="light"] body { background: var(--bg); }
+  [data-theme="light"] header { background: var(--card); }
+  [data-theme="light"] .sidebar { background: var(--card); }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   * { box-sizing: border-box; }
   body {
     margin: 0;
@@ -430,6 +985,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       <span class="pill" id="live-pill">Snapshot</span>
       <span class="pill info" id="profile-pill">Mode: —</span>
       <span class="pill" id="ro-pill" style="display:none;">Read-Only GUI</span>
+      <button class="btn" id="theme-btn" type="button" title="Toggle dark / light theme">Theme</button>
       <button class="btn" id="export-json-btn" type="button">Export JSON</button>
       <button class="btn" id="export-md-btn" type="button">Export Report</button>
     </div>
@@ -505,6 +1061,10 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
           <div class="card col-12">
             <h2>Smart System Insights <span class="pill info">Evidence-Based</span></h2>
             <div id="ov-corr"></div>
+          </div>
+          <div class="card col-12">
+            <h2>Adaptive Intelligence <span class="pill info">observed / estimated / unavailable</span></h2>
+            <div id="ov-adaptive"><div class="kpi-sub">Loading adaptive data…</div></div>
           </div>
         </div>
       </section>
@@ -1004,6 +1564,52 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     `;
   }
 
+  function kindPill(kind) {
+    const cls = kind === "observed" ? "good" : (kind === "estimated" ? "warn" : "bad");
+    return `<span class="pill ${cls}">${esc(kind || "unavailable")}</span>`;
+  }
+  function labelledKv(label, item, suffix="") {
+    if (!item || item.value === null || item.value === undefined) {
+      return kv(label, "unavailable" + (item && item.reason ? " — " + item.reason : ""));
+    }
+    return `<div class="row-kv"><span>${esc(label)}</span><span class="mono">${esc(item.value)}${esc(suffix)} ${kindPill(item.kind)}</span></div>`;
+  }
+  function renderAdaptive() {
+    const el = document.getElementById("ov-adaptive");
+    if (!el) return;
+    const a = DATA.adaptive || {};
+    const wl = a.workload || {};
+    const preds = a.predictions || {};
+    const mods = (a.modules || {}).modules || [];
+    const predRows = Object.keys(preds).map(k => {
+      const p = preds[k] || {};
+      if (p.kind !== "estimated") return kv("Prediction: " + k, "unavailable — " + (p.reason || "insufficient history"));
+      const eta = p.days_until_full != null ? ` • ~${p.days_until_full} days until full`
+        : (p.eta_hours_to_20pct != null ? ` • ~${p.eta_hours_to_20pct}h to 20%` : "");
+      return `<div class="row-kv"><span>Prediction: ${esc(k)}</span><span class="mono">slope ${esc(p.slope_per_hour)}${esc(p.unit)}/h${esc(eta)} • confidence ${esc(p.confidence)} (${esc(p.sample_count)} samples) ${kindPill("estimated")}</span></div>`;
+    }).join("");
+    const graphRows = Object.keys(a.graphs || {}).map(k => {
+      const g = a.graphs[k] || {};
+      return `<div class="row-kv"><span>History: ${esc(k)}</span><span class="mono">${g.sample_count ? esc(g.sample_count) + " samples • latest " + esc(g.latest) + esc(g.unit) : "unavailable — no samples"} ${kindPill(g.kind)}</span></div>`;
+    }).join("");
+    const modRows = mods.map(m =>
+      `<div class="row-kv"><span>${esc(m.label)}</span><span class="mono">${esc(m.state)} ${kindPill(m.kind)} <button class="btn sm" type="button" disabled title="${esc(m.disabled_reason)}">Toggle</button></span></div>`
+    ).join("");
+    const dup = a.duplicates || {};
+    const undo = a.undo_center || {};
+    const sec = a.security_alerts || {};
+    el.innerHTML =
+      `<div class="row-kv"><span>Workload</span><span class="mono">${esc(wl.workload || "unknown")} • confidence ${esc(wl.confidence || "none")} ${kindPill(wl.kind)}</span></div>` +
+      ((wl.evidence || []).length ? `<div class="kpi-sub">${esc((wl.evidence || []).join("; "))}</div>` : "") +
+      predRows + graphRows +
+      kv("Security alerts open", sec.open_count != null ? String(sec.open_count) : "unavailable") +
+      kv("Duplicate groups", dup.groups != null ? String(dup.groups) : "unavailable — " + (dup.reason || "no scan result")) +
+      kv("Undo center items", undo.total_items != null ? `${undo.total_items} items • ${fmtBytes(undo.total_bytes || 0)}` : "unavailable — " + (undo.reason || "no manifests")) +
+      labelledKv("GPU utilisation", (a.health || {}).gpu_utilisation) +
+      labelledKv("Per-app bandwidth", (a.health || {}).per_app_bandwidth) +
+      `<div class="kpi-sub" style="margin-top:8px;">Modules (read-only here; change config to toggle)</div>` + modRows;
+  }
+
   function renderAll() {
     const s = DATA.snapshot || {};
     const h = DATA.history || {};
@@ -1132,6 +1738,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="kpi-sub" style="margin-top:4px;">${esc(cp.finding)}</div>
       </div>
     `).join("") || "<div class='kpi-sub'>Run sysopt --collect to populate correlation history.</div>";
+    renderAdaptive();
 
     // 2. Resources & Disk I/O
     document.getElementById("perf-cpu-meta").innerHTML =
@@ -1145,7 +1752,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     }).join("");
     const vmp = (mem.vm_stat || {}).pages || {};
     document.getElementById("res-vm-pages").innerHTML =
-      kv("Page Size", `${(mem.vm_stat || {}).page_size || 16384} B`) +
+      kv("Page Size", (mem.vm_stat || {}).page_size ? `${mem.vm_stat.page_size} B (observed)` : "unavailable") +
       kv("Active / Inactive", `${fmtBytes(vmb.active)} / ${fmtBytes(vmb.inactive)}`) +
       kv("Wired / Anonymous", `${fmtBytes(vmb.wired)} / ${fmtBytes(vmb.anonymous)}`) +
       kv("Compressor Stored/Occ", `${fmtBytes(vmb.compressor_stored)} / ${fmtBytes(vmb.compressor_occupied)}`) +
@@ -1791,6 +2398,19 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     });
   });
 
+  document.getElementById("theme-btn").addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme");
+    const nxt = cur === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", nxt);
+    try { localStorage.setItem("orbit-dashboard-theme", nxt); } catch (_) {}
+  });
+  try {
+    const savedTheme = localStorage.getItem("orbit-dashboard-theme");
+    if (savedTheme === "light" || savedTheme === "dark") {
+      document.documentElement.setAttribute("data-theme", savedTheme);
+    }
+  } catch (_) {}
+
   document.getElementById("export-json-btn").addEventListener("click", () => {
     downloadFile("sysopt-orbit-snapshot.json", "application/json", JSON.stringify(DATA.snapshot, null, 2));
   });
@@ -1816,6 +2436,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         if (tick % 5 === 0) {
           const hr = await fetch("/api/history");
           if (hr.ok) DATA.history = await hr.json();
+          const ar = await fetch("/api/section/adaptive");
+          if (ar.ok) DATA.adaptive = await ar.json();
         }
         renderAll();
       } catch (_) {}
@@ -1832,9 +2454,17 @@ def generate_dashboard_html(
     snapshot: Dict[str, Any], history_data: Optional[Dict[str, Any]] = None
 ) -> str:
     """Build self-contained offline 18-section dark-mode HTML dashboard (zero CDNs, zero file:// fetch)."""
+    hist = history_data or {"telemetry": [], "cleanup_events": []}
     payload = {
         "snapshot": snapshot,
-        "history": history_data or {"telemetry": [], "cleanup_events": []},
+        "history": hist,
+        # Adaptive sections from real snapshot/history/state only;
+        # anything without backing data is labelled unavailable.
+        "adaptive": build_adaptive_ui_data(
+            snapshot, hist,
+            state=snapshot.get("intelligence_state") or
+            snapshot.get("perf_plus_state"),
+            cfg=snapshot.get("config")),
     }
     embedded_json = _safe_json_for_script(payload)
     ver = html.escape(str(snapshot.get("version", "3.0.0")))
@@ -1919,6 +2549,7 @@ _ALLOWED_SECTION_SLUGS = frozenset(
         "plugins",
         "recommendations",
         "history",
+        "adaptive",
     }
 )
 
@@ -2022,6 +2653,11 @@ def _build_section_mapping(snap: Dict[str, Any], history_fn: Callable[[], Dict[s
         "plugins": snap.get("plugins"),
         "recommendations": snap.get("recommendations"),
         "history": history_fn(),
+        "adaptive": build_adaptive_ui_data(
+            snap, history_fn(),
+            state=snap.get("intelligence_state") or
+            snap.get("perf_plus_state"),
+            cfg=snap.get("config")),
     }
 
 

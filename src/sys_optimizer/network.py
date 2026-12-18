@@ -923,12 +923,18 @@ def run_network_quality_on_demand(
     cfg: Optional[Dict[str, Any]] = None,
     nq_bin: str = "/usr/bin/networkQuality",
 ) -> Dict[str, Any]:
-    """Run Apple networkQuality strictly on-demand with M3 governor check & confirmation."""
+    """Run Apple networkQuality strictly on-demand with M3 governor check & confirmation.
+
+    Gate order is config -> governor -> confirmation -> binary presence.
+    The governor/confirmation contract must not be masked by a missing
+    binary (e.g. non-macOS test runners): callers rely on ``deferred`` /
+    ``confirmation_required`` to decide what to tell the user, and only
+    a confirmed, admitted request should surface binary unavailability.
+    On macOS, where the binary exists, outcomes are unchanged.
+    """
     c = cfg or {}
     if int(c.get("ORBIT_NETWORK_QUALITY_ON_DEMAND", 1)) == 0:
         return {"ok": False, "error": "network_quality_disabled_in_config"}
-    if not os.path.isfile(nq_bin) or not os.access(nq_bin, os.X_OK):
-        return {"ok": False, "error": f"networkQuality executable unavailable at {nq_bin}"}
 
     # Respect M3 admission control: defer under severe pressure or unreliable telemetry (never auto-enqueue)
     if not telemetry_valid or governor_state in ("THERMAL_PROTECT", "MEMORY_PROTECT"):
@@ -947,6 +953,9 @@ def run_network_quality_on_demand(
             "disclosure": "networkQuality generates real internet upload/download traffic and may briefly affect active network activity.",
             "error": "Explicit --confirm required to execute networkQuality test.",
         }
+
+    if not os.path.isfile(nq_bin) or not os.access(nq_bin, os.X_OK):
+        return {"ok": False, "error": f"networkQuality executable unavailable at {nq_bin}"}
 
     cmd = [nq_bin, "-c", "-M", "15"]
     if iface and re.match(r"^[a-zA-Z0-9]{2,16}$", iface):

@@ -71,10 +71,14 @@ class TestM4Network(unittest.TestCase):
         # Missing binary
         r_nobin = network.run_network_quality_on_demand(confirm=True, governor_state="NORMAL", nq_bin="/nonexistent/nq")
         self.assertFalse(r_nobin["ok"])
-        # Successful parse + benchmark_runs persistence
+        # Successful parse + benchmark_runs persistence.
+        # run_cmd is mocked (never executed), so any existing executable
+        # stands in for the macOS-only /usr/bin/networkQuality; without
+        # this the test only passed on macOS and failed on Linux runners
+        # at the binary-presence gate before reaching the mocked parse.
         sample_json = json.dumps({"dl_throughput": 250_000_000, "ul_throughput": 50_000_000, "responsiveness": 920, "base_rtt": 14.2})
         with mock.patch.object(network, "run_cmd", return_value=(0, sample_json, "")):
-            r_ok = network.run_network_quality_on_demand(confirm=True, governor_state="NORMAL", rw_conn=self.conn, cfg=core.DEFAULT_CONF)
+            r_ok = network.run_network_quality_on_demand(confirm=True, governor_state="NORMAL", rw_conn=self.conn, cfg=core.DEFAULT_CONF, nq_bin=sys.executable)
             self.assertTrue(r_ok["ok"])
             self.assertEqual(r_ok["download_mbps"], 250.0)
             self.assertEqual(r_ok["upload_mbps"], 50.0)

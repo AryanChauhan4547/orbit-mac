@@ -969,6 +969,10 @@ RAM_GUARD_DEFAULT_ALLOWLIST = [
 RAM_GUARD_MIN_MB_BY_APP = {"siri": 100.0}
 # Notify-only, NEVER auto-quit (Aryan 2026-12-18): Codex, ChatGPT.
 RAM_GUARD_NOTIFY_ONLY = {"codex", "chatgpt"}
+# Never auto-quit even if mistakenly allowlisted: AI agents/IDEs,
+# Apple system processes, databases/VMs, and Orbit itself. (Allowlisted
+# Apple *user* apps -- Safari/Xcode/Terminal/Music/... -- stay eligible;
+# Siri keeps its explicit user exception in _is_protected.)
 RAM_GUARD_PROTECTED = {
     "finder", "cursor", "antigravity", "codex", "chatgpt",
     "system settings", "activity monitor", "muse", "postgres",
@@ -977,8 +981,27 @@ RAM_GUARD_PROTECTED = {
     "control centre", "control center", "coreaudiod",
     "xprotectservice", "distnoted", "cfprefsd", "assistantd",
     "notification centre", "notification center",
-    "sys-auto-optimize", "orbit", "colima", "limactl", "docker",
+    "sys-auto-optimize", "orbit", "orbit-ui", "colima", "limactl",
+    "docker",
+    # AI agents / AI IDEs (notify-only, same rule as Codex/ChatGPT)
+    "claude", "claude code", "gemini", "grok", "grok build",
+    "copilot", "github copilot", "windsurf", "aider",
+    # Apple system daemons/services
+    "systemuiserver", "spotlight", "mds", "mdworker", "mds_stores",
+    "trustd", "securityd", "syspolicyd", "opendirectoryd", "configd",
+    "powerd", "airportd", "bluetoothd", "sharingd", "mDNSResponder".lower(),
+    "syslogd", "usbd", "nsurlsessiond", "apsd", "cloudd",
 }
+# Name/bundle tokens that mark an AI-agent app even under a variant
+# display name (e.g. "ChatGPT Atlas", com.anthropic.claudefordesktop).
+RAM_GUARD_AGENT_TOKENS = (
+    "codex", "chatgpt", "antigravity", "cursor", "claude", "gemini",
+    "grok", "copilot", "windsurf", "openai", "anthropic", "muse",
+)
+RAM_GUARD_PROTECT_NOTIFY_COOLDOWN_SEC = 1800
+RAM_GUARD_NETWORK_ACTIVE_BPS = 32 * 1024
+RAM_GUARD_NETWORK_ACTIVE_DELTA_BYTES = 256 * 1024
+RAM_GUARD_PARTIAL_DOWNLOAD_RECENT_SEC = 900
 
 
 def ram_guard_mode(cfg: Optional[Dict] = None) -> str:
@@ -1071,9 +1094,18 @@ def _is_protected(row: Dict[str, Any]) -> bool:
         # quit. assistantd and all other Apple system daemons stay
         # hard-protected below.
         return False
-    if str(row.get("category") or "").lower() == "system":
+    category = str(row.get("category") or "").lower()
+    if category in ("system", "cli_agent"):
         return True
-    return name in RAM_GUARD_PROTECTED
+    if name in RAM_GUARD_PROTECTED:
+        return True
+    bundle = str(row.get("bundle_id") or "").strip().lower()
+    for token in RAM_GUARD_AGENT_TOKENS:
+        if re.search(r"(?<![a-z])" + re.escape(token) + r"(?![a-z])", name):
+            return True
+        if bundle and token in bundle:
+            return True
+    return False
 
 
 def _is_frontmost(row: Dict[str, Any], frontmost: str) -> bool:
@@ -1084,14 +1116,421 @@ def _is_frontmost(row: Dict[str, Any], frontmost: str) -> bool:
     return front == name or front in name or name in front
 
 
-def select_ram_guard_quit_candidate(
+# ------------------------------------------- app-protection pre-quit gate
+# Before ANY idle-app graceful quit, the candidate must clear every
+# detectable signal below. A definite signal (unsaved work, active
+# child/build/agent/download task, network activity, frontmost,
+# protected app) or an *uncertain* probe (frontmost unknown, ps/lsof
+# failure, app process not found) means notify instead of quit.
+# Graceful quit itself is never a force-kill: an app with unsaved work
+# can still prompt/refuse, which is why "unsaved not detectable" for
+# non-document apps is recorded as a signal, not treated as uncertain.
+_RAM_GUARD_HELPER_MARKERS = (
+    "com.apple.webkit", "webkit.webcontent", "webkit.networking",
+    "webkit.gpu", "safarigraphicsandmedia", "crashpad", "gpu process",
+    "--type=gpu", "--type=renderer", "--type=utility",
+    "--type=zygote", "sandboxbroker", ".xpc/contents/macos/",
+    "sourcekit", "com.apple.dt.", "indexstore",
+)
+_RAM_GUARD_AGENT_CMD_RE = re.compile(
+    r"(?<![a-z])(claude|codex|agy|gemini|aider|copilot|chatgpt|"
+    r"antigravity|cursor|ollama|sys-auto-optimize)(?![a-z])")
+_RAM_GUARD_DOWNLOAD_CMD_RE = re.compile(
+    r"(?<![a-z])(curl|wget|aria2c|yt-dlp|youtube-dl|rsync|scp|sftp|"
+    r"softwareupdate)(?![a-z])"
+    r"|\bgit\s+(clone|fetch|pull|push)\b"
+    r"|\bbrew\s+(fetch|install|upgrade)\b")
+_RAM_GUARD_BUILD_CMD_RE = re.compile(
+    r"(?<![a-z])(xcodebuild|clang|clang\+\+|gcc|g\+\+|make|ninja|"
+    r"cmake|gradle|gradlew|cargo|rustc|javac|dotnet|msbuild|fastlane|"
+    r"simctl|ibtool|actool|dsymutil|pytest|ffmpeg|mpv)(?![a-z])"
+    r"|\bswift\s+(build|test|run)\b"
+    r"|\bgo\s+(build|test|run)\b"
+    r"|\b(npm|pnpm|yarn|bun)\s+(run|build|test|dev|start|install)\b"
+    r"|\b(pip|pip3)\s+install\b|\buv\s+(run|sync)\b"
+    r"|\bpod\s+install\b")
+_RAM_GUARD_SHELLS = {"zsh", "bash", "fish", "sh", "-zsh", "-bash",
+                     "-fish", "-sh", "login"}
+# Apps whose unsaved state is not document-based/detectable via
+# AppleScript; session restore + graceful-quit prompt cover them.
+_RAM_GUARD_NO_DOC_PROBE = {
+    "safari", "google chrome", "chrome", "spotify", "music", "tv",
+    "podcasts", "stremio", "siri", "gameoverlayui", "terminal",
+}
+_RAM_GUARD_DOWNLOAD_CAPABLE = {
+    "safari", "google chrome", "chrome", "stremio", "spotify",
+    "music", "tv", "podcasts",
+}
+_RAM_GUARD_PARTIAL_SUFFIXES = (
+    ".download", ".crdownload", ".part", ".partial", ".aria2",
+    ".opdownload",
+)
+# Row/probe fields copied onto a candidate so the cycle-level gate
+# sees the same telemetry the selection gate saw.
+_RAM_GUARD_SIGNAL_FIELDS = (
+    "has_unsaved_changes", "unsaved_changes", "unsaved_work",
+    "dirty_documents", "document_modified", "documents_modified",
+    "unsaved", "active_download", "active_downloads", "downloading",
+    "download_in_progress", "partial_download_active", "build_running",
+    "building", "active_build", "agent_running", "active_agent_task",
+    "agent_task_running", "network_active", "active_network",
+    "streaming", "playback_active", "has_active_children",
+    "active_child_processes", "active_child_count", "children",
+    "child_processes", "descendants", "network_bytes_per_sec",
+    "net_bytes_delta", "network_bytes_delta", "established_connections",
+    "established_count", "tcp_established", "protection_uncertain",
+    "uncertain", "probe_errors", "signals_unknown",
+)
+
+
+def _classify_child_command(command: Any, cpu_pct: Any = None
+                            ) -> Optional[str]:
+    """Protection reason for a descendant process, or None if it is a
+    known helper / idle shell that does not block a graceful quit."""
+    cmd = str(command or "").strip()
+    if not cmd:
+        return "active_child_process"
+    low = cmd.lower()
+    first = low.split()[0]
+    base = first.rsplit("/", 1)[-1]
+    if _RAM_GUARD_AGENT_CMD_RE.search(low):
+        return "agent_task"
+    if _RAM_GUARD_DOWNLOAD_CMD_RE.search(low):
+        return "download_task"
+    if _RAM_GUARD_BUILD_CMD_RE.search(low):
+        return "build_task"
+    if base in ("node", "python", "python3", "ruby", "java", "php",
+                "perl", "deno"):
+        # Interpreters under an idle GUI app are a running task
+        # (dev server, script, agent runtime), not a helper.
+        return "active_child_process"
+    if any(marker in low for marker in _RAM_GUARD_HELPER_MARKERS):
+        return None
+    if "helper" in base:
+        return None
+    if base in _RAM_GUARD_SHELLS:
+        try:
+            cpu = float(cpu_pct)
+        except (TypeError, ValueError):
+            cpu = 0.0
+        return "active_child_process" if cpu >= 1.0 else None
+    return "active_child_process"
+
+
+def _signal_truthy(value: Any) -> bool:
+    if isinstance(value, (list, tuple, set, dict)):
+        return len(value) > 0
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value > 0
+    return bool(value)
+
+
+def assess_app_quit_protection(
+        row: Optional[Dict[str, Any]], frontmost: str = "",
+        probe: Optional[Dict[str, Any]] = None,
+        require_known_frontmost: bool = False) -> Dict[str, Any]:
+    """Pure pre-quit protection assessment over row + probe signals.
+
+    ``safe_to_quit`` is True only with no definite reason and no
+    uncertainty; otherwise ``decision`` is ``"notify"``.
+    """
+    row = row or {}
+    reasons: List[str] = []
+    uncertain: List[str] = []
+    signals: Dict[str, Any] = {}
+
+    def add_reason(reason: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+
+    def add_uncertain(item: str) -> None:
+        if item not in uncertain:
+            uncertain.append(item)
+
+    if _is_protected(row):
+        add_reason("protected_app")
+    if frontmost and _is_frontmost(row, frontmost):
+        add_reason("frontmost")
+    elif require_known_frontmost and not str(frontmost or "").strip():
+        add_uncertain("frontmost_unknown")
+    signals["frontmost_known"] = bool(str(frontmost or "").strip())
+
+    merged: Dict[str, Any] = dict(row)
+    if probe is not None:
+        if isinstance(probe, dict):
+            merged.update(probe)
+            if probe.get("probe_ok") is False:
+                add_uncertain("probe_failed")
+            if isinstance(probe.get("signals"), dict):
+                signals.update(probe["signals"])
+        else:
+            add_uncertain("probe_invalid")
+
+    for key in ("uncertain", "probe_errors", "signals_unknown"):
+        value = merged.get(key)
+        if isinstance(value, (list, tuple, set)):
+            for item in value:
+                add_uncertain(str(item))
+        elif value:
+            add_uncertain(str(value))
+    if _signal_truthy(merged.get("protection_uncertain")):
+        add_uncertain("protection_uncertain")
+
+    if any(_signal_truthy(merged.get(k)) for k in (
+            "has_unsaved_changes", "unsaved_changes", "unsaved_work",
+            "dirty_documents", "document_modified",
+            "documents_modified", "unsaved")):
+        add_reason("unsaved_work")
+    if any(_signal_truthy(merged.get(k)) for k in (
+            "active_download", "active_downloads", "downloading",
+            "download_in_progress", "partial_download_active")):
+        add_reason("download_task")
+    if any(_signal_truthy(merged.get(k)) for k in (
+            "build_running", "building", "active_build")):
+        add_reason("build_task")
+    if any(_signal_truthy(merged.get(k)) for k in (
+            "agent_running", "active_agent_task",
+            "agent_task_running")):
+        add_reason("agent_task")
+    if any(_signal_truthy(merged.get(k)) for k in (
+            "network_active", "active_network", "streaming")):
+        add_reason("network_activity")
+    if _signal_truthy(merged.get("playback_active")):
+        add_reason("media_playback")
+    if (_signal_truthy(merged.get("has_active_children"))
+            or _signal_truthy(merged.get("active_child_processes"))
+            or _signal_truthy(merged.get("active_child_count"))):
+        add_reason("active_child_process")
+
+    for key in ("children", "child_processes", "descendants"):
+        children = merged.get(key)
+        if not isinstance(children, (list, tuple)):
+            continue
+        for child in children:
+            if isinstance(child, dict):
+                reason = _classify_child_command(
+                    child.get("command") or child.get("cmdline")
+                    or child.get("name"),
+                    child.get("cpu_pct"))
+            else:
+                reason = _classify_child_command(child)
+            if reason:
+                add_reason(reason)
+
+    for key, threshold in (
+            ("network_bytes_per_sec", RAM_GUARD_NETWORK_ACTIVE_BPS),
+            ("net_bytes_delta", RAM_GUARD_NETWORK_ACTIVE_DELTA_BYTES),
+            ("network_bytes_delta",
+             RAM_GUARD_NETWORK_ACTIVE_DELTA_BYTES)):
+        try:
+            if float(merged.get(key) or 0) > threshold:
+                add_reason("network_activity")
+        except (TypeError, ValueError):
+            add_uncertain("network_unknown")
+
+    established = None
+    for key in ("established_connections", "established_count",
+                "tcp_established"):
+        if merged.get(key) is not None:
+            try:
+                established = int(merged[key])
+            except (TypeError, ValueError):
+                add_uncertain("network_unknown")
+            break
+    if established is not None:
+        signals["established_connections"] = established
+        # Browsers hold idle keep-alive connections for background
+        # tabs; that alone is not activity (downloads are caught by
+        # partial-file/child signals). For media/terminal/dev/custom
+        # apps an established connection means streaming, an SSH
+        # session, or a live task -- notify instead of quit.
+        category = str(row.get("category") or "").lower()
+        if established > 0 and category != "browser" \
+                and _norm_app(row.get("name")) not in (
+                    "safari", "google chrome", "chrome"):
+            add_reason("network_activity")
+
+    safe = not reasons and not uncertain
+    return {"safe_to_quit": safe,
+            "decision": "quit" if safe else "notify",
+            "reasons": reasons, "uncertain": uncertain,
+            "signals": signals}
+
+
+def probe_app_quit_protection(
+        candidate: Dict[str, Any], frontmost: str = "",
+        runner: Optional[Callable] = None, home: str = HOME,
+        now: Optional[float] = None) -> Dict[str, Any]:
+    """Live macOS protection probe for one quit candidate.
+
+    Injectable ``runner(argv, timeout=...) -> (rc, output)`` for tests
+    (defaults to the module's bounded subprocess runner). Every probe
+    failure is recorded under ``uncertain`` -- the caller must notify
+    instead of quit -- except unsaved-work detection, which is only
+    attempted where documents are detectable; elsewhere it is a
+    recorded signal because graceful quit prompts and never forces.
+    """
+    now = time.time() if now is None else float(now)
+    run = runner or _sec_run
+    probe: Dict[str, Any] = {"uncertain": [], "signals": {}}
+    name = _norm_app(candidate.get("display_name")
+                     or candidate.get("name"))
+    bundle = str(candidate.get("bundle_id") or "").strip().lower()
+
+    def call(argv, timeout=4.0):
+        try:
+            rc, out = run(argv, timeout=timeout)
+            return int(rc), out or ""
+        except Exception:
+            return 1, ""
+
+    # 1. Descendant processes via one ps snapshot.
+    all_pids: List[int] = []
+    rc, out = call(["ps", "-axo", "pid=,ppid=,pcpu=,command="])
+    procs: Dict[int, Dict[str, Any]] = {}
+    if rc == 0 and out.strip():
+        for line in out.splitlines():
+            parts = line.strip().split(None, 3)
+            if len(parts) < 4:
+                continue
+            try:
+                pid, ppid = int(parts[0]), int(parts[1])
+                cpu = float(parts[2])
+            except ValueError:
+                continue
+            procs[pid] = {"ppid": ppid, "cpu_pct": cpu,
+                          "command": parts[3]}
+    if not procs:
+        probe["uncertain"].extend(
+            ["child_processes_unknown", "network_unknown"])
+    else:
+        roots = set()
+        for pid in candidate.get("pids") or []:
+            try:
+                if int(pid) in procs:
+                    roots.add(int(pid))
+            except (TypeError, ValueError):
+                continue
+        app_marker = "/" + name + ".app/"
+        for pid, info in procs.items():
+            low = info["command"].lower()
+            if app_marker in low or (bundle and bundle in low) or (
+                    name == "safari" and "com.apple.webkit" in low):
+                roots.add(pid)
+        if not roots:
+            probe["uncertain"].append("app_process_not_found")
+        children_map: Dict[int, List[int]] = {}
+        for pid, info in procs.items():
+            children_map.setdefault(info["ppid"], []).append(pid)
+        seen = set(roots)
+        queue = list(roots)
+        descendants = []
+        while queue:
+            parent = queue.pop()
+            for child_pid in children_map.get(parent, []):
+                if child_pid in seen:
+                    continue
+                seen.add(child_pid)
+                queue.append(child_pid)
+                descendants.append({
+                    "pid": child_pid,
+                    "command": procs[child_pid]["command"],
+                    "cpu_pct": procs[child_pid]["cpu_pct"]})
+        # Roots matched by bundle path can themselves be tasks
+        # (xcodebuild lives inside Xcode.app; a shell job can be in
+        # the coalition pid list). Classify every non-main root too;
+        # known helpers classify as None and stay exempt.
+        # Main bundle executable dir (executable name may differ
+        # from the display name); bundle-internal tools such as
+        # xcodebuild live outside Contents/MacOS and still classify.
+        main_marker = "/{}.app/contents/macos/".format(name)
+        descendant_pids = {d["pid"] for d in descendants}
+        for pid in sorted(roots):
+            if pid in descendant_pids:
+                continue
+            command = procs[pid]["command"]
+            if main_marker in command.lower():
+                continue
+            if _classify_child_command(
+                    command, procs[pid]["cpu_pct"]):
+                descendants.append({
+                    "pid": pid, "command": command,
+                    "cpu_pct": procs[pid]["cpu_pct"]})
+        probe["children"] = descendants
+        probe["signals"]["descendant_count"] = len(descendants)
+        all_pids = sorted(seen)[:200]
+
+    # 2. Established TCP connections for the app + descendants.
+    if all_pids:
+        rc, out = call(
+            ["lsof", "-nP", "-a",
+             "-p", ",".join(str(p) for p in all_pids),
+             "-iTCP", "-sTCP:ESTABLISHED", "-F", "p"], timeout=5.0)
+        if rc in (0, 1):
+            probe["established_connections"] = sum(
+                1 for ln in out.splitlines()
+                if len(ln) > 1 and ln[0] == "p" and ln[1:].isdigit())
+        else:
+            probe["uncertain"].append("network_unknown")
+
+    # 3. Recent partial-download files (browser/media candidates).
+    if name in _RAM_GUARD_DOWNLOAD_CAPABLE:
+        downloads = os.path.join(home, "Downloads")
+        try:
+            entries = sorted(os.listdir(downloads))[:500]
+        except FileNotFoundError:
+            entries = []
+        except OSError:
+            entries = []
+            probe["uncertain"].append("download_unknown")
+        for entry in entries:
+            if not entry.lower().endswith(_RAM_GUARD_PARTIAL_SUFFIXES):
+                continue
+            try:
+                mtime = os.path.getmtime(
+                    os.path.join(downloads, entry))
+            except OSError:
+                continue
+            if now - RAM_GUARD_PARTIAL_DOWNLOAD_RECENT_SEC \
+                    <= mtime <= now + 60:
+                probe["partial_download_active"] = True
+                probe["signals"]["partial_download_file"] = entry
+                break
+
+    # 4. Unsaved documents where detectable via AppleScript.
+    if name not in _RAM_GUARD_NO_DOC_PROBE:
+        disp = str(candidate.get("display_name")
+                   or candidate.get("name") or "")
+        safe = disp.replace("\\", "\\\\").replace('"', '\\"')
+        rc, out = call(
+            ["/usr/bin/osascript", "-e",
+             'tell application "{}" to get modified of every '
+             'document'.format(safe)], timeout=3.0)
+        if rc == 0:
+            tokens = [t.strip().lower()
+                      for t in out.replace("\n", ",").split(",")]
+            probe["has_unsaved_changes"] = "true" in tokens
+            probe["signals"]["unsaved_detectable"] = True
+        else:
+            probe["signals"]["unsaved_detectable"] = False
+    else:
+        probe["signals"]["unsaved_detectable"] = False
+    return probe
+
+
+def _select_ram_guard_candidates(
         processes: Optional[Dict[str, Any]], idle_state: Optional[Dict],
         now: float, allowlist: Sequence[str], frontmost: str = "",
         free_pct: Any = None, pressure: Any = None,
         idle_sec: int = RAM_GUARD_IDLE_SEC,
-        min_mb: float = RAM_GUARD_MIN_MB) -> Optional[Dict[str, Any]]:
-    """All gates must pass; returns the single biggest candidate or None.
-    RAM must be tight (free<35% or pressure>=2) — never quit when healthy."""
+        min_mb: float = RAM_GUARD_MIN_MB):
+    """(biggest safe candidate, biggest protection-blocked candidate).
+
+    A blocked candidate passed every eligibility gate (allowlisted,
+    idle, size, CPU, tight RAM, not protected/frontmost) but carries a
+    definite row-level protection signal; the caller notifies about it
+    instead of quitting when no safe candidate exists.
+    """
     try:
         tight = float(free_pct) < RAM_GUARD_QUIT_FREE_PCT
     except (TypeError, ValueError):
@@ -1101,16 +1540,20 @@ def select_ram_guard_quit_candidate(
     except (TypeError, ValueError):
         pass
     if not tight or not allowlist:
-        return None
+        return None, None
     idle_state = idle_state or {}
     best = None
+    best_blocked = None
     for row in (processes or {}).get("top_coalitions") or []:
         if _is_protected(row) or _is_frontmost(row, frontmost):
             continue
         if not _is_allowlisted(row, allowlist):
             continue
-        mb = float(row.get("phys_footprint_mb") or 0)
-        cpu = float(row.get("cpu_pct") or 0)
+        try:
+            mb = float(row.get("phys_footprint_mb") or 0)
+            cpu = float(row.get("cpu_pct") or 0)
+        except (TypeError, ValueError):
+            continue
         app_min_mb = RAM_GUARD_MIN_MB_BY_APP.get(
             _norm_app(row.get("name")), min_mb)
         if mb <= app_min_mb or cpu >= RAM_GUARD_MAX_CPU_PCT:
@@ -1120,22 +1563,56 @@ def select_ram_guard_quit_candidate(
         idle_since = entry.get("idle_since")
         if idle_since is None:
             continue
-        if now - float(idle_since) < idle_sec:
+        try:
+            idle_for = now - float(idle_since)
+        except (TypeError, ValueError):
+            continue
+        if idle_for < idle_sec:
             continue
         cand = {"name": str(row.get("name") or "unknown"),
                 "display_name": str(row.get("name") or "unknown"),
                 "phys_footprint_mb": round(mb, 1), "cpu_pct": cpu,
                 "coalition_key": key,
-                "idle_sec": int(now - float(idle_since))}
+                "idle_sec": int(idle_for),
+                "bundle_id": row.get("bundle_id") or "",
+                "category": row.get("category") or "",
+                "pids": list(row.get("pids") or [])}
+        for field in _RAM_GUARD_SIGNAL_FIELDS:
+            if field in row:
+                cand[field] = row[field]
         # Display name without .app suffix for quit command / logs
         disp = cand["name"]
         if disp.lower().endswith(".app"):
             disp = disp[:-4]
         cand["display_name"] = disp
+        assessment = assess_app_quit_protection(row, frontmost=frontmost)
+        if assessment["reasons"]:
+            cand["protection_reasons"] = assessment["reasons"]
+            if best_blocked is None \
+                    or mb > best_blocked["phys_footprint_mb"]:
+                best_blocked = cand
+            continue
         if best is None or mb > best["phys_footprint_mb"]:
             best = cand
-    return best
+    return best, best_blocked
 
+
+def select_ram_guard_quit_candidate(
+        processes: Optional[Dict[str, Any]], idle_state: Optional[Dict],
+        now: float, allowlist: Sequence[str], frontmost: str = "",
+        free_pct: Any = None, pressure: Any = None,
+        idle_sec: int = RAM_GUARD_IDLE_SEC,
+        min_mb: float = RAM_GUARD_MIN_MB) -> Optional[Dict[str, Any]]:
+    """All gates must pass; returns the single biggest candidate or None.
+    RAM must be tight (free<35% or pressure>=2) — never quit when healthy.
+    Row-level protection signals (unsaved/download/build/agent/network/
+    active children) exclude a candidate here; the cycle-level live
+    probe in ram_guard_cycle is the final pre-quit gate."""
+    best, _blocked = _select_ram_guard_candidates(
+        processes, idle_state, now, allowlist, frontmost=frontmost,
+        free_pct=free_pct, pressure=pressure, idle_sec=idle_sec,
+        min_mb=min_mb)
+    return best
 
 def build_quit_argv(app_name: str) -> List[str]:
     """Graceful quit via AppleScript. Name escaped; never kill signals."""
@@ -1164,9 +1641,22 @@ def ram_guard_cycle(now: Optional[float] = None,
                     state_path: str = RAM_GUARD_STATE_FILE,
                     allowlist_path: str = RAM_GUARD_ALLOWLIST_FILE,
                     idle_state_path: str = IDLE_APP_STATE_FILE_PP,
-                    dry_run: bool = False) -> Dict[str, Any]:
+                    dry_run: bool = False,
+                    protection_probe: Any = None,
+                    protection_runner: Optional[Callable] = None,
+                    home: str = HOME) -> Dict[str, Any]:
     """One RAM-guard cycle. Fail-open by caller; pure gates here.
-    Returns actions to append to the 5-min log line."""
+    Returns actions to append to the 5-min log line.
+
+    Before any graceful quit the candidate must clear the
+    app-protection gate (frontmost known and not the candidate,
+    unsaved work, active children, network activity,
+    downloads/builds/agent tasks, protected apps). A blocked or
+    uncertain candidate is notified about instead of quit.
+    ``protection_probe`` (dict or callable(candidate) -> dict) and
+    ``protection_runner`` are injectable for tests; production runs
+    the live probe_app_quit_protection.
+    """
     now = time.time() if now is None else now
     cfg = cfg or {}
     mode = ram_guard_mode(cfg)
@@ -1199,16 +1689,46 @@ def ram_guard_cycle(now: Optional[float] = None,
 
     # Idle auto-quit candidate (full mode only)
     candidate = None
+    blocked_candidate = None
+    protection = None
     if mode == "full":
         idle_state = _load_state(idle_state_path)
         allowlist = load_ram_guard_allowlist(
             allowlist_path, create_default=not dry_run)
-        candidate = select_ram_guard_quit_candidate(
+        candidate, blocked_candidate = _select_ram_guard_candidates(
             processes, idle_state, now, allowlist, frontmost=frontmost,
             free_pct=free_pct, pressure=pressure)
         last_quit = float(state.get("last_quit_epoch") or 0)
         if candidate and now - last_quit < RAM_GUARD_QUIT_COOLDOWN_SEC:
-            candidate = None  # 30-min cooldown between quits
+            # 30-min cooldown between quits; no protection notify
+            # either -- one quit/notify action per cooldown window.
+            candidate = None
+            blocked_candidate = None
+        if candidate:
+            # Final pre-quit app-protection gate (live probe).
+            try:
+                if callable(protection_probe):
+                    probe = protection_probe(candidate)
+                elif protection_probe is not None:
+                    probe = protection_probe
+                else:
+                    probe = probe_app_quit_protection(
+                        candidate, frontmost=frontmost,
+                        runner=protection_runner, home=home, now=now)
+            except Exception:
+                probe = {"uncertain": ["probe_failed"]}
+            protection = assess_app_quit_protection(
+                candidate, frontmost=frontmost, probe=probe,
+                require_known_frontmost=True)
+            if not protection["safe_to_quit"]:
+                blocked_candidate = candidate
+                blocked_candidate["protection_reasons"] = (
+                    protection["reasons"] + protection["uncertain"])
+                candidate = None  # notify instead of quit
+        elif blocked_candidate:
+            protection = assess_app_quit_protection(
+                blocked_candidate, frontmost=frontmost,
+                require_known_frontmost=True)
 
     quit_done = None
     if candidate and not dry_run:
@@ -1234,6 +1754,53 @@ def ram_guard_cycle(now: Optional[float] = None,
             _clean_name(candidate["display_name"]),
             int(round(candidate["phys_footprint_mb"]))))
 
+    # Protection-blocked/uncertain candidate: notify instead of quit
+    # (30-min cooldown per app+reason so it cannot spam every cycle).
+    protect_note = None
+    if blocked_candidate and not quit_done:
+        reasons = list(blocked_candidate.get("protection_reasons")
+                       or [])
+        if not reasons and protection:
+            reasons = protection["reasons"] + protection["uncertain"]
+        primary = reasons[0] if reasons else "uncertain"
+        protect_key = "{}:{}".format(
+            _norm_app(blocked_candidate["display_name"]), primary)
+        last_protect = float(
+            state.get("last_protect_notify_epoch") or 0)
+        suppressed = (
+            not dry_run
+            and state.get("last_protect_notify_key") == protect_key
+            and now - last_protect
+            < RAM_GUARD_PROTECT_NOTIFY_COOLDOWN_SEC)
+        if not suppressed:
+            actions.append("{}:{}:{}".format(
+                "ram_guard_would_protect_notify" if dry_run
+                else "ram_guard_protect_notify",
+                _clean_name(blocked_candidate["display_name"]),
+                _clean_name(primary)))
+            human = {
+                "unsaved_work": "unsaved work lag raha hai",
+                "download_task": "download chal raha hai",
+                "build_task": "build/task chal raha hai",
+                "agent_task": "agent task chal raha hai",
+                "active_child_process": "background process chal raha hai",
+                "network_activity": "network activity hai",
+                "media_playback": "playback chal raha hai",
+                "frontmost": "app frontmost hai",
+                "protected_app": "app protected hai",
+            }.get(primary, "safety check clear nahi hua ({})".format(
+                primary))
+            protect_note = (
+                "{} idle hai ({} MB) lekin {} -- band nahi kiya, "
+                "khud check kar lo.".format(
+                    blocked_candidate["display_name"],
+                    int(round(
+                        blocked_candidate["phys_footprint_mb"])),
+                    human))
+            if not dry_run:
+                state["last_protect_notify_epoch"] = int(now)
+                state["last_protect_notify_key"] = protect_key
+
     # Sensitive alert (10-min cooldown), combined with quit in one message
     last_alert = float(state.get("last_alert_epoch") or 0)
     alert_due = alert and (now - last_alert >= RAM_GUARD_ALERT_COOLDOWN_SEC)
@@ -1255,12 +1822,16 @@ def ram_guard_cycle(now: Optional[float] = None,
             body += " {} idle tha, band kar diya ({} MB free hoga).".format(
                 quit_done["display_name"],
                 int(round(quit_done["phys_footprint_mb"])))
+        if protect_note:
+            body += " " + protect_note
         notes.append(body)
     elif quit_done:
         notes.append(
             "{} idle tha ({} MB), RAM tight hai isliye band kar diya.".format(
                 quit_done["display_name"],
                 int(round(quit_done["phys_footprint_mb"]))))
+    elif protect_note:
+        notes.append(protect_note)
 
     if notify_fn and notes and not quiet and not dry_run:
         for body in notes:
@@ -1270,6 +1841,8 @@ def ram_guard_cycle(now: Optional[float] = None,
         _save_state(state_path, state)
     return {"ran": True, "mode": mode, "alert": alert,
             "alert_due": bool(alert_due), "candidate": candidate,
+            "blocked_candidate": blocked_candidate,
+            "protection": protection,
             "quit": quit_done, "actions": actions, "notes": notes,
             "quiet": quiet, "dry_run": dry_run}
 

@@ -1,17 +1,17 @@
 # MASTER REQUIREMENTS — ORBIT S+ Directive (2026-12-18)
 
-Status counts: Blocked=2, Implemented=17, In Progress=8, Tested=5
+Status counts v2.4.0: Blocked=2, Implemented=19, In Progress=5, Tested=6 (32 tracked; hardening rows separate)
 Total tracked: 32
 
 | Requirement | Status | Evidence / note |
 |---|---|---|
 | 3 Unified intelligence lifecycle Observe→…→Rollback | Implemented | intelligence.py lifecycle records; report-only cycle |
-| 3 Learned baselines/adaptive thresholds/predictive | In Progress | security baseline + trend slopes; workload classification partial |
+| 3 Learned baselines/adaptive thresholds/predictive | Tested | learned_baseline/adaptive_threshold hard-clamped, classify_workload, predict_ram/storage/battery labelled, tests/test_adaptive_ui.py |
 | 4 RAM pressure/compressed/swap/culprit severity+reason+recommendation | Implemented | ram_guard + culprit_notification |
 | 4 RAM leak/growth trend detection | Implemented | ram_growth_trend, 6h history |
 | 4 Never purge caches / never interrupt active work | Tested | protected list tests; no purge code |
 | 5 Protected apps never auto-close (Codex/ChatGPT/Cursor/Antigravity/Muse/AI/Apple) | Tested | ProtectedAppsTest |
-| 5 Idle manageable apps graceful + unsaved/child/network checks | In Progress | allowlist+graceful; unsaved check via graceful quit prompt only |
+| 5 Idle manageable apps graceful + unsaved/child/network checks | Tested | probe_app_quit_protection: frontmost/child/download/build/agent/network/unsaved, uncertain=notify, tests/test_app_protection.py 20 |
 | 6 CPU per-process/runaway detection | Implemented | runaway_cpu notify-only |
 | 6 GPU/thermal monitoring | In Progress | thermal in log; GPU unavailable without sudo/powermetrics — labelled unavailable |
 | 7 Battery drain anomaly + energy analysis | Implemented | battery_drain_anomaly; Orbit self-measure partial |
@@ -31,10 +31,10 @@ Total tracked: 32
 | 12 Per-app bandwidth/bottleneck attribution | In Progress | hint only; no NE entitlement |
 | 13 Ultra-lightweight targets CPU<0.1% RAM<25MB zero bg net | In Progress | measured VM import +7MB RSS; Mac idle unverified no shell |
 | 14 Self-healing watchdog/config/DB/state/circuit breaker | Implemented | intelligence self-heal checks + watchdog |
-| 15 Premium UI dashboard/TUI/web, real data labels | In Progress | existing UI + dashboard_section labels; graphs partial |
+| 15 Premium UI dashboard/TUI/web, real data labels | Implemented | adaptive card, history graphs, protection/security/duplicates/undo/modules, dark/light, de-fabricated metrics, button audit; Mac screenshot unverified |
 | 16 Emergency stop + per-module kill switches + dry/report modes | Implemented | PERF_PLUS_EMERGENCY_STOP + module switches |
 | 17 Baseline + 7-day measured evaluation | In Progress | baseline 2026-12-18; report due ~2026-12-25 goal |
-| 18 Comprehensive tests synthetic + regression + false-positive | Tested | 98 tests VM; Mac existing suite unverified no shell |
+| 18 Comprehensive tests synthetic + regression + false-positive | Tested | 251 pass / 0 fail / 0 skip VM; 5 prior failures root-caused+fixed; macOS CI on push |
 | 19 CI + DMG + sha256; sign/notarize | Blocked | CI macOS exists; signing blocked: no Apple Developer credentials |
 | 21 Progress tracking docs | Implemented | this docs set |
 

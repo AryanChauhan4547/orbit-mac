@@ -89,11 +89,14 @@ class TestM3Governor(unittest.TestCase):
         self.assertEqual(len(dq), 0)
 
     def test_12_orbit_subprocess_ownership(self):
-        uid = os.getuid()
-        self.assertTrue(governor.is_orbit_managed_pid(os.getpid(), uid=uid))
-        self.assertTrue(governor.is_orbit_managed_pid(99999, uid=uid, cmdline="/bin/zsh ~/.local/bin/sys-auto-optimize"))
-        self.assertFalse(governor.is_orbit_managed_pid(1, uid=0, cmdline="/sbin/launchd"))
-        self.assertFalse(governor.is_orbit_managed_pid(88888, uid=uid, cmdline="/Applications/Safari.app/Contents/MacOS/Safari"))
+        # Simulate the macOS GUI user (501), not os.getuid(): root-owned
+        # processes are never Orbit-managed, so on a root test runner
+        # uid=os.getuid()==0 no longer counts as Orbit's own uid.
+        uid = 501
+        self.assertTrue(governor.is_orbit_managed_pid(os.getpid(), uid=uid, my_uid=uid))
+        self.assertTrue(governor.is_orbit_managed_pid(99999, uid=uid, cmdline="/bin/zsh ~/.local/bin/sys-auto-optimize", my_uid=uid))
+        self.assertFalse(governor.is_orbit_managed_pid(1, uid=0, cmdline="/sbin/launchd", my_uid=uid))
+        self.assertFalse(governor.is_orbit_managed_pid(88888, uid=uid, cmdline="/Applications/Safari.app/Contents/MacOS/Safari", my_uid=uid))
 
     def test_13_sqlite_transition_logging(self):
         with tempfile.TemporaryDirectory() as td:
@@ -209,10 +212,10 @@ class TestPhase7Reliability(unittest.TestCase):
         self.assertEqual(governor.evaluate_admission("st_task", "normal", "NORMAL", self.cfg, exec_id="tok_st", executed_tokens=tokens)["decision"], "skip_duplicate")
 
     def test_21_process_identity_lifecycle_verification(self):
-        uid = os.getuid()
-        self.assertTrue(governor.is_orbit_managed_pid(555, uid=uid, ppid=os.getpid(), cmdline="python3 -m sys_optimizer", start_time="T1", expected_start_time="T1"))
-        self.assertFalse(governor.is_orbit_managed_pid(555, uid=uid, ppid=os.getpid(), cmdline="python3 -m sys_optimizer", start_time="T2", expected_start_time="T1"))
-        self.assertFalse(governor.is_orbit_managed_pid(555, uid=uid, ppid=9999, cmdline="python3 -m sys_optimizer"))
+        uid = 501  # simulated macOS GUI user; see test_12
+        self.assertTrue(governor.is_orbit_managed_pid(555, uid=uid, ppid=os.getpid(), cmdline="python3 -m sys_optimizer", start_time="T1", expected_start_time="T1", my_uid=uid))
+        self.assertFalse(governor.is_orbit_managed_pid(555, uid=uid, ppid=os.getpid(), cmdline="python3 -m sys_optimizer", start_time="T2", expected_start_time="T1", my_uid=uid))
+        self.assertFalse(governor.is_orbit_managed_pid(555, uid=uid, ppid=9999, cmdline="python3 -m sys_optimizer", my_uid=uid))
 
     def test_22_telemetry_validity_and_provenance(self):
         v = governor.extract_telemetry_signals(_tel(epoch=1000), now_epoch=1010)

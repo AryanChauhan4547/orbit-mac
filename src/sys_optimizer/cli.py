@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import re
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -26,6 +27,258 @@ from sys_optimizer.core import (
     record_cleanup_event,
     set_cached,
 )
+
+
+# ------------------------------------------------- integration wiring (additive)
+# Wires intelligence/hardening mechanisms into the actual execution paths
+# below. Every helper is fail-open: a wiring failure must never break the
+# 5-minute loop or change its log format / existing behaviour.
+_NOTIFY_DEDUP_STATE = os.path.join(SHARE_DIR, "notification_dedup.json")
+
+
+def _startup_journal_recovery() -> Dict[str, Any]:
+    """Transaction-journal recovery at startup, BEFORE any removal path.
+
+    Previously journal_recover() only ran inside hardening_cycle(), which
+    the loop called after housekeeping/heavy-cleanup had already run.
+    """
+    try:
+        from sys_optimizer import hardening as _hard
+
+        return _hard.journal_recover() or {"recovered": 0}
+    except Exception:
+        return {"recovered": 0, "status": "unavailable"}
+
+
+def _auto_actions_paused(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Emergency-stop / safe-mode gate for ALL automatic actions.
+
+    Checked once, before the first automatic action of the cycle
+    (previously only the perf-plus tail of the loop was gated, so orphan
+    sweep, housekeeping and heavy cleanup ran despite the stop).
+    Explicit manual invocations (--clean, --self-heal, --dev-cache
+    --confirm, approval decisions) are not automatic and stay allowed.
+    Fail-open: if the check itself fails, the loop behaves as before.
+    """
+    state: Dict[str, Any] = {"paused": False, "emergency_stop": False,
+                             "safe_mode": False, "reason": None}
+    try:
+        from sys_optimizer import intelligence as _intel
+
+        if _intel.emergency_stop_active(cfg):
+            state.update(paused=True, emergency_stop=True,
+                         reason="emergency_stop")
+            return state
+    except Exception:
+        pass
+    try:
+        from sys_optimizer import hardening as _hard
+
+        if _hard.safe_mode_active():
+            state.update(paused=True, safe_mode=True, reason="safe_mode")
+            return state
+        # Unsupported macOS => safe mode (hardening_cycle also persists
+        # the safe-mode file; checking here pauses this very cycle too).
+        if not _hard.macos_compatibility().get("supported"):
+            state.update(paused=True, safe_mode=True,
+                         reason="safe_mode_macos_incompatible")
+            return state
+    except Exception:
+        pass
+    return state
+
+
+def _deduped_notify_fn(category: str, severity: str = "medium",
+                       send_fn=None, state_path: Optional[str] = None,
+                       now_fn=None, cooldown_sec: float = 1800):
+    """Notification sender routed through hardening.NotificationDeduper.
+
+    The deduper is in-memory, but the loop is a one-shot process every
+    5 minutes, so seen/count state is persisted (bounded) in SHARE_DIR
+    and reloaded per notification. Key = category + title + body with
+    digits stripped, so the same culprit/item with a changed MB count
+    still dedupes while different items do not. Critical severity
+    always sends (deduper rule). Fail-open: any error sends as before.
+    Returns notify(title, body) -> bool (True if actually sent).
+    """
+    def _notify(title, body) -> bool:
+        try:
+            from sys_optimizer import hardening as _hard
+
+            path = state_path or _NOTIFY_DEDUP_STATE
+            now = float(now_fn() if now_fn else time.time())
+            deduper = _hard.NotificationDeduper(cooldown_sec=cooldown_sec)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    saved = json.load(fh)
+                if isinstance(saved, dict):
+                    deduper._seen = {str(k): float(v) for k, v in
+                                     (saved.get("seen") or {}).items()}
+                    deduper._counts = {str(k): int(v) for k, v in
+                                       (saved.get("counts") or {}).items()}
+            except (OSError, ValueError, AttributeError):
+                pass
+            key = "{}|{}|{}".format(
+                category, title, re.sub(r"\d+", "#", str(body)))[:300]
+            decision = deduper.should_send(key, severity, now)
+            try:
+                seen = {k: v for k, v in deduper._seen.items()
+                        if now - v < 7 * 86400}
+                counts = {k: deduper._counts[k] for k in seen
+                          if k in deduper._counts}
+                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump({"seen": seen, "counts": counts}, fh)
+                os.replace(tmp, path)
+            except (OSError, AttributeError):
+                pass
+            if not decision.get("send"):
+                return False
+        except Exception:
+            pass  # fail-open: fall through and send
+        try:
+            if send_fn is not None:
+                send_fn(title, body)
+            else:
+                from sys_optimizer.resources import (
+                    _send_macos_notification,
+                )
+
+                _send_macos_notification(title, body)
+        except Exception:
+            pass
+        return True
+
+    return _notify
+
+
+# perf_plus sec_hard_signal reasons -> intelligence confidence signals.
+_SEC_REASON_SIGNALS = {
+    "reverse_shell": ["reverse_shell"],
+    "crypto_miner": ["miner_pattern"],
+    "credential_theft_path_access": ["credential_access"],
+    "unsigned_tmp_process_network": ["unsigned_plus_network"],
+    "persistence_from_risky_location": ["tmp_persistence",
+                                        "new_launch_agent"],
+    "quarantined_persistence": ["tmp_persistence", "new_launch_agent"],
+    "curl_pipe_shell": ["reverse_shell"],
+    "wget_pipe_shell": ["reverse_shell"],
+    "base64_pipe_shell": ["reverse_shell"],
+    "netcat_exec": ["reverse_shell"],
+}
+
+
+def _security_tier_for(reason: Optional[str],
+                       kind: Optional[str] = None) -> Dict[str, Any]:
+    """Map a security-guard reason/kind onto confidence tiers.
+
+    Observability + vault decision record only: the removal decision
+    itself stays inside perf_plus (hard signal + cross-check gate);
+    cli cannot re-gate it per item. Fail-open to low/record.
+    """
+    signals = list(_SEC_REASON_SIGNALS.get(str(reason or ""), []))
+    if not signals and kind in ("launch_agent", "launch_daemon",
+                                "login_item"):
+        signals = ["new_launch_agent"]
+    try:
+        from sys_optimizer import intelligence as _intel
+
+        tier = _intel.security_confidence(signals)
+    except Exception:
+        tier = {"tier": "low", "action": "record",
+                "hard_signals": [], "medium_signals": []}
+    tier["signals"] = signals
+    tier["reason"] = reason
+    tier["kind"] = kind
+    return tier
+
+
+def _quarantine_security_moves(sec_res: Optional[Dict[str, Any]],
+                               vault_dir: Optional[str] = None) -> List[str]:
+    """Move security-quarantined files Trash -> hardening vault.
+
+    perf_plus already cross-checked and moved them to Trash+undo; this
+    upgrades isolation (separate vault, no-exec perms, SHA-256 meta)
+    and rewrites the undo manifest 'to' paths so undo still restores
+    to the original location. Directories stay in Trash (vault is
+    file-only). Fail-open per item: any failure leaves the Trash copy.
+    """
+    actions: List[str] = []
+    moved = (sec_res or {}).get("moved") or []
+    if not moved:
+        return actions
+    try:
+        from sys_optimizer import hardening as _hard
+    except Exception:
+        return actions
+    changed = False
+    for entry in moved:
+        dest = entry.get("to")
+        if not dest or not os.path.isfile(dest):
+            continue
+        try:
+            res = _hard.quarantine_file(
+                dest, str(entry.get("reason") or "security"),
+                vault_dir or _hard.QUARANTINE_DIR)
+        except Exception:
+            continue
+        if res.get("ok"):
+            entry["trash_path"] = dest
+            entry["to"] = res["quarantined"]
+            entry["vault_meta"] = res["quarantined"] + ".meta.json"
+            entry["vault_sha256"] = res.get("sha256")
+            changed = True
+            actions.append("sec_vault:{}".format(
+                entry.get("name") or os.path.basename(dest)))
+    if changed and (sec_res or {}).get("undo_manifest"):
+        try:
+            with open(sec_res["undo_manifest"], encoding="utf-8") as fh:
+                manifest = json.load(fh)
+            manifest["moved"] = moved
+            manifest["restore"] = (
+                "Move each 'to' back to 'from' (vault files are "
+                "read-only/no-exec; chmod after restore if needed).")
+            with open(sec_res["undo_manifest"], "w",
+                      encoding="utf-8") as fh:
+                json.dump(manifest, fh, indent=2)
+        except (OSError, ValueError):
+            pass
+    return actions
+
+
+def _write_cycle_lifecycle(now: float, actions: List[str],
+                           paused: Optional[Dict[str, Any]] = None,
+                           governor_state: Optional[str] = None,
+                           journal_recovery: Optional[Dict] = None,
+                           security_tiers: Optional[List[Dict]] = None,
+                           lifecycle_path: Optional[str] = None) -> bool:
+    """One lifecycle record per standard cycle, including paused cycles.
+
+    Previously only intelligence_cycle wrote a record, and only when
+    not emergency-stopped; actual auto actions had no lifecycle trail.
+    """
+    try:
+        from sys_optimizer import intelligence as _intel
+
+        paused = paused or {}
+        rec = _intel.lifecycle_record(
+            "auto_cycle",
+            {"observe": {"governor_state": governor_state},
+             "analyze": {"paused": bool(paused.get("paused")),
+                         "pause_reason": paused.get("reason")},
+             "crosscheck": {"security_tiers": security_tiers or [],
+                            "journal_recovery": journal_recovery},
+             "act": ("paused:" + str(paused.get("reason"))
+                     if paused.get("paused") else list(actions)),
+             "verify": "log_line_written",
+             "rollback": "trash_undo_manifests"},
+            now=now)
+        if lifecycle_path:
+            return bool(_intel.append_lifecycle(rec, path=lifecycle_path))
+        return bool(_intel.append_lifecycle(rec))
+    except Exception:
+        return False
 
 
 def print_help() -> None:
@@ -1871,17 +2124,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 elif mode == "dup_undo":
                     _payload = _pp.dup_restore_cycle()
                 elif mode == "watchdog":
-                    def _notify(title, body):
-                        try:
-                            from sys_optimizer.resources import (
-                                _send_macos_notification,
-                            )
-                            _send_macos_notification(title, body)
-                        except Exception:
-                            pass
-
                     _payload = _pp.watchdog_check(
-                        notify_fn=_notify,
+                        notify_fn=_deduped_notify_fn("watchdog", "high"),
                         dry_run=bool(opts.get("dry_run")))
                     try:
                         _payload["log_rotation"] = _pp.rotate_log()
@@ -2089,11 +2333,39 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         conn = open_writer_db()
 
+        # Transaction-journal recovery first, before any removal /
+        # termination path in this process (fail-open).
+        _journal_recovery = _startup_journal_recovery()
+
         if mode == "dev_cache":
             from sys_optimizer import perf_plus as _pp
 
             _manifest = _pp.scan_dev_caches()
-            _res = _pp.apply_dev_cache_manifest(_manifest, confirm=True)
+            # Journal the known manifest moves (Trash dest predicted as
+            # ~/.Trash/<basename>; collision suffixes make recovery skip
+            # that entry, undo manifest still applies). Fail-open.
+            try:
+                from sys_optimizer import hardening as _hard_j
+
+                _hard_j.journal_begin(
+                    "", "dev_cache_confirm",
+                    [{"from": it.get("path"),
+                      "to": os.path.join(
+                          os.path.expanduser("~"), ".Trash",
+                          os.path.basename(
+                              str(it.get("path") or "").rstrip(os.sep)))}
+                     for it in (_manifest.get("items") or [])
+                     if it.get("path")])
+            except Exception:
+                _hard_j = None
+            try:
+                _res = _pp.apply_dev_cache_manifest(_manifest, confirm=True)
+            finally:
+                try:
+                    if _hard_j is not None:
+                        _hard_j.journal_complete()
+                except Exception:
+                    pass
             if opts["json"]:
                 print(json.dumps(_res, indent=2))
             else:
@@ -2283,9 +2555,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         if gov_step.get("transitioned"):
             actions.append(f"gov:{gov_step['previous_state']}->{gov_step['state']}")
 
-        col_res = perform_colima_idle_check(cfg, tel["power"], dry_run=False)
-        actions.extend(col_res["actions"])
-        snap["colima"]["running"] = col_res["colima"]["running"]
+        # Emergency-stop / safe-mode gate for ALL automatic actions in
+        # this cycle (termination, removal, notification, profile
+        # switch). Telemetry/governor observation above and snapshot
+        # persistence below still run; explicit --clean heavy cleanup
+        # is a manual invocation and stays allowed.
+        _pause = _auto_actions_paused(cfg)
+        _paused = bool(_pause.get("paused"))
+        _sec_tiers: List[Dict[str, Any]] = []
+        if int((_journal_recovery or {}).get("recovered") or 0) > 0:
+            actions.append(
+                f"journal_recovered:{_journal_recovery['recovered']}")
+        if _paused:
+            actions.append("emergency_stop" if _pause.get("emergency_stop")
+                           else "safe_mode")
+
+        if _paused:
+            col_res = {"actions": [],
+                       "colima": {"running": snap["colima"].get("running")}}
+        else:
+            col_res = perform_colima_idle_check(cfg, tel["power"], dry_run=False)
+            actions.extend(col_res["actions"])
+            snap["colima"]["running"] = col_res["colima"]["running"]
 
         adm_orp = evaluate_admission(
             "orphan_sweep",
@@ -2297,10 +2588,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             task_ledger=gov_step.get("task_ledger"),
             telemetry_valid=tel_valid,
         )
-        if adm_orp["decision"] == "admit":
+        if not _paused and adm_orp["decision"] == "admit":
             orp_res = perform_orphan_sweep(cfg, snap["processes"], dry_run=False)
             actions.extend(orp_res["actions"])
-        else:
+        elif not _paused:
             actions.append(f"defer_orphan_sweep:{gov_step['state']}")
 
         adm_alt = evaluate_admission(
@@ -2312,7 +2603,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             telemetry_valid=tel_valid,
             telemetry_independent_safe=True,
         )
-        if adm_alt["decision"] == "admit":
+        if not _paused and adm_alt["decision"] == "admit":
             alt_res = perform_pressure_alert(cfg, tel, snap["processes"]["top_single_label"], dry_run=False)
             actions.extend(alt_res["actions"])
 
@@ -2326,10 +2617,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             task_ledger=gov_step.get("task_ledger"),
             telemetry_valid=tel_valid,
         )
-        if adm_idl["decision"] == "admit":
+        if not _paused and adm_idl["decision"] == "admit":
             idl_res = perform_idle_app_warning(cfg, snap["processes"], dry_run=False)
             actions.extend(idl_res["actions"])
-        else:
+        elif not _paused:
             actions.append(f"defer_idle_warn:{gov_step['state']}")
 
         auto_clean_allowed = int(cfg.get("AUTO_CLEAN", 1)) != 0
@@ -2343,7 +2634,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             task_ledger=gov_step.get("task_ledger"),
             telemetry_valid=tel_valid,
         )
-        if adm_ap["decision"] == "admit":
+        if not _paused and adm_ap["decision"] == "admit":
             ap_res = evaluate_app_policies(snap["processes"], cfg=cfg, rw_conn=conn, now_epoch=tel["epoch"])
             if ap_res.get("advisories"):
                 actions.append(f"app_advisory:{len(ap_res['advisories'])}")
@@ -2357,7 +2648,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             if notif_res.get("sent"):
                 actions.append(f"app_notify:{len(notif_res['sent'])}")
-        else:
+        elif not _paused:
             actions.append(f"defer_app_policy:{gov_step['state']}")
 
         hk_tier = evaluate_housekeeping_tier(
@@ -2368,7 +2659,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             telemetry_valid=tel_valid,
             now_epoch=tel["epoch"],
         )
-        if auto_clean_allowed and hk_tier["decision"] == "admit" and hk_tier.get("tier"):
+        if not _paused and auto_clean_allowed and hk_tier["decision"] == "admit" and hk_tier.get("tier"):
             hk_res = run_autonomous_housekeeping(
                 conn,
                 cfg=cfg,
@@ -2411,7 +2702,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     bytes_reclaimed=0,
                     now_epoch=tel["epoch"],
                 )
-        elif auto_clean_allowed:
+        elif auto_clean_allowed and not _paused:
             actions.append(f"defer_hk:{gov_step['state']}")
 
         adm_clean = evaluate_admission(
@@ -2424,9 +2715,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             task_ledger=gov_step.get("task_ledger"),
             telemetry_valid=tel_valid,
         )
-        if not opts["clean"] and auto_clean_allowed and tel["heavy_pass"]["eligible_now"] and adm_clean["decision"] == "defer":
+        if not _paused and not opts["clean"] and auto_clean_allowed and tel["heavy_pass"]["eligible_now"] and adm_clean["decision"] == "defer":
             actions.append(f"defer_heavy_clean:{gov_step['state']}")
-        elif opts["clean"] or (auto_clean_allowed and tel["heavy_pass"]["eligible_now"] and adm_clean["decision"] == "admit"):
+        elif opts["clean"] or (not _paused and auto_clean_allowed and tel["heavy_pass"]["eligible_now"] and adm_clean["decision"] == "admit"):
             pre_m = capture_effect_metrics(
                 telemetry=tel, reclaimable_bytes=snap["storage"]["total_reclaimable_bytes"]
             )
@@ -2476,7 +2767,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
         # ORBIT 2.1 Phase 3 & 4: Automated 24h daily latency baseline + daily 8-point self-test (<1ms on cooldown)
-        if not opts["clean"]:
+        if not opts["clean"] and not _paused:
             from sys_optimizer.core import run_daily_selftest
             from sys_optimizer.network import run_daily_latency_update
 
@@ -2498,25 +2789,28 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not st_res.get("skipped"):
                 actions.append(f"selftest:{st_res.get('overall_status')}({st_res.get('passed_count')}/{st_res.get('total_count')})")
 
-        # S+ intelligence (fail-open, report-only) + emergency stop gate:
-        # PERF_PLUS_EMERGENCY_STOP=1 pauses ALL automatic actions below.
-        _emergency_stop = False
+        # S+ intelligence (fail-open, report-only). Pause gate was
+        # already applied to every automatic action above; hardening
+        # cycle still runs so safe-mode/journal state stays current.
         try:
             from sys_optimizer import intelligence as _intel
 
-            _emergency_stop = _intel.emergency_stop_active(cfg)
             try:
                 from sys_optimizer import hardening as _hard
 
                 _hc = _hard.hardening_cycle(now=tel["epoch"], cfg=cfg)
-                actions.extend(_hc.get("actions") or [])
-                if _hc.get("safe_mode"):
-                    _emergency_stop = True
+                for _tok in _hc.get("actions") or []:
+                    if _tok not in actions:
+                        actions.append(_tok)
+                if _hc.get("safe_mode") and not _paused:
+                    _paused = True
+                    _pause = {"paused": True, "emergency_stop": False,
+                              "safe_mode": True, "reason": "safe_mode"}
+                    if "safe_mode" not in actions:
+                        actions.append("safe_mode")
             except Exception:
                 pass
-            if _emergency_stop:
-                actions.append("emergency_stop")
-            else:
+            if not _paused:
                 _ic = _intel.intelligence_cycle(
                     now=tel["epoch"], cfg=cfg,
                     telemetry={"battery_pct": tel["power"].get("battery_pct"),
@@ -2530,8 +2824,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         # Perf-Plus full autonomy (fail-open): Tier-A auto-clean, governor
         # auto-switch with hysteresis, log rotation, weekly summary.
         try:
-            if _emergency_stop:
-                raise RuntimeError("emergency_stop")
+            if _paused:
+                raise RuntimeError(str(_pause.get("reason") or "paused"))
             from sys_optimizer import perf_plus as _pp_ac
 
             _disk = tel["disk"]
@@ -2585,33 +2879,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     _pending = int(_row[0]) if _row else 0
                 except Exception:
                     pass
-                def _notify(title, body):
-                    try:
-                        from sys_optimizer.resources import (
-                            _send_macos_notification,
-                        )
-                        _send_macos_notification(title, body)
-                    except Exception:
-                        pass
-
                 _ws = _pp_ac.weekly_summary_cycle(
                     tel["epoch"], read_recent_legacy_logs(limit=2200),
-                    notify_fn=_notify, pending_approvals=_pending)
+                    notify_fn=_deduped_notify_fn("weekly_summary", "low"),
+                    pending_approvals=_pending)
                 actions.extend(_ws.get("actions") or [])
             except Exception:
                 pass
             # Aggressive RAM guard (fail-open): sensitive alert with
             # culprit + graceful quit of idle allowlisted apps.
             try:
-                def _rg_notify(title, body):
-                    try:
-                        from sys_optimizer.resources import (
-                            _send_macos_notification,
-                        )
-                        _send_macos_notification(title, body)
-                    except Exception:
-                        pass
-
+                _rg_notify = _deduped_notify_fn("ram_guard", "high")
                 _front = ""
                 try:
                     from sys_optimizer.resources import (
@@ -2640,24 +2918,39 @@ def main(argv: Optional[List[str]] = None) -> int:
             # Security guard (fail-open): baseline+diff suspicious watch,
             # notify new/unknown, quarantine only hard signals.
             try:
-                def _sec_notify(title, body):
-                    try:
-                        from sys_optimizer.resources import (
-                            _send_macos_notification,
-                        )
-                        _send_macos_notification(title, body)
-                    except Exception:
-                        pass
-
+                _sec_notify = _deduped_notify_fn("security", "high")
                 _sec = _pp_ac.security_guard_cycle(
                     now=tel["epoch"], cfg=cfg, notify_fn=_sec_notify)
                 actions.extend(_sec.get("actions") or [])
+                # Confidence tiers for every alert/quarantine + vault
+                # isolation for quarantined files (fail-open).
+                for _q in _sec.get("quarantined") or []:
+                    _t = _security_tier_for(_q.get("reason"))
+                    _t["name"] = _q.get("name")
+                    _sec_tiers.append(_t)
+                    actions.append("sec_tier:{}:{}".format(
+                        _t["tier"], _q.get("name")))
+                for _a in _sec.get("alerts") or []:
+                    _t = _security_tier_for(_a.get("reason"),
+                                            _a.get("kind"))
+                    _t["name"] = _a.get("name")
+                    _sec_tiers.append(_t)
+                    actions.append("sec_tier:{}:{}".format(
+                        _t["tier"], _a.get("name")))
+                actions.extend(_quarantine_security_moves(_sec))
                 _rst = _pp_ac.dup_restore_cycle(notify_fn=_sec_notify)
                 actions.extend(_rst.get("actions") or [])
             except Exception:
                 pass
         except Exception:
             pass
+
+        # Lifecycle record for this cycle (incl. paused cycles).
+        _write_cycle_lifecycle(
+            tel["epoch"], actions, paused=_pause,
+            governor_state=gov_step.get("state"),
+            journal_recovery=_journal_recovery,
+            security_tiers=_sec_tiers)
 
         action_str = ",".join(actions) if actions else "noop"
         mem = tel["memory"]

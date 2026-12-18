@@ -390,3 +390,453 @@ def intelligence_cycle(now: Optional[float] = None,
     except OSError:
         pass
     return {"actions": actions, "paused": False}
+
+
+# ------------------------------------------------- adaptive intelligence
+# Pure functions, injectable data only: callers pass real signals/samples
+# collected elsewhere. Nothing here reads the OS, invents a metric, or
+# acts. Every result is labelled observed / estimated / unavailable and
+# carries a confidence derived from how much real data backed it.
+
+WORKLOADS = ("dev", "media", "idle", "heavy", "mixed", "unknown")
+_DEV_CATEGORIES = {"ide", "vm_container", "database", "cli_agent", "dev"}
+_MEDIA_CATEGORIES = {"media"}
+
+
+def _clean_samples(samples):
+    """[(epoch, value), ...] -> sorted [(float, float)] dropping junk."""
+    pts = []
+    for item in samples or []:
+        try:
+            t, v = float(item[0]), float(item[1])
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        if v != v or t != t:  # NaN guard
+            continue
+        pts.append((t, v))
+    pts.sort(key=lambda p: p[0])
+    return pts
+
+
+def _confidence_for(count: int, span_hours: float) -> str:
+    if count >= 48 and span_hours >= 4:
+        return "high"
+    if count >= 12 and span_hours >= 1:
+        return "medium"
+    if count >= 3:
+        return "low"
+    return "none"
+
+
+def percentile(values: Sequence[float], q: float) -> Optional[float]:
+    """Linear-interpolation percentile, q in [0, 100]. None if empty."""
+    vals = sorted(float(v) for v in (values or [])
+                  if v is not None and float(v) == float(v))
+    if not vals:
+        return None
+    if len(vals) == 1:
+        return vals[0]
+    q = max(0.0, min(100.0, float(q)))
+    rank = (q / 100.0) * (len(vals) - 1)
+    lo = int(rank)
+    hi = min(lo + 1, len(vals) - 1)
+    frac = rank - lo
+    return vals[lo] + (vals[hi] - vals[lo]) * frac
+
+
+def learned_baseline(samples, window_sec: Optional[float] = None,
+                     now: Optional[float] = None) -> Dict[str, Any]:
+    """Rolling median/percentile baseline from history samples.
+
+    samples: [(epoch, value), ...]. With window_sec, only samples in
+    [now-window_sec, now] count (now defaults to the last sample time),
+    so the baseline learns from recent behaviour, not all-time history.
+    """
+    pts = _clean_samples(samples)
+    if window_sec is not None and pts:
+        end = float(now) if now is not None else pts[-1][0]
+        pts = [p for p in pts if end - float(window_sec) <= p[0] <= end]
+    if not pts:
+        return {"kind": "unavailable", "count": 0, "confidence": "none",
+                "median": None, "p10": None, "p90": None, "p95": None,
+                "min": None, "max": None, "mean": None, "mad": None,
+                "span_hours": 0.0,
+                "reason": "no history samples supplied"}
+    vals = [v for _, v in pts]
+    med = percentile(vals, 50)
+    mad = percentile([abs(v - med) for v in vals], 50)
+    span_h = (pts[-1][0] - pts[0][0]) / 3600.0 if len(pts) > 1 else 0.0
+    return {"kind": "observed", "count": len(vals),
+            "confidence": _confidence_for(len(vals), span_h),
+            "median": med, "p10": percentile(vals, 10),
+            "p90": percentile(vals, 90), "p95": percentile(vals, 95),
+            "min": min(vals), "max": max(vals),
+            "mean": statistics.fmean(vals), "mad": mad,
+            "span_hours": round(span_h, 3),
+            "window_sec": window_sec}
+
+
+def baseline_deviation(value: Optional[float],
+                       baseline: Dict[str, Any]) -> Dict[str, Any]:
+    """How far a current value sits from its learned baseline.
+
+    Uses a robust z-score (median/MAD) so one spike in history does not
+    widen the band. status: normal | elevated | high | unavailable.
+    """
+    if value is None or not baseline or baseline.get("kind") != "observed":
+        return {"status": "unavailable", "kind": "unavailable",
+                "value": value, "robust_z": None, "ratio_to_median": None}
+    med = float(baseline["median"])
+    mad = float(baseline.get("mad") or 0.0)
+    # 1.4826*MAD ~= stddev for normal data; floor avoids div-by-zero on
+    # flat baselines (then any real move is genuinely notable).
+    scale = max(1.4826 * mad, abs(med) * 0.01, 1e-9)
+    z = (float(value) - med) / scale
+    status = "high" if z >= 3.5 else "elevated" if z >= 2.0 else "normal"
+    return {"status": status, "kind": "estimated", "value": float(value),
+            "robust_z": round(z, 2),
+            "ratio_to_median": round(float(value) / med, 3)
+            if med not in (0, 0.0) else None,
+            "baseline_median": med,
+            "baseline_count": baseline.get("count")}
+
+
+def adaptive_threshold(baseline: Dict[str, Any], factor: float = 1.5,
+                       floor: Optional[float] = None,
+                       ceiling: Optional[float] = None,
+                       percentile_key: str = "p90") -> Dict[str, Any]:
+    """Baseline-relative alert threshold with hard safety bounds.
+
+    threshold = baseline[percentile_key] * factor, then clamped into
+    [floor, ceiling] whenever those are given: learning can tune the
+    threshold but can never push it past a safety bound. With no
+    baseline, the floor (if any) is used and labelled as such; with
+    neither, the threshold is honestly unavailable.
+    """
+    if floor is not None and ceiling is not None and floor > ceiling:
+        raise ValueError("floor must be <= ceiling")
+    base_val = (baseline or {}).get(percentile_key) \
+        if (baseline or {}).get("kind") == "observed" else None
+    if base_val is None:
+        if floor is None:
+            return {"kind": "unavailable", "threshold": None,
+                    "basis": "no_baseline_no_floor",
+                    "reason": "no learned baseline and no safety floor"}
+        return {"kind": "estimated", "threshold": float(floor),
+                "basis": "safety_floor_only", "clamped": False,
+                "floor": floor, "ceiling": ceiling}
+    raw = float(base_val) * float(factor)
+    thr = raw
+    if floor is not None:
+        thr = max(thr, float(floor))
+    if ceiling is not None:
+        thr = min(thr, float(ceiling))
+    return {"kind": "estimated", "threshold": thr, "basis": "baseline",
+            "percentile_key": percentile_key, "factor": float(factor),
+            "baseline_value": float(base_val),
+            "baseline_count": baseline.get("count"),
+            "clamped": thr != raw, "floor": floor, "ceiling": ceiling}
+
+
+def classify_workload(signals: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Classify current workload: dev | media | idle | heavy | mixed.
+
+    signals (all optional, real values passed in by the caller):
+      processes / top_coalitions / top_apps: rows with category,
+        cpu_pct, phys_footprint_mb (categories from resources.py:
+        ide/vm_container/database/cli_agent = dev, media = media)
+      cpu_busy_pct, load_1m, ncpu, idle_seconds (user idle),
+      vm_pressure (1 normal .. 4 critical, macOS levels)
+    No signals at all -> unknown/unavailable, never a guess.
+    """
+    sig = signals or {}
+    rows = sig.get("processes") or sig.get("top_coalitions") or \
+        sig.get("top_apps") or []
+    if isinstance(rows, dict):
+        rows = rows.get("top_coalitions") or rows.get("top_apps") or []
+    cpu_busy = sig.get("cpu_busy_pct")
+    load = sig.get("load_1m")
+    ncpu = sig.get("ncpu")
+    idle_sec = sig.get("idle_seconds")
+    pressure = sig.get("vm_pressure")
+    if not rows and cpu_busy is None and load is None \
+            and idle_sec is None and pressure is None:
+        return {"workload": "unknown", "kind": "unavailable",
+                "confidence": "none", "scores": {}, "evidence": [],
+                "reason": "no workload signals supplied"}
+
+    dev_cpu = media_cpu = other_cpu = 0.0
+    dev_mb = media_mb = 0.0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        cat = str(row.get("category") or "other").lower()
+        cpu = float(row.get("cpu_pct") or 0)
+        mb = float(row.get("phys_footprint_mb") or 0)
+        if cat in _DEV_CATEGORIES:
+            dev_cpu += cpu; dev_mb += mb
+        elif cat in _MEDIA_CATEGORIES:
+            media_cpu += cpu; media_mb += mb
+        elif cat != "system":
+            other_cpu += cpu
+    evidence: List[str] = []
+    scores = {"dev": 0.0, "media": 0.0, "idle": 0.0, "heavy": 0.0}
+    if dev_cpu >= 20 or dev_mb >= 1500:
+        scores["dev"] += 2.0
+        evidence.append("dev apps {:.0f}% CPU / {:.0f}MB footprint"
+                        .format(dev_cpu, dev_mb))
+    elif dev_cpu > 0 or dev_mb > 0:
+        scores["dev"] += 0.5
+    if media_cpu >= 20 or media_mb >= 800:
+        scores["media"] += 2.0
+        evidence.append("media apps {:.0f}% CPU / {:.0f}MB footprint"
+                        .format(media_cpu, media_mb))
+    elif media_cpu > 0:
+        scores["media"] += 0.5
+
+    load_ratio = None
+    if load is not None and ncpu:
+        load_ratio = float(load) / max(1.0, float(ncpu))
+    heavy = False
+    if cpu_busy is not None and float(cpu_busy) >= 70:
+        heavy = True
+        evidence.append("CPU busy {:.0f}%".format(float(cpu_busy)))
+    if load_ratio is not None and load_ratio >= 0.9:
+        heavy = True
+        evidence.append("load/core {:.2f}".format(load_ratio))
+    if pressure is not None and int(pressure) >= 4:
+        heavy = True
+        evidence.append("memory pressure critical (level {})"
+                        .format(int(pressure)))
+    if heavy:
+        scores["heavy"] += 3.0
+
+    user_idle = idle_sec is not None and float(idle_sec) >= 300
+    cpu_quiet = (cpu_busy is not None and float(cpu_busy) < 8) or \
+        (cpu_busy is None and dev_cpu + media_cpu + other_cpu < 10)
+    if user_idle and cpu_quiet and not heavy:
+        scores["idle"] += 3.0
+        evidence.append("user idle {:.0f}s, CPU quiet"
+                        .format(float(idle_sec)))
+    elif cpu_quiet and not rows:
+        scores["idle"] += 1.0
+        evidence.append("CPU quiet, no active app rows")
+
+    present = sum(1 for v in (cpu_busy, load, idle_sec, pressure)
+                  if v is not None) + (1 if rows else 0)
+    confidence = "high" if present >= 4 else \
+        "medium" if present >= 2 else "low"
+    ranked = sorted(scores.items(), key=lambda kv: -kv[1])
+    top, top_score = ranked[0]
+    second_score = ranked[1][1]
+    if top_score <= 0:
+        workload = "idle" if cpu_quiet else "mixed"
+        if workload == "mixed":
+            evidence.append("activity present but no dominant category")
+    elif top in ("dev", "media") and second_score >= top_score:
+        workload = "mixed"
+    elif top == "heavy" and (scores["dev"] >= 2 or scores["media"] >= 2):
+        # Heavy load caused by a recognisable category: name both.
+        workload = "heavy"
+        evidence.append("heavy load with {} activity".format(
+            "dev" if scores["dev"] >= scores["media"] else "media"))
+    else:
+        workload = top
+    return {"workload": workload, "kind": "observed",
+            "confidence": confidence,
+            "scores": {k: round(v, 2) for k, v in scores.items()},
+            "evidence": evidence,
+            "signals_used": present,
+            "dev_cpu_pct": round(dev_cpu, 1),
+            "media_cpu_pct": round(media_cpu, 1)}
+
+
+def _fit_line(pts):
+    """Least squares (slope_per_hour, intercept_at_t0, r_squared)."""
+    t0 = pts[0][0]
+    xs = [(t - t0) / 3600.0 for t, _ in pts]
+    ys = [v for _, v in pts]
+    mx, my = statistics.fmean(xs), statistics.fmean(ys)
+    den = sum((x - mx) ** 2 for x in xs)
+    if den == 0:
+        return None
+    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+    intercept = my - slope * mx
+    ss_tot = sum((y - my) ** 2 for y in ys)
+    ss_res = sum((y - (intercept + slope * x)) ** 2
+                 for x, y in zip(xs, ys))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 1.0
+    return slope, intercept, max(0.0, min(1.0, r2)), t0
+
+
+def predict_trend(samples, unit: str = "", horizon_hours: float = 24.0,
+                  target: Optional[float] = None) -> Dict[str, Any]:
+    """Slope-based projection from real history samples.
+
+    current is the last observed value; slope/projection/ETA are
+    estimated. Fewer than 3 samples or <10min span -> unavailable
+    (a slope from two points minutes apart is noise, not a forecast).
+    Confidence combines sample count, span and fit quality (R^2).
+    """
+    pts = _clean_samples(samples)
+    if len(pts) < 3:
+        return {"kind": "unavailable", "unit": unit,
+                "sample_count": len(pts), "confidence": "none",
+                "current": pts[-1][1] if pts else None,
+                "slope_per_hour": None, "projected": None,
+                "eta_hours_to_target": None,
+                "reason": "need >= 3 history samples"}
+    span_h = (pts[-1][0] - pts[0][0]) / 3600.0
+    if span_h < (10.0 / 60.0):
+        return {"kind": "unavailable", "unit": unit,
+                "sample_count": len(pts), "confidence": "none",
+                "current": pts[-1][1], "slope_per_hour": None,
+                "projected": None, "eta_hours_to_target": None,
+                "reason": "history span under 10 minutes"}
+    fit = _fit_line(pts)
+    if fit is None:
+        return {"kind": "unavailable", "unit": unit,
+                "sample_count": len(pts), "confidence": "none",
+                "current": pts[-1][1], "slope_per_hour": None,
+                "projected": None, "eta_hours_to_target": None,
+                "reason": "degenerate sample times"}
+    slope, _intercept, r2, _t0 = fit
+    current = pts[-1][1]
+    projected = current + slope * float(horizon_hours)
+    eta = None
+    if target is not None and slope != 0:
+        delta = float(target) - current
+        if (delta > 0) == (slope > 0):
+            eta = round(delta / slope, 2)
+    conf = _confidence_for(len(pts), span_h)
+    if conf == "high" and r2 < 0.5:
+        conf = "medium"
+    if conf == "medium" and r2 < 0.25:
+        conf = "low"
+    return {"kind": "estimated", "unit": unit,
+            "sample_count": len(pts), "span_hours": round(span_h, 2),
+            "confidence": conf, "r_squared": round(r2, 3),
+            "current": current, "current_kind": "observed",
+            "slope_per_hour": round(slope, 4),
+            "horizon_hours": float(horizon_hours),
+            "projected": round(projected, 3),
+            "target": target, "eta_hours_to_target": eta}
+
+
+def predict_ram(samples_used_mb, capacity_mb: Optional[float] = None,
+                horizon_hours: float = 24.0) -> Dict[str, Any]:
+    """RAM used (MB) trend; ETA to 95% of capacity when capacity known."""
+    target = float(capacity_mb) * 0.95 if capacity_mb else None
+    out = predict_trend(samples_used_mb, unit="MB",
+                        horizon_hours=horizon_hours, target=target)
+    out["metric"] = "ram_used"
+    out["capacity_mb"] = capacity_mb
+    if out["kind"] == "estimated":
+        out["pressure_risk"] = bool(
+            target is not None and out["eta_hours_to_target"] is not None
+            and out["eta_hours_to_target"] <= horizon_hours)
+    return out
+
+
+def predict_storage(samples_used_gb, free_gb_now: Optional[float] = None,
+                    total_gb: Optional[float] = None,
+                    horizon_hours: float = 24.0 * 30) -> Dict[str, Any]:
+    """Disk used (GB) trend; days-until-full from observed free space."""
+    target = float(total_gb) if total_gb else None
+    out = predict_trend(samples_used_gb, unit="GB",
+                        horizon_hours=horizon_hours, target=target)
+    out["metric"] = "storage_used"
+    slope = out.get("slope_per_hour")
+    out["growth_gb_per_day"] = round(slope * 24, 3) \
+        if slope is not None else None
+    days = None
+    if slope and slope > 0 and free_gb_now is not None:
+        days = round(float(free_gb_now) / (slope * 24), 1)
+    elif out.get("eta_hours_to_target") is not None:
+        days = round(out["eta_hours_to_target"] / 24.0, 1)
+    out["days_until_full"] = days
+    out["free_gb_now"] = free_gb_now
+    return out
+
+
+def predict_battery(samples_pct, on_battery: Optional[bool] = None,
+                    horizon_hours: float = 8.0) -> Dict[str, Any]:
+    """Battery % trend. On AC power a drain forecast is meaningless,
+    so it is labelled unavailable rather than extrapolated."""
+    if on_battery is False:
+        pts = _clean_samples(samples_pct)
+        return {"kind": "unavailable", "metric": "battery_pct",
+                "unit": "%", "sample_count": len(pts),
+                "confidence": "none",
+                "current": pts[-1][1] if pts else None,
+                "drain_pct_per_hour": None, "eta_hours_to_20pct": None,
+                "eta_hours_to_empty": None,
+                "reason": "on AC power; drain forecast not applicable"}
+    out = predict_trend(samples_pct, unit="%",
+                        horizon_hours=horizon_hours, target=20.0)
+    out["metric"] = "battery_pct"
+    slope = out.get("slope_per_hour")
+    out["drain_pct_per_hour"] = round(-slope, 3) \
+        if slope is not None else None
+    out["eta_hours_to_20pct"] = out.pop("eta_hours_to_target", None)
+    eta_empty = None
+    if slope and slope < 0 and out.get("current") is not None:
+        eta_empty = round(float(out["current"]) / -slope, 2)
+    out["eta_hours_to_empty"] = eta_empty
+    if on_battery is None and out["kind"] == "estimated":
+        out["note"] = "power source not supplied; assumes discharging"
+    return out
+
+
+def adaptive_snapshot(signals: Optional[Dict[str, Any]] = None,
+                      history: Optional[Dict[str, Any]] = None,
+                      current: Optional[Dict[str, Any]] = None,
+                      window_sec: Optional[float] = 7 * 86400,
+                      now: Optional[float] = None) -> Dict[str, Any]:
+    """One-call adaptive bundle for UI/report consumers.
+
+    history: {metric: [(epoch, value), ...]} for any of ram_free_pct,
+    cpu_busy_pct, disk_used_gb, battery_pct. current: latest observed
+    values by the same keys (+ ram_used_mb, ram_capacity_mb,
+    disk_free_gb, disk_total_gb, on_battery). Missing inputs stay
+    unavailable; nothing is synthesised.
+    """
+    hist = history or {}
+    cur = current or {}
+    baselines, deviations, thresholds = {}, {}, {}
+    # Safety bounds: learning tunes inside these, never past them.
+    bounds = {"ram_free_pct": (5.0, 60.0), "cpu_busy_pct": (50.0, 98.0),
+              "battery_pct": (5.0, 50.0)}
+    for metric in ("ram_free_pct", "cpu_busy_pct", "disk_used_gb",
+                   "battery_pct"):
+        if metric not in hist:
+            continue
+        base = learned_baseline(hist.get(metric),
+                                window_sec=window_sec, now=now)
+        baselines[metric] = base
+        if cur.get(metric) is not None:
+            deviations[metric] = baseline_deviation(cur[metric], base)
+        floor, ceiling = bounds.get(metric, (None, None))
+        thresholds[metric] = adaptive_threshold(
+            base, factor=1.5, floor=floor, ceiling=ceiling)
+    predictions = {}
+    if "ram_used_mb" in hist:
+        predictions["ram"] = predict_ram(
+            hist.get("ram_used_mb"),
+            capacity_mb=cur.get("ram_capacity_mb"))
+    if "disk_used_gb" in hist:
+        predictions["storage"] = predict_storage(
+            hist.get("disk_used_gb"),
+            free_gb_now=cur.get("disk_free_gb"),
+            total_gb=cur.get("disk_total_gb"))
+    if "battery_pct" in hist:
+        predictions["battery"] = predict_battery(
+            hist.get("battery_pct"), on_battery=cur.get("on_battery"))
+    return {"workload": classify_workload(signals),
+            "baselines": baselines, "deviations": deviations,
+            "thresholds": thresholds, "predictions": predictions,
+            "unavailable": {
+                "gpu_utilisation": "no public macOS API without "
+                                   "entitlements; not estimated",
+                "per_app_bandwidth": "needs NetworkExtension "
+                                     "entitlement; not estimated"}}

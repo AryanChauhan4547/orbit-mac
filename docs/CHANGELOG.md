@@ -12,3 +12,10 @@
 ## 2.2.2 — Security Guard + cross-check gate + incident restore
 ## 2.2.1 — RAM Guard + SSD clean + duplicates
 ## 2.2.0 — Perf-Plus
+
+## 2.4.0 (2026-12-18)
+- Integration wiring: emergency stop/safe mode early gate, journal recovery first, quarantine vault, notification dedup/severity, security tiers, lifecycle every cycle.
+- App protection pre-quit probe (unsaved/child/network/download/build/agent), uncertain=notify.
+- Adaptive intelligence: learned baselines, clamped thresholds, workload classification, predictive RAM/storage/battery labelled.
+- UI: adaptive/protection/security/duplicates/undo/modules cards, history graphs, dark/light, de-fabricated metrics.
+- Fixed 5 long-standing test failures (root causes in TEST_RESULTS.md). 251 pass/0 fail/0 skip.

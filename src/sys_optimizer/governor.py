@@ -1058,12 +1058,20 @@ def is_orbit_managed_pid(
     ppid: Optional[int] = None,
     start_time: Optional[str] = None,
     expected_start_time: Optional[str] = None,
+    my_uid: Optional[int] = None,
 ) -> bool:
-    """Strictly verify ORBIT process ownership via UID, ancestry, lifecycle start_time, and command path."""
+    """Strictly verify ORBIT process ownership via UID, ancestry, lifecycle start_time, and command path.
+
+    ``my_uid`` is injectable for tests simulating a macOS GUI user (501)
+    on a root test runner; production defaults to ``os.getuid()``.
+    A uid-0 process is never Orbit-managed: Orbit is a per-user
+    LaunchAgent, so a root-owned lookalike must not be trusted even
+    when this process itself happens to run as root.
+    """
     if not isinstance(pid, int) or pid <= 1:
         return False
-    my_uid = os.getuid()
-    if uid is None or uid != my_uid:
+    effective_my_uid = os.getuid() if my_uid is None else my_uid
+    if uid is None or uid == 0 or uid != effective_my_uid:
         return False
     if expected_start_time is not None and start_time != expected_start_time:
         return False
