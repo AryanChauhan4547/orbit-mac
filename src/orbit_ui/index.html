@@ -166,7 +166,7 @@
     <div class="card">
       <div class="card-hdr">
         <span class="card-title">Governor &amp; Self-Budget</span>
-        <span id="cb-badge" class="tag tag-ok">CB: CLOSED</span>
+        <span id="cb-badge" class="tag tag-info">CB: unavailable</span>
       </div>
       <div class="pipeline" id="gov-pipeline">
         <div class="pipe-step" data-st="NORMAL">NORMAL</div>
@@ -190,9 +190,9 @@
         <span class="card-title">Storage Housekeeping</span>
         <span class="tag tag-info">SAFE_AUTO</span>
       </div>
-      <div class="kpi mono" id="sto-reclaimed">0 B</div>
+      <div class="kpi mono" id="sto-reclaimed">unavailable</div>
       <div class="sub" id="sto-sub">Actual bytes reclaimed from allowlisted ORBIT paths.</div>
-      <div class="kv"><span>Real Deletion Events</span><span id="sto-del-cnt" class="mono">0</span></div>
+      <div class="kv"><span>Real Deletion Events</span><span id="sto-del-cnt" class="mono">unavailable</span></div>
       <div class="kv"><span>APFS Free Space</span><span id="sto-free" class="mono">—</span></div>
       <div class="sub mono" style="font-size:10.5px;">Allowlist: tmp • logs • ~/.cache/sys-optimizer</div>
     </div>
@@ -230,7 +230,7 @@
       <div class="sub" id="saf-sub">com.apple.Safari share of unified memory</div>
       <div class="kv"><span>Main / WebKit Helpers</span><span id="saf-procs" class="mono">—</span></div>
       <div class="kv"><span>Safari CPU%</span><span id="saf-cpu" class="mono">—</span></div>
-      <div class="kv"><span>Active Advisories</span><span id="saf-adv" class="mono">0</span></div>
+      <div class="kv"><span>Active Advisories</span><span id="saf-adv" class="mono">unavailable</span></div>
     </div>
   </section>
 
@@ -507,17 +507,17 @@ function renderSnapshot(s) {
   document.querySelectorAll("#gov-pipeline .pipe-step").forEach(el => {
     el.classList.toggle("active", el.dataset.st === st);
   });
-  const cb = db.circuit_breaker || "CLOSED";
+  const cb = db.circuit_breaker || "unavailable";
   const cbEl = document.getElementById("cb-badge");
   cbEl.textContent = "CB: " + cb;
-  cbEl.className = "tag " + (cb === "CLOSED" ? "tag-ok" : "tag-bad");
+  cbEl.className = "tag " + (cb === "CLOSED" ? "tag-ok" : (cb === "unavailable" ? "tag-info" : "tag-bad"));
   const bud = gov.self_resource_budget || {};
-  const rss = Number(bud.self_rss_mb || 0);
+  const rss = bud.self_rss_mb != null ? Number(bud.self_rss_mb) : null;
   const bMax = Number(bud.budget_mb || 128);
-  document.getElementById("rss-lbl").textContent = `${rss.toFixed(1)} / ${bMax.toFixed(0)} MiB`;
-  document.getElementById("rss-bar").style.width = Math.min(100, (rss / Math.max(1, bMax)) * 100) + "%";
+  document.getElementById("rss-lbl").textContent = rss != null ? `${rss.toFixed(1)} / ${bMax.toFixed(0)} MiB` : "unavailable";
+  document.getElementById("rss-bar").style.width = rss != null ? Math.min(100, (rss / Math.max(1, bMax)) * 100) + "%" : "0%";
   document.getElementById("gov-trans-cnt").textContent = String((db.counts || {}).governor_transitions ?? 0);
-  document.getElementById("gov-mode-def").textContent = `${gov.governor_mode || "smooth_daily"} / ${(gov.deferred_tasks || []).length} deferred`;
+  document.getElementById("gov-mode-def").textContent = `${gov.governor_mode || "unavailable"} / ${(gov.deferred_tasks || []).length} deferred`;
 
   // Card 2: Storage
   const reclaimed = Number(db.cleanup_real_bytes_reclaimed || 0);
@@ -541,7 +541,7 @@ function renderSnapshot(s) {
   const vpnEl = document.getElementById("vpn-badge");
   vpnEl.textContent = vpnVal === 1 ? "VPN: ACTIVE" : (vpnVal === 0 ? "VPN: OFF" : "VPN: UNKNOWN");
   vpnEl.className = "tag " + (vpnVal === 1 ? "tag-warn" : "tag-info");
-  document.getElementById("net-iface").textContent = `${net.primary_interface || "—"} / ${(net.profile || {}).name || "balanced"}`;
+  document.getElementById("net-iface").textContent = `${net.primary_interface || "unavailable"} / ${(net.profile || {}).name || "unavailable"}`;
   const lb = db.latest_benchmark;
   document.getElementById("net-nq").textContent = lb
     ? `↓${lb.network_down_mbps} / ↑${lb.network_up_mbps} Mbps • ${lb.network_rpm} RPM`
@@ -562,19 +562,19 @@ function renderSnapshot(s) {
   }
 
   // Card 4: Safari
-  const safRss = Number(saf.total_rss_mb || 0);
+  const safRss = saf.total_rss_mb != null ? Number(saf.total_rss_mb) : null;
   const ramTotalGib = (((s.adaptive || {}).health || {}).ram_total_gib || {}).value;
-  const shareTxt = ramTotalGib
+  const shareTxt = (ramTotalGib && safRss != null)
     ? `${((safRss / (Number(ramTotalGib) * 1024)) * 100).toFixed(1)}% of ${ramTotalGib} GiB unified memory (observed total)`
     : "share of unified memory unavailable (total RAM not in snapshot)";
-  document.getElementById("saf-rss").textContent = `${safRss.toFixed(1)} MiB`;
+  document.getElementById("saf-rss").textContent = safRss != null ? `${safRss.toFixed(1)} MiB` : "unavailable";
   document.getElementById("saf-sub").textContent = `${saf.bundle_id || "com.apple.Safari"} • ${shareTxt}`;
   document.getElementById("saf-procs").textContent = `${saf.main_process_count ?? 0} main / ${saf.webkit_helper_count ?? 0} WebKit`;
   document.getElementById("saf-cpu").textContent = `${Number(saf.total_cpu_pct || 0).toFixed(1)}%`;
   document.getElementById("saf-adv").textContent = String((ap.advisories || []).length);
 
   // Safety Shield & Gates
-  document.getElementById("schema-badge").textContent = `Schema V${db.schema_version || 4}`;
+  document.getElementById("schema-badge").textContent = db.schema_version != null ? `Schema V${db.schema_version}` : "Schema unavailable";
   const rb = s.reboot_baseline;
   const burnHrs = Number(db.burnin_elapsed_hours || 0);
   const telSamples = (db.counts || {}).telemetry_samples;

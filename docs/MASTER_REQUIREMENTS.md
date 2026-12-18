@@ -34,7 +34,7 @@ Total tracked: 32
 | 15 Premium UI dashboard/TUI/web, real data labels | Implemented | adaptive card, history graphs, protection/security/duplicates/undo/modules, dark/light, de-fabricated metrics, button audit; Mac screenshot unverified |
 | 16 Emergency stop + per-module kill switches + dry/report modes | Implemented | PERF_PLUS_EMERGENCY_STOP + module switches |
 | 17 Baseline + 7-day measured evaluation | In Progress | baseline 2026-12-18; report due ~2026-12-25 goal |
-| 18 Comprehensive tests synthetic + regression + false-positive | Tested | 251 pass / 0 fail / 0 skip VM; 5 prior failures root-caused+fixed; macOS CI on push |
+| 18 Comprehensive tests synthetic + regression + false-positive | Tested | 345 pass / 0 fail / 0 skip VM; macOS CI runner-queue cancellations documented |
 | 19 CI + DMG + sha256; sign/notarize | Blocked | CI macOS exists; signing blocked: no Apple Developer credentials |
 | 21 Progress tracking docs | Implemented | this docs set |
 

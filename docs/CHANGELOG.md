@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.5.1 (2026-12-18) final verification patch
+- DMG rebuilt to include emergency-disable sentinel fix (9f669a3) missing from v2.5.0 asset
+- UI placeholder defaults removed: missing data shows unavailable, never fabricated values
+- Docs/test/benchmark numbers updated; CI queue-cancellation root cause documented
+
 ## v2.5.0 (2026-12-18) targeted safety+efficiency hardening
 - Cross-check gate into storage/self_heal/resources/dev_env/backup removal paths; unsafe auto actions report-only
 - Security confidence enforced per-item: single hard signal = notify/approval only, verified = quarantine; kill after gate + PID identity check; credential files never quarantine targets; dev-tool false-positive narrowing

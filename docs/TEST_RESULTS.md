@@ -1,3 +1,4 @@
+v2.5.1 final verification (2026-12-18): 345 pass / 0 fail / 0 skip VM unittest discover 12.7s. macOS CI: v2.4.0/v2.3.0-release/v2.2.2-release jobs cancelled in runner queue after 15m with 0 steps executed (infrastructure queue starvation, not test failure); latest runs queued at verification time. Skips never counted as pass.
 # TEST RESULTS
 
 v2.4.0 VM (Linux, uid 0): 251 pass / 0 fail / 0 skip (unittest discover, 2.26s). Skips are never counted as pass; there were none.
