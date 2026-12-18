@@ -895,16 +895,21 @@ RAM_GUARD_STATE_FILE = os.path.join(
 IDLE_APP_STATE_FILE_PP = os.path.join(
     SHARE_DIR, "sys-optimizer", "idle_apps.json")
 RAM_GUARD_DEFAULT_ALLOWLIST = [
-    "Xcode", "Terminal", "Safari", "Google Chrome", "Spotify", "Music",
-    "TV", "Podcasts", "Stremio", "GameOverlayUI",
+    "Xcode", "Terminal", "Safari", "Siri", "Music", "TV", "Podcasts",
+    "Stremio", "Google Chrome", "Spotify", "GameOverlayUI",
 ]
+# Per-app minimum footprint: Siri is small (~131MB) so 500MB gate would
+# never trigger; 100MB for Siri only, others stay 500MB.
+RAM_GUARD_MIN_MB_BY_APP = {"siri": 100.0}
 # Notify-only, NEVER auto-quit (Aryan 2026-12-18): Codex, ChatGPT.
 RAM_GUARD_NOTIFY_ONLY = {"codex", "chatgpt"}
 RAM_GUARD_PROTECTED = {
     "finder", "cursor", "antigravity", "codex", "chatgpt",
     "system settings", "activity monitor", "muse", "postgres",
     "postgres.app", "windowserver", "loginwindow", "loginwindow.app",
-    "dock", "kernel_task", "launchd", "chronod", "siri",
+    "dock", "kernel_task", "launchd", "chronod",
+    "control centre", "control center", "coreaudiod",
+    "xprotectservice", "distnoted", "cfprefsd", "assistantd",
     "notification centre", "notification center",
     "sys-auto-optimize", "orbit", "colima", "limactl", "docker",
 }
@@ -994,9 +999,15 @@ def _is_allowlisted(row: Dict[str, Any], allowlist: Sequence[str]) -> bool:
 
 
 def _is_protected(row: Dict[str, Any]) -> bool:
+    name = _norm_app(row.get("name"))
+    if name == "siri":
+        # Explicit user exception (2026-12-18): Siri app may gracefully
+        # quit. assistantd and all other Apple system daemons stay
+        # hard-protected below.
+        return False
     if str(row.get("category") or "").lower() == "system":
         return True
-    return _norm_app(row.get("name")) in RAM_GUARD_PROTECTED
+    return name in RAM_GUARD_PROTECTED
 
 
 def _is_frontmost(row: Dict[str, Any], frontmost: str) -> bool:
@@ -1034,7 +1045,9 @@ def select_ram_guard_quit_candidate(
             continue
         mb = float(row.get("phys_footprint_mb") or 0)
         cpu = float(row.get("cpu_pct") or 0)
-        if mb <= min_mb or cpu >= RAM_GUARD_MAX_CPU_PCT:
+        app_min_mb = RAM_GUARD_MIN_MB_BY_APP.get(
+            _norm_app(row.get("name")), min_mb)
+        if mb <= app_min_mb or cpu >= RAM_GUARD_MAX_CPU_PCT:
             continue
         key = str(row.get("coalition_key") or row.get("name") or "")
         entry = idle_state.get(key) or {}

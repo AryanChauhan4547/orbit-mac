@@ -516,3 +516,36 @@ class RamGuardTests(unittest.TestCase):
                 quit_runner=lambda argv: attempted.append(argv) or 1)
             self.assertIn("ram_guard_quit_failed:Safari", r["actions"])
             self.assertEqual(len(attempted), 1)
+
+    def test_siri_eligible_apple_system_never(self):
+        rows = [
+            {"name": "Siri", "coalition_key": "coalition:safari:1",
+             "phys_footprint_mb": 131.0, "cpu_pct": 0.5,
+             "category": "system"},
+            {"name": "WindowServer", "coalition_key": "coalition:cursor:2",
+             "phys_footprint_mb": 2080.0, "cpu_pct": 0.5,
+             "category": "system"},
+        ]
+        # Siri: explicit user exception, per-app 100MB gate, even though
+        # category may read system. Protected check must not block Siri.
+        cand = pp.select_ram_guard_quit_candidate(
+            self.procs(rows), self.idle(), self.NOW,
+            pp.RAM_GUARD_DEFAULT_ALLOWLIST, frontmost="Finder",
+            free_pct=25, pressure=1)
+        self.assertIsNotNone(cand)
+        self.assertEqual(cand["display_name"], "Siri")
+        self.assertIn("Siri", pp.RAM_GUARD_DEFAULT_ALLOWLIST)
+        self.assertIn("Safari", pp.RAM_GUARD_DEFAULT_ALLOWLIST)
+        # Apple system processes never, even if allowlisted by mistake
+        for sysname in ("WindowServer", "Finder", "Dock", "kernel_task",
+                        "Control Centre", "loginwindow", "coreaudiod",
+                        "launchd", "XprotectService", "distnoted",
+                        "cfprefsd", "assistantd"):
+            row = [{"name": sysname,
+                    "coalition_key": "coalition:safari:1",
+                    "phys_footprint_mb": 2000.0, "cpu_pct": 0.5,
+                    "category": "system"}]
+            cand = pp.select_ram_guard_quit_candidate(
+                self.procs(row), self.idle(), self.NOW, [sysname],
+                frontmost="ChatGPT", free_pct=20, pressure=2)
+            self.assertIsNone(cand, sysname)
