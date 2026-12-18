@@ -1,11 +1,17 @@
 # Changelog
 
+## v2.5.3 (2026-12-18) version-binding fix + gap closure
+- Signed manifest version bound three ways: installer EXPECTED_VERSION (hash-bound in manifest) == signed manifest version == ORBIT_VERSION env if set; mislabel/downgrade/replay/tampered/unsigned abort before any write
+- Audio/video/document similarity wired into weekly duplicate cycle, report-only, never auto-delete
+- Dedicated tests for apps_compat, copilot, hardware_env, incidents, plugins, timeline, twin
+- Docs corrected: CI workflow is macOS-only (no Ubuntu job)
+
 ## v2.5.2 (2026-12-18) fail-closed safety + signed installer
 - Emergency-stop/safe-mode/journal/cross-check checks fail CLOSED for destructive operations: unreadable/corrupt/unknown safety state blocks removal/quarantine/termination; report/notify continue
 - Each destructive subsystem checks the gate itself (RAM/security/dup/auto-clean/orphan/Colima), not only the CLI caller
 - Cross-check: unavailable lsof (with /proc fallback), hash failure, unreadable project dir all block removal
 - Installer + quick-install enforce Ed25519 + SHA-256 signed payload manifest (orbit-manifest.json, per-file hashes) before overwriting; tampered/unsigned aborts with no partial install; quick-install pinned to signed tag
-- CI: concurrency cancel superseded, Ubuntu portable suite + macOS smoke; release workflow is build-proof only (no second unsigned DMG in releases)
+- CI: concurrency cancel superseded, macOS CI (Ubuntu job not present; workflow is macOS-only); release workflow is build-proof only (no second unsigned DMG in releases)
 - Tests: 363 pass / 0 fail / 0 skip VM
 ## v2.5.1 (2026-12-18) final verification patch
 - DMG rebuilt to include emergency-disable sentinel fix (9f669a3) missing from v2.5.0 asset

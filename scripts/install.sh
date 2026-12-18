@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ORBIT installer (zero-sudo). Version is parameterised to avoid drift:
-#   ORBIT_VERSION=2.5.2 ./scripts/install.sh
-ORBIT_VERSION="${ORBIT_VERSION:-2.5.2}"
+# ORBIT installer (zero-sudo). The release version is bound three ways
+# and all three must agree or the install aborts (fail-closed):
+#   1. EXPECTED_VERSION below (this script is itself hash-bound in the
+#      signed payload manifest, so it cannot be edited undetected),
+#   2. the signed manifest's "version" field (Ed25519-verified),
+#   3. ORBIT_VERSION env, if the caller sets it.
+# An env override can therefore never mislabel a release or bypass
+# anti-downgrade/replay protection.
+EXPECTED_VERSION="2.5.3"
+ORBIT_VERSION_REQUESTED="${ORBIT_VERSION:-}"
+ORBIT_VERSION="$EXPECTED_VERSION"
 
 DRY_RUN=0
 NO_LAUNCHD=0
@@ -298,12 +306,18 @@ def main():
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--artifact")
     ap.add_argument("--payload-root")
+    ap.add_argument("--expect-version")
     args = ap.parse_args()
     try:
         with open(args.manifest, encoding="utf-8") as fh:
             manifest = json.load(fh)
     except (OSError, ValueError) as exc:
         print("VERIFY FAILED: manifest unreadable: %s" % exc, file=sys.stderr)
+        return 1
+    if args.expect_version and str(manifest.get("version")) != args.expect_version:
+        print("VERIFY FAILED: manifest version %r != expected %r"
+              % (manifest.get("version"), args.expect_version),
+              file=sys.stderr)
         return 1
     if not _signature_ok(manifest):
         print("VERIFY FAILED: Ed25519 signature invalid", file=sys.stderr)
@@ -410,6 +424,12 @@ fi
 PY_VER="$("$PY_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
 echo "ORBIT $ORBIT_VERSION Installer — Python $PY_VER ($PY_BIN)"
 
+# Env version, if set, must match the bound release version exactly.
+if [[ -n "$ORBIT_VERSION_REQUESTED" && "$ORBIT_VERSION_REQUESTED" != "$EXPECTED_VERSION" ]]; then
+  echo "ERROR: ORBIT_VERSION=$ORBIT_VERSION_REQUESTED does not match this installer's bound release version $EXPECTED_VERSION; refusing mislabelled install." >&2
+  exit 1
+fi
+
 # Verify release authenticity BEFORE backup/overwrite (fail-closed).
 if [[ -z "$MANIFEST" && -f "$REPO_ROOT/orbit-manifest.json" ]]; then
   MANIFEST="$REPO_ROOT/orbit-manifest.json"
@@ -419,13 +439,13 @@ if [[ -n "$ARTIFACT" || -n "$ARTIFACT_MANIFEST" ]]; then
     echo "ERROR: --artifact and --artifact-manifest must be given together." >&2
     exit 1
   fi
-  verify_signed --manifest "$ARTIFACT_MANIFEST" --artifact "$ARTIFACT" || {
+  verify_signed --manifest "$ARTIFACT_MANIFEST" --artifact "$ARTIFACT" --expect-version "$EXPECTED_VERSION" || {
     echo "ERROR: artifact signature/SHA-256 verification failed; nothing installed." >&2
     exit 1
   }
 fi
 if [[ -n "$MANIFEST" ]]; then
-  verify_signed --manifest "$MANIFEST" --payload-root "$REPO_ROOT" || {
+  verify_signed --manifest "$MANIFEST" --payload-root "$REPO_ROOT" --expect-version "$EXPECTED_VERSION" || {
     echo "ERROR: payload signature/SHA-256 verification failed; nothing installed." >&2
     exit 1
   }

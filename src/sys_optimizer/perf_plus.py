@@ -2262,7 +2262,21 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
     img_report = list(img_remove)
     if not visual_auto and not report_only:
         img_remove, img_bytes = [], 0
+    # Audio/video/document similarity: REPORT ONLY, never auto-delete.
+    # Wired into the weekly cycle so it is integrated, not standalone.
+    similar_groups = []
+    try:
+        from sys_optimizer import similarity as _sim
+        media_paths = [c["path"] for c in candidates
+                       if _sim.classify_kind(c["path"]) != "other"
+                       and c["path"] not in removed_paths]
+        if media_paths:
+            similar_groups = _sim.find_similar_groups(media_paths)
+    except Exception:
+        similar_groups = []
     result = {"ran": True, "report_only": report_only,
+              "similar_groups": similar_groups,
+              "similar_report_only": True,
               "candidates": len(candidates),
               "exact_groups": len(groups),
               "exact_remove": exact_remove, "exact_bytes": exact_bytes,
