@@ -244,11 +244,18 @@ def collect_power_detail(
     cfg: Optional[Dict[str, int]] = None,
     battery_samples=None,
     last_seen_epoch: Optional[float] = None,
+    include_assertions: bool = True,
 ) -> Dict[str, Any]:
-    """Assemble full battery health, wattage, thermal state, assertions, and drain attribution."""
+    """Assemble full battery health, wattage, thermal state, assertions, and drain attribution.
+
+    include_assertions=False skips the `pmset -g assertions` subprocess:
+    the unattended 5-min run cycle neither persists nor displays
+    assertions (dashboard/--battery still collect them live)."""
     ioreg = collect_ioreg_battery()
     sppower = collect_sppower(ro_conn=ro_conn, force_live=force_live)
-    assertions = collect_pmset_assertions()
+    assertions = (collect_pmset_assertions() if include_assertions
+                  else {"flags": {}, "preventing_sleep": [],
+                        "kind": "skipped_run_cycle"})
     adaptive = determine_adaptive_profile(
         telemetry,
         cfg or {"IDLE_SECONDS": 90, "LOW_BATT_IDLE_SECONDS": 30},

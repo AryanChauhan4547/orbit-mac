@@ -104,6 +104,43 @@ def _auto_actions_paused(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
     return state
 
 
+def _heavy_scan_deferral(snap: Dict[str, Any],
+                         cfg: Optional[Dict[str, Any]] = None,
+                         manual: bool = False) -> Dict[str, Any]:
+    """Genuine auto-action gate for heavy scans (housekeeping, heavy
+    cleanup, Tier-A auto-clean, duplicate hashing, daily latency).
+
+    Converts the previously recommendation-only charging profile and
+    sleep/wake status into an actual deferral: thermal-unhealthy,
+    low-battery/Low-Power-Mode, charging below 80%, unknown charging
+    state (fail-closed), or within 10 min after wake => heavy scans
+    wait for a later cycle. Light/security/RAM-guard work is NOT
+    deferred. Manual --clean and critical-disk override; missing
+    fields (legacy snapshots) do not defer. Kill switch:
+    PERF_PLUS_HEAVY_DEFER=0."""
+    cfg = cfg or {}
+    if manual:
+        return {"defer": False, "reason": "manual_invocation"}
+    if str(cfg.get("PERF_PLUS_HEAVY_DEFER", "1")).lower() in (
+            "0", "off", "false"):
+        return {"defer": False, "reason": "disabled_by_config"}
+    tel = snap.get("telemetry") or {}
+    disk = tel.get("disk") or snap.get("disk") or {}
+    if disk.get("critical"):
+        return {"defer": False, "reason": "disk_critical_override"}
+    detail = snap.get("battery_detail") or {}
+    charging = detail.get("charging_recommendation")
+    if isinstance(charging, dict) and charging.get("heavy_scans") == "defer":
+        return {"defer": True,
+                "reason": str(charging.get("profile") or "charging"),
+                "profile": charging.get("profile")}
+    wake = detail.get("sleep_wake")
+    if isinstance(wake, dict) and wake.get("defer_heavy_scans"):
+        return {"defer": True, "reason": "post_wake",
+                "profile": "SleepWake"}
+    return {"defer": False, "reason": "allowed"}
+
+
 def _deduped_notify_fn(category: str, severity: str = "medium",
                        send_fn=None, state_path: Optional[str] = None,
                        now_fn=None, cooldown_sec: float = 1800):
@@ -767,16 +804,28 @@ def build_snapshot(
     from sys_optimizer.storage import collect_cache_sizes
     from sys_optimizer.telemetry import collect_fast_telemetry
 
-    from concurrent.futures import ThreadPoolExecutor
+    import threading  # already loaded via subprocess; avoids
+    # concurrent.futures (+logging/queue, ~29 modules) every cycle
 
     mode = opts["mode"]
     deep = bool(opts.get("deep"))
     full_set = mode in ("full_audit", "gui", "serve")
     tui_set = mode == "dashboard"
 
-    # Run subprocess-heavy collect_processes concurrently while main thread uses ro_conn safely
-    with ThreadPoolExecutor(max_workers=2) as _pool:
-        f_procs = _pool.submit(collect_processes, 15)
+    # Run subprocess-heavy collect_processes concurrently while main
+    # thread uses ro_conn safely (plain Thread: same overlap, no
+    # concurrent.futures import cost on the 5-min cycle)
+    _proc_box: Dict[str, Any] = {}
+
+    def _collect_procs() -> None:
+        try:
+            _proc_box["result"] = collect_processes(15)
+        except BaseException as _exc:  # re-raised on main thread below
+            _proc_box["error"] = _exc
+
+    _proc_thread = threading.Thread(target=_collect_procs, daemon=True)
+    _proc_thread.start()
+    try:
         tel = collect_fast_telemetry(cfg, ro_conn=ro_conn)
         sample_cpu = mode in ("performance", "dashboard", "gui", "serve", "full_audit")
         cpu_use = compute_cpu_usage(tel["cpu"], ro_conn=ro_conn, sample_if_missing=sample_cpu)
@@ -792,11 +841,30 @@ def build_snapshot(
             force_live=force_sec,
             verify_hashes=bool(opts.get("verify_hashes")),
         )
-        procs = f_procs.result()
+    finally:
+        _proc_thread.join()
+    if "error" in _proc_box:
+        raise _proc_box["error"]
+    procs = _proc_box["result"]
 
     force_power = mode in ("battery", "health", "collect") or full_set
+    # Previous cycle epoch (indexed) feeds sleep/wake detection, which
+    # previously always received None and reported "unavailable".
+    _prev_epoch = None
+    if ro_conn is not None:
+        try:
+            _row = ro_conn.execute(
+                "SELECT MAX(epoch) FROM telemetry_samples "
+                "WHERE epoch < ?", (tel["epoch"],)).fetchone()
+            if _row and _row[0]:
+                _prev_epoch = float(_row[0])
+        except Exception:
+            _prev_epoch = None
     power_detail = collect_power_detail(
-        tel, processes=procs, ro_conn=ro_conn, force_live=force_power, cfg=cfg
+        tel, processes=procs, ro_conn=ro_conn, force_live=force_power,
+        cfg=cfg, last_seen_epoch=_prev_epoch,
+        # Assertions subprocess only where displayed/persisted.
+        include_assertions=not (mode == "run" and not opts.get("json")),
     )
 
     deep_srv = mode in ("services", "doctor", "developer", "collect", "run") or bool(opts.get("clean")) or full_set
@@ -1220,7 +1288,10 @@ def _persist_snapshot(
         )
 
     set_cached(conn, "storage_caches_v2", 900, sto, now=now)
-    if pdet.get("sppower", {}).get("available"):
+    if pdet.get("sppower"):
+        # Cache unavailable results too (negative cache): otherwise a
+        # failing system_profiler is retried every 5-min cycle.
+        # --battery/--health force_live bypasses the cache.
         set_cached(conn, "sppower_v2", 3600, pdet["sppower"], now=now)
     set_cached(conn, "security_posture_v2", 900, sec["posture"], now=now)
     if dio.get("available"):
@@ -2672,6 +2743,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif not _paused:
             actions.append(f"defer_app_policy:{gov_step['state']}")
 
+        _heavy_defer = _heavy_scan_deferral(
+            snap, cfg, manual=bool(opts["clean"]))
+        if _heavy_defer["defer"] and not _paused:
+            actions.append(
+                "defer_heavy_scans:{}".format(_heavy_defer["reason"]))
         hk_tier = evaluate_housekeeping_tier(
             governor_state=gov_step["state"],
             signals=gov_step.get("signals"),
@@ -2680,7 +2756,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             telemetry_valid=tel_valid,
             now_epoch=tel["epoch"],
         )
-        if not _paused and auto_clean_allowed and hk_tier["decision"] == "admit" and hk_tier.get("tier"):
+        if not _paused and not _heavy_defer["defer"] and auto_clean_allowed and hk_tier["decision"] == "admit" and hk_tier.get("tier"):
             hk_res = run_autonomous_housekeeping(
                 conn,
                 cfg=cfg,
@@ -2723,7 +2799,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     bytes_reclaimed=0,
                     now_epoch=tel["epoch"],
                 )
-        elif auto_clean_allowed and not _paused:
+        elif auto_clean_allowed and not _paused and not _heavy_defer["defer"]:
             actions.append(f"defer_hk:{gov_step['state']}")
 
         adm_clean = evaluate_admission(
@@ -2738,7 +2814,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         if not _paused and not opts["clean"] and auto_clean_allowed and tel["heavy_pass"]["eligible_now"] and adm_clean["decision"] == "defer":
             actions.append(f"defer_heavy_clean:{gov_step['state']}")
-        elif opts["clean"] or (not _paused and auto_clean_allowed and tel["heavy_pass"]["eligible_now"] and adm_clean["decision"] == "admit"):
+        elif opts["clean"] or (not _paused and not _heavy_defer["defer"] and auto_clean_allowed and tel["heavy_pass"]["eligible_now"] and adm_clean["decision"] == "admit"):
             pre_m = capture_effect_metrics(
                 telemetry=tel, reclaimable_bytes=snap["storage"]["total_reclaimable_bytes"]
             )
@@ -2792,13 +2868,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             from sys_optimizer.core import run_daily_selftest
             from sys_optimizer.network import run_daily_latency_update
 
-            dl_res = run_daily_latency_update(
-                rw_conn=conn,
-                cfg=cfg,
-                governor_state=gov_step["state"],
-                signals=gov_step.get("signals"),
-                now_epoch=tel["epoch"],
-            )
+            dl_res = ({"skipped": "defer_heavy_scans"}
+                      if _heavy_defer["defer"] else
+                      run_daily_latency_update(
+                          rw_conn=conn,
+                          cfg=cfg,
+                          governor_state=gov_step["state"],
+                          signals=gov_step.get("signals"),
+                          now_epoch=tel["epoch"],
+                      ))
             if not dl_res.get("skipped") and dl_res.get("ok"):
                 actions.append(f"daily_lat:{dl_res.get('responsiveness_rpm')}rpm")
             st_res = run_daily_selftest(
@@ -2810,9 +2888,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not st_res.get("skipped"):
                 actions.append(f"selftest:{st_res.get('overall_status')}({st_res.get('passed_count')}/{st_res.get('total_count')})")
 
-        # S+ intelligence (fail-open, report-only). Pause gate was
+        # S+ intelligence (fail-open, notify-only findings). Pause gate was
         # already applied to every automatic action above; hardening
         # cycle still runs so safe-mode/journal state stays current.
+        _ic: Dict[str, Any] = {}
         try:
             from sys_optimizer import intelligence as _intel
 
@@ -2835,9 +2914,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _ic = _intel.intelligence_cycle(
                     now=tel["epoch"], cfg=cfg,
                     telemetry={"battery_pct": tel["power"].get("battery_pct"),
+                               "on_battery": tel["power"].get("on_battery"),
                                "disk_free_gb": tel["disk"].get("avail_gib"),
                                "disk_total_gb": (tel["disk"].get("total_bytes") or 0) / 1073741824.0},
-                    processes=snap.get("processes"))
+                    processes=snap.get("processes"),
+                    notify_fn=_deduped_notify_fn("intelligence", "high"))
                 actions.extend(_ic.get("actions") or [])
         except Exception:
             pass
@@ -2855,8 +2936,32 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _free_pct = 100.0 - float(_disk["capacity_pct"])
             except Exception:
                 pass
-            _ac = _pp_ac.auto_clean_cycle(
-                now=tel["epoch"], cfg=cfg, disk_free_pct=_free_pct)
+            # Battery-drain anomaly on battery also defers heavy scans
+            # this cycle (intelligence finding -> genuine action).
+            if (not _heavy_defer["defer"]
+                    and (_ic.get("battery_drain") or {}).get("status")
+                    == "anomaly"
+                    and tel["power"].get("on_battery")
+                    and not opts["clean"]
+                    and not tel["disk"].get("critical")):
+                _heavy_defer = {"defer": True,
+                                "reason": "battery_drain_anomaly"}
+                actions.append("defer_heavy_scans:battery_drain_anomaly")
+            # Storage prediction <=7 days to full: run Tier-A clean
+            # early instead of waiting for the 6h clock (all removal
+            # gates/budgets/Trash+undo still apply inside).
+            _pred = _ic.get("storage_prediction") or {}
+            _urgent = (_pred.get("status") == "growing"
+                       and _pred.get("days_until_full") is not None
+                       and float(_pred["days_until_full"]) <= 7)
+            if _heavy_defer["defer"]:
+                _ac = {"actions": []}
+            else:
+                _ac = _pp_ac.auto_clean_cycle(
+                    now=tel["epoch"], cfg=cfg, disk_free_pct=_free_pct,
+                    force_due=bool(_urgent))
+                if _urgent and _ac.get("ran"):
+                    actions.append("auto_clean_early:storage_prediction")
             actions.extend(_ac.get("actions") or [])
             try:
                 _pp_ac.rotate_log()
@@ -2900,11 +3005,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     _pending = int(_row[0]) if _row else 0
                 except Exception:
                     pass
-                _ws = _pp_ac.weekly_summary_cycle(
-                    tel["epoch"], read_recent_legacy_logs(limit=2200),
-                    notify_fn=_deduped_notify_fn("weekly_summary", "low"),
-                    pending_approvals=_pending)
-                actions.extend(_ws.get("actions") or [])
+                # Only read 2200 log lines when the summary is due.
+                try:
+                    _ws_due = _pp_ac.weekly_summary_due(tel["epoch"])
+                except Exception:
+                    _ws_due = True
+                if _ws_due:
+                    _ws = _pp_ac.weekly_summary_cycle(
+                        tel["epoch"], read_recent_legacy_logs(limit=2200),
+                        notify_fn=_deduped_notify_fn("weekly_summary", "low"),
+                        pending_approvals=_pending)
+                    actions.extend(_ws.get("actions") or [])
             except Exception:
                 pass
             # Aggressive RAM guard (fail-open): sensitive alert with
@@ -2930,10 +3041,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 actions.extend(_rg.get("actions") or [])
             except Exception:
                 pass
-            # Exact + image-visual duplicate cleaner (weekly, fail-open)
+            # Exact + image-visual duplicate cleaner (weekly, fail-open;
+            # hashing deferred with other heavy scans)
             try:
-                _dup = _pp_ac.dup_clean_cycle(now=tel["epoch"], cfg=cfg)
-                actions.extend(_dup.get("actions") or [])
+                if not _heavy_defer["defer"]:
+                    _dup = _pp_ac.dup_clean_cycle(now=tel["epoch"], cfg=cfg)
+                    actions.extend(_dup.get("actions") or [])
             except Exception:
                 pass
             # Security guard (fail-open): baseline+diff suspicious watch,

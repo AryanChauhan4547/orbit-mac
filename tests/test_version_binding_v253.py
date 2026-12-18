@@ -1,4 +1,4 @@
-"""v2.5.3 regression: signed manifest version is bound to the installer.
+"""v2.5.4 regression: signed manifest version is bound to the installer.
 
 Mislabel / downgrade / replay / tampered / unsigned installs must abort
 before any write; a valid signed payload must pass verification.
@@ -27,7 +27,7 @@ def run_install(home, env_extra=None, args=("--dry-run", "--no-launchd")):
 
 class VersionBindingTests(unittest.TestCase):
     def setUp(self):
-        self.home = pathlib.Path(tempfile.mkdtemp(prefix="orbit-v253-"))
+        self.home = pathlib.Path(tempfile.mkdtemp(prefix="orbit-v254-"))
 
     def tearDown(self):
         shutil.rmtree(self.home, ignore_errors=True)
@@ -35,7 +35,7 @@ class VersionBindingTests(unittest.TestCase):
     def test_valid_signed_payload_passes(self):
         r = run_install(self.home)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("VERIFY OK: version=2.5.3", r.stdout)
+        self.assertIn("VERIFY OK: version=2.5.4", r.stdout)
 
     def test_env_mislabel_aborts(self):
         r = run_install(self.home, {"ORBIT_VERSION": "9.9.9"})
@@ -53,7 +53,7 @@ class VersionBindingTests(unittest.TestCase):
         # Even claiming to be 9.9.9 via env cannot bypass: mislabel abort.
         r = run_install(self.home, {"ORBIT_VERSION": "9.9.9"})
         self.assertNotEqual(r.returncode, 0)
-        # And honest 2.5.3 over a newer install is refused as downgrade.
+        # And honest 2.5.4 over a newer install is refused as downgrade.
         r = run_install(self.home)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("refusing downgrade", r.stderr)

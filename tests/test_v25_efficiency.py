@@ -380,7 +380,7 @@ class InstallRollbackTest(unittest.TestCase):
             self._seed_old_install(home)
             r = run_script("install.sh", home, "--no-launchd")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertIn("2.5.3", r.stdout)
+            self.assertIn("2.5.4", r.stdout)
             self.assertIn("hash-verified", r.stdout)
             lib_core = os.path.join(
                 home, ".local/lib/sys_optimizer/core.py")
@@ -397,7 +397,7 @@ class InstallRollbackTest(unittest.TestCase):
             version = open(os.path.join(
                 home, ".local/share/sys-optimizer/installed-version.txt")
             ).read().strip()
-            self.assertEqual(version, "2.5.3")
+            self.assertEqual(version, "2.5.4")
             # User data/config preserved through install.
             self.assertEqual(open(os.path.join(
                 home, ".local/share/sys-optimizer/history.db")).read(),
@@ -464,7 +464,7 @@ class UninstallTest(unittest.TestCase):
                 os.path.join(home, ".local/bin/sys-auto-optimize")))
             r = run_script("uninstall.sh", home, "--no-launchd")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertIn("2.5.3", r.stdout)
+            self.assertIn("2.5.4", r.stdout)
             gone = [".local/bin/sys-auto-optimize", ".local/bin/orbit-ui",
                     ".local/bin/orbit", ".local/lib/sys_optimizer",
                     ".local/share/orbit-ui",

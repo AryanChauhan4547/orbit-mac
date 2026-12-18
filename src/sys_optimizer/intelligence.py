@@ -335,13 +335,30 @@ def intelligence_cycle(now: Optional[float] = None,
                        state_path: str = INTEL_STATE,
                        lifecycle_path: str = LIFECYCLE_FILE,
                        notify_fn: Optional[Callable] = None) -> Dict[str, Any]:
-    """Fail-open 5-min hook: observe/predict/report only, no removal."""
+    """Fail-open 5-min hook: observe/predict/notify, never removes or
+    quits anything. Runaway-CPU / RAM-leak / battery-drain findings are
+    notify-only by design (active work is never interrupted; protected
+    apps included) -- the caller routes notify_fn through the deduper.
+    Storage prediction + drain status are returned so the caller can
+    act autonomously (early Tier-A clean / heavy-scan deferral)."""
     now = now or time.time()
     if emergency_stop_active(cfg):
         return {"actions": ["emergency_stop"], "paused": True}
     state = load_state_safe(state_path)
     actions: List[str] = []
+    notified = 0
+    drain = {"status": "insufficient_data"}
     tel = telemetry or {}
+
+    def _notify(title, body):
+        nonlocal notified
+        if not notify_fn:
+            return
+        try:
+            if notify_fn(title, body) is not False:
+                notified += 1
+        except Exception:
+            pass  # fail-open: notification must never break the cycle
 
     # RAM growth history per top app (bounded samples)
     history = dict(state.get("ram_history") or {})
@@ -358,28 +375,42 @@ def intelligence_cycle(now: Optional[float] = None,
         trend = ram_growth_trend(history[name])
         if trend["status"] == "possible_leak":
             actions.append("ram_leak_suspect:{}".format(name))
-            if notify_fn:
-                note = culprit_notification(
-                    name, mb,
-                    "growing {:.0f}MB/hour".format(
-                        trend["slope_mb_per_hour"] or 0),
-                    trend["severity"],
-                    "restart {} when convenient".format(name))
-                notify_fn(note["title"], note["body"])
+            note = culprit_notification(
+                name, mb,
+                "growing {:.0f}MB/hour".format(
+                    trend["slope_mb_per_hour"] or 0),
+                trend["severity"],
+                "restart {} when convenient".format(name))
+            _notify(note["title"], note["body"])
     state["ram_history"] = history
 
     for item in runaway_cpu(processes):
         actions.append("runaway_cpu:{}".format(item["name"]))
+        _notify("Orbit: runaway CPU",
+                "{} at {:.0f}% CPU sustained. Notify-only: Orbit never "
+                "interrupts active work; check/restart it when "
+                "convenient.".format(item["name"],
+                                      float(item.get("cpu_pct") or 0)))
 
     # Battery + storage samples from telemetry when present
     batt = tel.get("battery_pct")
-    if batt is not None:
+    if batt is not None and tel.get("on_battery") is not False:
+        # Drain is only meaningful on battery; charging samples would
+        # mask it. Unknown source keeps legacy behaviour.
         samples = list(state.get("battery_samples") or [])
         samples.append([now, float(batt)])
         state["battery_samples"] = samples[-288:]
-        drain = battery_drain_anomaly(state["battery_samples"])
+        recent = [s for s in state["battery_samples"]
+                  if float(s[0]) >= now - 6 * 3600]
+        drain = battery_drain_anomaly(recent)
         if drain["status"] == "anomaly":
             actions.append("battery_drain_anomaly")
+            _notify("Orbit: battery drain anomaly",
+                    "Draining {:.1f}%/hour (baseline {:.0f}%/hour). "
+                    "Heavy scans deferred this cycle; top CPU apps are "
+                    "in the dashboard.".format(
+                        drain.get("drain_pct_per_hour") or 0,
+                        drain.get("baseline_pct_per_hour") or 0))
     disk_free = tel.get("disk_free_gb")
     disk_total = tel.get("disk_total_gb")
     if disk_free is not None and disk_total:
@@ -394,7 +425,8 @@ def intelligence_cycle(now: Optional[float] = None,
         {"observe": {"apps": len(rows)},
          "analyze": {"actions": actions},
          "predict": state.get("storage_prediction"),
-         "act": "report_only", "verify": "ok"}, now=now),
+         "act": "notify_only" if notified else "report_only",
+         "verify": "ok"}, now=now),
         path=lifecycle_path)
     try:
         os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True)
@@ -404,7 +436,9 @@ def intelligence_cycle(now: Optional[float] = None,
         os.replace(tmp, state_path)
     except OSError:
         pass
-    return {"actions": actions, "paused": False}
+    return {"actions": actions, "paused": False, "notified": notified,
+            "battery_drain": drain,
+            "storage_prediction": state.get("storage_prediction")}
 
 
 # ------------------------------------------------- adaptive intelligence

@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
+from sys_optimizer import VERSION
 from sys_optimizer.core import (
     DASHBOARD_HTML,
     atomic_write_text,
@@ -95,7 +96,7 @@ def render_tui(snapshot: Dict[str, Any], width: Optional[int] = None) -> str:
     bkp = snapshot.get("backups") or {}
 
     lines: List[str] = []
-    ver = snapshot.get("version", "3.0.0")
+    ver = snapshot.get("version") or VERSION
     title = f" ORBIT v{ver} // MAC INTELLIGENCE & SELF-HEALING COMMAND CENTER "
     score_badge = f"HEALTH {hs['total']}/100 ({hs['grade']})"
     lines.append(_c("1;36", "=" * w, col_on))
@@ -105,7 +106,7 @@ def render_tui(snapshot: Dict[str, Any], width: Optional[int] = None) -> str:
         + (" " * pad)
         + _c(_score_color(hs["total"]), score_badge, col_on)
     )
-    prof_name = gov.get("active_profile") or pdet.get("adaptive_profile", {}).get("profile", "balanced")
+    prof_name = gov.get("active_profile") or pdet.get("adaptive_profile", {}).get("profile") or "unavailable"
     open_alerts = sum(1 for a in alerts if a.get("status") == "open")
     pend_app = sum(1 for a in approvals if a.get("status") == "pending")
     lines.append(
@@ -916,7 +917,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   .tab:hover { background: rgba(255,255,255,0.04); color: var(--text); }
   .tab.active { background: rgba(56,189,248,0.14); color: #f8fafc; font-weight: 600; border-color: rgba(56,189,248,0.38); }
   .tab .badge {
-    display: none;
+    display: inline-block;
     font-family: var(--mono); font-size: 10.5px; padding: 1px 7px; border-radius: 999px;
     background: rgba(255,255,255,0.05); color: rgba(148,163,184,0.85);
   }
@@ -924,10 +925,12 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   .grid { display: grid; gap: 16px; grid-template-columns: repeat(12, 1fr); }
   .col-3 { grid-column: span 3; }
   .col-4 { grid-column: span 4; }
+  .col-5 { grid-column: span 5; }
+  .col-7 { grid-column: span 7; }
   .col-6 { grid-column: span 6; }
   .col-8 { grid-column: span 8; }
   .col-12 { grid-column: span 12; }
-  @media (max-width: 1180px) { .col-3, .col-4, .col-6, .col-8 { grid-column: span 12; } }
+  @media (max-width: 1180px) { .col-3, .col-4, .col-5, .col-6, .col-7, .col-8 { grid-column: span 12; } }
   .card {
     background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 15px 17px;
     box-shadow: 0 10px 26px rgba(0,0,0,0.24);
@@ -1486,8 +1489,12 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   let procSort = { key: "phys_footprint_mb", dir: -1 };
 
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const UNAVAIL = "unavailable";
+  const showV = (v, suffix="") => (v === null || v === undefined || v === "") ? UNAVAIL : String(v) + suffix;
+  const showBool = (v, on="ON", off="OFF") => (v === null || v === undefined) ? UNAVAIL : (v ? on : off);
   const fmtBytes = (b) => {
-    const num = Number(b) || 0;
+    if (b === null || b === undefined || Number.isNaN(Number(b))) return UNAVAIL;
+    const num = Number(b);
     const kb = num / 1024;
     if (kb >= 1048576) return (kb / 1048576).toFixed(1) + " GiB";
     if (kb >= 1024) return (kb / 1024).toFixed(1) + " MiB";
@@ -1512,7 +1519,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         ta.style.opacity = "0";
         document.body.appendChild(ta);
         ta.select();
-        document.execCommand("copy");
+        if (!document.execCommand("copy")) throw new Error("copy rejected");
         document.body.removeChild(ta);
       }
       if (btn) {
@@ -1521,21 +1528,30 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         btn.classList.add("copied");
         setTimeout(() => { btn.textContent = old; btn.classList.remove("copied"); }, 1400);
       }
-    } catch (_) {}
+    } catch (_) {
+      if (btn) { const old = btn.textContent; btn.textContent = "Copy failed";
+        setTimeout(() => { btn.textContent = old; }, 1600); }
+    }
   }
 
   function renderGauge(score) {
     const svg = document.getElementById("hs-gauge");
     const r = 44, c = 2 * Math.PI * r;
-    const pct = Math.max(0, Math.min(100, Number(score) || 0));
+    if (score === null || score === undefined || Number.isNaN(Number(score))) {
+      svg.innerHTML = `<circle cx="56" cy="56" r="${r}" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="10" />
+        <text x="56" y="54" text-anchor="middle" fill="var(--muted)" font-size="15" font-weight="700">unavailable</text>
+        <text x="56" y="72" text-anchor="middle" fill="var(--muted)" font-size="11">no health score</text>`;
+      return;
+    }
+    const pct = Math.max(0, Math.min(100, Number(score)));
     const dash = (pct / 100) * c;
     const col = scoreCol(pct);
     svg.innerHTML = `
       <circle cx="56" cy="56" r="${r}" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="10" />
       <circle cx="56" cy="56" r="${r}" fill="none" stroke="${col}" stroke-width="10"
         stroke-dasharray="${dash} ${c}" stroke-linecap="round" transform="rotate(-90 56 56)" />
-      <text x="56" y="54" text-anchor="middle" fill="#e2e8f0" font-size="24" font-weight="700">${pct}</text>
-      <text x="56" y="72" text-anchor="middle" fill="#94a3b8" font-size="11">/ 100</text>
+      <text x="56" y="54" text-anchor="middle" fill="var(--text)" font-size="24" font-weight="700">${pct}</text>
+      <text x="56" y="72" text-anchor="middle" fill="var(--muted)" font-size="11">/ 100</text>
     `;
   }
 
@@ -1545,7 +1561,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
     const vals = points.filter(v => v !== null && v !== undefined && !Number.isNaN(Number(v))).map(Number);
     if (vals.length < 2) {
-      svg.innerHTML = `<text x="50%" y="52%" text-anchor="middle" fill="#94a3b8" font-size="12">Need >= 2 SQLite snapshots (run sysopt --collect)</text>`;
+      svg.innerHTML = `<text x="50%" y="52%" text-anchor="middle" fill="var(--muted)" font-size="12">Need >= 2 SQLite snapshots (run sysopt --collect)</text>`;
       return;
     }
     const minV = Math.min(...vals), maxV = Math.max(...vals);
@@ -1560,7 +1576,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     svg.innerHTML = `
       <polygon points="${area}" fill="${color}" fill-opacity="0.14"></polygon>
       <polyline points="${poly}" fill="none" stroke="${color}" stroke-width="2.4" stroke-linejoin="round"></polyline>
-      <text x="${pad}" y="13" fill="#94a3b8" font-size="11">min ${minV.toFixed(1)}${unit} &bull; max ${maxV.toFixed(1)}${unit} &bull; latest ${vals[vals.length-1].toFixed(1)}${unit}</text>
+      <text x="${pad}" y="13" fill="var(--muted)" font-size="11">min ${minV.toFixed(1)}${unit} &bull; max ${maxV.toFixed(1)}${unit} &bull; latest ${vals[vals.length-1].toFixed(1)}${unit}</text>
     `;
   }
 
@@ -1593,7 +1609,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       return `<div class="row-kv"><span>History: ${esc(k)}</span><span class="mono">${g.sample_count ? esc(g.sample_count) + " samples • latest " + esc(g.latest) + esc(g.unit) : "unavailable — no samples"} ${kindPill(g.kind)}</span></div>`;
     }).join("");
     const modRows = mods.map(m =>
-      `<div class="row-kv"><span>${esc(m.label)}</span><span class="mono">${esc(m.state)} ${kindPill(m.kind)} <button class="btn sm" type="button" disabled title="${esc(m.disabled_reason)}">Toggle</button></span></div>`
+      `<div class="row-kv"><span>${esc(m.label)}<div class="kpi-sub">${esc(m.disabled_reason || "Read-only in dashboard")}</div></span><span class="mono">${esc(m.state)} ${kindPill(m.kind)} <button class="btn sm" type="button" disabled title="${esc(m.disabled_reason)}" aria-label="Toggle ${esc(m.label)} unavailable: ${esc(m.disabled_reason || "read-only")}">Toggle</button></span></div>`
     ).join("");
     const dup = a.duplicates || {};
     const undo = a.undo_center || {};
@@ -1621,7 +1637,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     const diskIo = tel.disk_io || {};
     const pwr = tel.power || {};
     const sysload = tel.sysload || {};
-    const hs = s.health_score || { total: 0, grade: "Unknown", categories: {} };
+    const hs = s.health_score || { total: null, grade: "unavailable", categories: {} };
     const sto = s.storage || {};
     const pdet = s.battery_detail || {};
     const sec = s.security || {};
@@ -1652,29 +1668,30 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
     const openAlerts = alerts.filter(a => a.status === "open").length;
     const pendApp = approvals.filter(a => a.status === "pending").length;
-    const activeProf = gov.active_profile || (pdet.adaptive_profile || {}).profile || "balanced";
+    const activeProf = gov.active_profile || (pdet.adaptive_profile || {}).profile || null;
 
-    document.getElementById("hdr-meta").textContent = `sysopt v${s.version || "3.0.0"} • ${tel.timestamp || "—"} • Load ${(cpu.load_1m || 0).toFixed(2)}/${(cpu.load_5m || 0).toFixed(2)}/${(cpu.load_15m || 0).toFixed(2)}`;
-    document.getElementById("profile-pill").textContent = "Profile: " + activeProf;
+    const loadTxt = [cpu.load_1m, cpu.load_5m, cpu.load_15m].map(v => v == null ? UNAVAIL : Number(v).toFixed(2)).join("/");
+    document.getElementById("hdr-meta").textContent = `sysopt ${s.version ? "v" + s.version : "version unavailable"} • ${tel.timestamp || s.timestamp || "timestamp unavailable"} • Load ${loadTxt}`;
+    document.getElementById("profile-pill").textContent = "Profile: " + showV(activeProf);
 
     // Sidebar badges
-    document.getElementById("bdg-overview").textContent = `${hs.total}/100`;
+    document.getElementById("bdg-overview").textContent = hs.total == null ? "—" : `${hs.total}/100`;
     document.getElementById("bdg-resources").textContent = `${mem.free_pct ?? "—"}%`;
-    document.getElementById("bdg-processes").textContent = `${procs.total_coalitions ?? 0}`;
+    document.getElementById("bdg-processes").textContent = `${procs.total_coalitions ?? "—"}`;
     document.getElementById("bdg-storage").textContent = `${disk.avail_gib ?? "—"}G`;
     document.getElementById("bdg-battery").textContent = `${pwr.battery_pct ?? "—"}%`;
-    document.getElementById("bdg-display").textContent = `${disp.display_count ?? 0}d`;
-    document.getElementById("bdg-sleep").textContent = `${(sw.stats || {}).dark_wake_count ?? 0}dw`;
+    document.getElementById("bdg-display").textContent = `${disp.display_count ?? "—"}d`;
+    document.getElementById("bdg-sleep").textContent = `${(sw.stats || {}).dark_wake_count ?? "—"}dw`;
     document.getElementById("bdg-network").textContent = `${net.primary_interface || "—"}`;
-    document.getElementById("bdg-security").textContent = `${(sec.integrity || {}).drift_count ?? 0}d`;
-    document.getElementById("bdg-privacy").textContent = `${(priv.dotfiles || {}).issue_count ?? 0}i`;
-    document.getElementById("bdg-apps").textContent = `${apps.total_apps ?? 0}`;
-    document.getElementById("bdg-dev").textContent = dck.running ? "VM:UP" : "VM:OFF";
-    document.getElementById("bdg-backups").textContent = `${(bkp.config_backups || {}).count ?? 0}`;
-    document.getElementById("bdg-incidents").textContent = `${inc.total_reports ?? 0}`;
+    document.getElementById("bdg-security").textContent = `${(sec.integrity || {}).drift_count ?? "—"}d`;
+    document.getElementById("bdg-privacy").textContent = `${(priv.dotfiles || {}).issue_count ?? "—"}i`;
+    document.getElementById("bdg-apps").textContent = `${apps.total_apps ?? "—"}`;
+    document.getElementById("bdg-dev").textContent = dck.running == null ? "VM:—" : (dck.running ? "VM:UP" : "VM:OFF");
+    document.getElementById("bdg-backups").textContent = `${(bkp.config_backups || {}).count ?? "—"}`;
+    document.getElementById("bdg-incidents").textContent = `${inc.total_reports ?? "—"}`;
     document.getElementById("bdg-timeline").textContent = `${(tl.events || []).length}`;
-    document.getElementById("bdg-forecast").textContent = fcast.status === "ready" ? "OLS" : "WAIT";
-    document.getElementById("bdg-gov").textContent = activeProf;
+    document.getElementById("bdg-forecast").textContent = fcast.status === "ready" ? "OLS" : (fcast.status ? "WAIT" : "—");
+    document.getElementById("bdg-gov").textContent = showV(activeProf);
     const opsBadge = document.getElementById("bdg-ops");
     opsBadge.textContent = `${openAlerts}/${pendApp}`;
     opsBadge.className = "badge" + (openAlerts > 0 ? " hot" : "");
@@ -1683,7 +1700,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     renderGauge(hs.total);
     const gradePill = document.getElementById("hs-grade-pill");
     gradePill.textContent = hs.grade;
-    gradePill.className = "pill " + (hs.total >= 75 ? "good" : (hs.total >= 55 ? "warn" : "bad"));
+    gradePill.className = "pill " + (hs.total == null ? "warn" : (hs.total >= 75 ? "good" : (hs.total >= 55 ? "warn" : "bad")));
     const catNames = {resources:"Resources", storage:"Storage", battery_thermal:"Battery/Therm", security:"Security", services_dev:"Services/Dev"};
     document.getElementById("hs-cats").innerHTML = Object.entries(hs.categories || {}).map(([k, c]) => {
       const pct = Math.round((c.score / Math.max(1, c.max)) * 100);
@@ -1693,20 +1710,20 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       </div>`;
     }).join("");
 
-    document.getElementById("cpu-cores-lbl").textContent = `${cpu.hw_ncpu || 0} cores (${cpu.p_cores || 0}P+${cpu.e_cores || 0}E)`;
+    document.getElementById("cpu-cores-lbl").textContent = cpu.hw_ncpu == null ? "cores unavailable" : `${cpu.hw_ncpu} cores (${showV(cpu.p_cores)}P+${showV(cpu.e_cores)}E)`;
     document.getElementById("ram-kpi").textContent = `${mem.free_pct ?? "—"}% free RAM`;
     const cpuBusy = cpuUse.busy_pct !== null && cpuUse.busy_pct !== undefined ? `${cpuUse.busy_pct}% CPU busy` : "CPU sampling";
-    document.getElementById("ram-sub").textContent = `${mem.total_gib} GiB • Pressure: ${mem.vm_pressure_label} • Swap: ${mem.swap_used} • ${cpuBusy}`;
-    document.getElementById("ram-bar").style.width = Math.max(0, 100 - (mem.free_pct || 0)) + "%";
+    document.getElementById("ram-sub").textContent = `${showV(mem.total_gib, " GiB")} • Pressure: ${showV(mem.vm_pressure_label)} • Swap: ${showV(mem.swap_used)} • ${cpuBusy}`;
+    document.getElementById("ram-bar").style.width = mem.free_pct == null ? "0%" : Math.max(0, 100 - mem.free_pct) + "%";
     const vmb = (mem.vm_stat || {}).bytes || {};
     document.getElementById("vm-breakdown").innerHTML =
       kv("Active / Wired", `${fmtBytes(vmb.active)} / ${fmtBytes(vmb.wired)}`) +
       kv("Compressed / Purgeable", `${fmtBytes(vmb.compressor_occupied)} / ${fmtBytes(vmb.purgeable)}`);
 
-    document.getElementById("disk-mount-lbl").textContent = disk.mount || "/";
+    document.getElementById("disk-mount-lbl").textContent = disk.mount || "mount unavailable";
     document.getElementById("disk-kpi").textContent = `${disk.avail_gib ?? "—"} GiB free`;
-    document.getElementById("disk-sub").textContent = `${disk.capacity_pct ?? 0}% used • Reclaimable: ${sto.total_reclaimable_human || "0 KiB"}`;
-    document.getElementById("disk-bar").style.width = (disk.capacity_pct || 0) + "%";
+    document.getElementById("disk-sub").textContent = `${showV(disk.capacity_pct, "% used")} • Reclaimable: ${sto.total_reclaimable_human || UNAVAIL}`;
+    document.getElementById("disk-bar").style.width = disk.capacity_pct == null ? "0%" : disk.capacity_pct + "%";
     document.getElementById("pwr-summary").innerHTML =
       kv("Battery", `${pwr.batt_log_tag || "—"} (${pwr.battery_state || "—"}) • Health ${pdet.effective_health_pct ?? "—"}%`) +
       kv("Thermal / Cycles", `${sysload.thermal || "—"} (${sysload.thermal_state_label || "—"}) • ${pdet.cycle_count ?? "—"} cycles`);
@@ -1718,15 +1735,15 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
     const post = sec.posture || {};
     document.getElementById("ov-srv-sec").innerHTML =
-      kv("LaunchAgent", (srv.launch_agent || {}).loaded ? `loaded (runs=${srv.launch_agent.runs})` : "not loaded") +
-      kv("Colima VM", (srv.colima || {}).running ? `running (${srv.colima.containers_running} containers)` : "stopped") +
-      kv("Postgres 5432", (srv.postgres || {}).healthy ? "listening" : "stopped") +
-      kv("SIP / GK / FW / FV", `${post.sip_enabled ? "ON" : "OFF"} / ${post.gatekeeper_enabled ? "ON" : "OFF"} / ${post.firewall_enabled ? "ON" : "OFF"} / ${post.filevault_enabled ? "ON" : "OFF"}`) +
-      kv("Network / Flows", `${net.primary_interface || "—"} • ${(net.flows || {}).external_flow_count ?? 0} external`) +
-      kv("M3 Governor", `${((s.governor_m3 || {}).state) || "—"} (mode=${((s.governor_m3 || {}).governor_mode) || "smooth_daily"})`) +
-      kv("M5 App Advisories", `${(((s.app_policies || {}).advisories) || []).length} advisory-only alert(s)`) +
-      kv("Alerts / Approvals", `${openAlerts} open / ${pendApp} pending`) +
-      kv("Backups / Reports", `${(bkp.config_backups || {}).count ?? 0} verified / ${inc.total_reports ?? 0} diag`);
+      kv("LaunchAgent", (srv.launch_agent || {}).loaded == null ? UNAVAIL : (srv.launch_agent.loaded ? `loaded (runs=${showV(srv.launch_agent.runs)})` : "not loaded")) +
+      kv("Colima VM", (srv.colima || {}).running == null ? UNAVAIL : (srv.colima.running ? `running (${showV(srv.colima.containers_running)} containers)` : "stopped")) +
+      kv("Postgres 5432", (srv.postgres || {}).healthy == null ? UNAVAIL : (srv.postgres.healthy ? "listening" : "not listening")) +
+      kv("SIP / GK / FW / FV", `${showBool(post.sip_enabled)} / ${showBool(post.gatekeeper_enabled)} / ${showBool(post.firewall_enabled)} / ${showBool(post.filevault_enabled)}`) +
+      kv("Network / Flows", `${net.primary_interface || UNAVAIL} • ${showV((net.flows || {}).external_flow_count)} external`) +
+      kv("M3 Governor", `${((s.governor_m3 || {}).state) || UNAVAIL} (mode=${((s.governor_m3 || {}).governor_mode) || UNAVAIL})`) +
+      kv("M5 App Advisories", Array.isArray((s.app_policies || {}).advisories) ? `${s.app_policies.advisories.length} advisory-only alert(s)` : UNAVAIL) +
+      kv("Alerts / Approvals", `${Array.isArray(s.alerts) ? openAlerts + " open" : UNAVAIL} / ${Array.isArray(s.approvals) ? pendApp + " pending" : UNAVAIL}`) +
+      kv("Backups / Reports", `${showV((bkp.config_backups || {}).verified_count)} verified of ${showV((bkp.config_backups || {}).count)} / ${showV(inc.total_reports)} diag`);
 
     const corrPairs = ((fcast.correlations || {}).pairs) || [];
     document.getElementById("ov-corr").innerHTML = corrPairs.map(cp => `
@@ -1743,7 +1760,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     // 2. Resources & Disk I/O
     document.getElementById("perf-cpu-meta").innerHTML =
       kv("User / Sys / Idle", `${cpuUse.user_pct ?? "—"}% / ${cpuUse.sys_pct ?? "—"}% / ${cpuUse.idle_pct ?? "—"}%`) +
-      kv("Load Avg (1/5/15m)", `${(cpu.load_1m || 0).toFixed(2)} / ${(cpu.load_5m || 0).toFixed(2)} / ${(cpu.load_15m || 0).toFixed(2)}`) +
+      kv("Load Avg (1/5/15m)", loadTxt) +
       kv("Baseline Source", `${cpuUse.source || "—"} (age ${cpuUse.baseline_age_seconds ?? "—"}s)`);
     document.getElementById("perf-cores").innerHTML = (cpuUse.cores || []).map(c => {
       const bp = c.busy_pct ?? 0;
@@ -1756,8 +1773,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       kv("Active / Inactive", `${fmtBytes(vmb.active)} / ${fmtBytes(vmb.inactive)}`) +
       kv("Wired / Anonymous", `${fmtBytes(vmb.wired)} / ${fmtBytes(vmb.anonymous)}`) +
       kv("Compressor Stored/Occ", `${fmtBytes(vmb.compressor_stored)} / ${fmtBytes(vmb.compressor_occupied)}`) +
-      kv("Pageins / Pageouts", `${vmp.pageins ?? 0} / ${vmp.pageouts ?? 0}`) +
-      kv("Swapins / Swapouts", `${vmp.swapins ?? 0} / ${vmp.swapouts ?? 0}`);
+      kv("Pageins / Pageouts", `${showV(vmp.pageins)} / ${showV(vmp.pageouts)}`) +
+      kv("Swapins / Swapouts", `${showV(vmp.swapins)} / ${showV(vmp.swapouts)}`);
     const dioD = diskIo.delta || {};
     document.getElementById("res-disk-io").innerHTML = diskIo.available ? (
       kv("Drivers Tracked", String(diskIo.driver_count || 0)) +
@@ -1787,23 +1804,23 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     // 4. Storage
     const ckb = sto.caches_kb || {};
     document.getElementById("sto-caches").innerHTML =
-      kv("Total Safely Reclaimable", sto.total_reclaimable_human || "0 KiB") +
-      kv("npm _cacache", fmtBytes((ckb.npm_cacache || 0) * 1024)) +
-      kv("~/.cache", fmtBytes((ckb.dot_cache || 0) * 1024)) +
-      kv("uv cache", fmtBytes((ckb.uv_cache || 0) * 1024)) +
-      kv("bun cache", fmtBytes((ckb.bun_cache || 0) * 1024)) +
-      kv("pnpm store", fmtBytes((ckb.pnpm_store || 0) * 1024)) +
-      kv("~/Library/Caches (readable)", fmtBytes((ckb.library_caches_readable || 0) * 1024)) +
-      kv("~/Library/Logs (reclaimable / total)", `${fmtBytes(sto.library_logs_reclaimable_bytes || 0)} / ${fmtBytes(sto.library_logs_bytes || 0)}`) +
-      kv("TCC Skipped Dirs", String(sto.tcc_denied_count || 0));
+      kv("Total Safely Reclaimable", sto.total_reclaimable_human || UNAVAIL) +
+      kv("npm _cacache", ckb.npm_cacache == null ? UNAVAIL : fmtBytes(ckb.npm_cacache * 1024)) +
+      kv("~/.cache", ckb.dot_cache == null ? UNAVAIL : fmtBytes(ckb.dot_cache * 1024)) +
+      kv("uv cache", ckb.uv_cache == null ? UNAVAIL : fmtBytes(ckb.uv_cache * 1024)) +
+      kv("bun cache", ckb.bun_cache == null ? UNAVAIL : fmtBytes(ckb.bun_cache * 1024)) +
+      kv("pnpm store", ckb.pnpm_store == null ? UNAVAIL : fmtBytes(ckb.pnpm_store * 1024)) +
+      kv("~/Library/Caches (readable)", ckb.library_caches_readable == null ? UNAVAIL : fmtBytes(ckb.library_caches_readable * 1024)) +
+      kv("~/Library/Logs (reclaimable / total)", `${fmtBytes(sto.library_logs_reclaimable_bytes)} / ${fmtBytes(sto.library_logs_bytes)}`) +
+      kv("TCC Skipped Dirs", showV(sto.tcc_denied_count));
     const eco = sto.ecosystem_caches || {};
     const pb = sto.protected_bytes || {};
     document.getElementById("sto-protected").innerHTML =
-      kv("ms-playwright [protected]", fmtBytes((ckb.protected_ms_playwright || 0) * 1024)) +
-      kv("colima cache [protected]", fmtBytes((ckb.protected_colima_cache || 0) * 1024)) +
-      kv("~/.colima VM disk [protected]", fmtBytes(pb.colima_vm_disk || 0)) +
-      kv("~/.local/pgdata [protected]", fmtBytes(pb.pgdata || 0)) +
-      kv("Antigravity / Cursor logs [protected]", `${fmtBytes(pb.antigravity_logs || 0)} / ${fmtBytes(pb.cursor_logs || 0)}`) +
+      kv("ms-playwright [protected]", ckb.protected_ms_playwright == null ? UNAVAIL : fmtBytes(ckb.protected_ms_playwright * 1024)) +
+      kv("colima cache [protected]", ckb.protected_colima_cache == null ? UNAVAIL : fmtBytes(ckb.protected_colima_cache * 1024)) +
+      kv("~/.colima VM disk [protected]", fmtBytes(pb.colima_vm_disk)) +
+      kv("~/.local/pgdata [protected]", fmtBytes(pb.pgdata)) +
+      kv("Antigravity / Cursor logs [protected]", `${fmtBytes(pb.antigravity_logs)} / ${fmtBytes(pb.cursor_logs)}`) +
       kv("Xcode DerivedData", (eco.xcode_derived_data || {}).installed ? eco.xcode_derived_data.disk_human : "not installed") +
       kv("Yarn Cache", (eco.yarn || {}).installed ? eco.yarn.disk_human : "not installed") +
       kv("Homebrew Cache", (eco.homebrew || {}).installed ? eco.homebrew.disk_human : "not installed");
@@ -1824,21 +1841,21 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     document.getElementById("therm-detail").innerHTML =
       kv("sysload Thermal / Combined", `${sysload.thermal || "—"} / ${sysload.combined || "—"}`) +
       kv("NSProcessInfo thermalState", `${sysload.thermal_state_label || "—"} (${sysload.thermal_state ?? "—"})`) +
-      kv("Low Power Mode", String(pwr.low_power_mode ?? 0)) +
+      kv("Low Power Mode", showV(pwr.low_power_mode)) +
       `<div class="kpi-sub" style="margin:8px 0 4px;">Active Sleep Assertions (${asserts.length})</div>` +
       (asserts.slice(0, 6).map(a => kv(`${a.process} (${a.pid})`, `${a.assertion} [${a.duration}]`)).join("") || "<div class='kpi-sub'>None</div>");
 
     // 6. Display & Peripherals
     document.getElementById("disp-detail").innerHTML =
       kv("Data Source", disp.source || "unavailable") +
-      (disp.gpus || []).map(g => kv(`GPU: ${g.name}`, `${g.cores || "?"} cores (${g.metal_support || "Metal"})`)).join("") +
-      (disp.displays || []).map(d => kv(`Display: ${d.name}`, `${d.resolution || d.pixels || "—"} (${d.connection_type || "internal"}, online=${d.online})`)).join("");
+      (disp.gpus || []).map(g => kv(`GPU: ${g.name}`, `${showV(g.cores)} cores (${g.metal_support || "Metal support unavailable"})`)).join("") +
+      (disp.displays || []).map(d => kv(`Display: ${d.name}`, `${d.resolution || d.pixels || UNAVAIL} (${d.connection_type || "connection unavailable"}, online=${showV(d.online)})`)).join("");
     const ssd = periph.storage_smart || {};
     const nvme = ssd.nvme_smart || {};
     document.getElementById("ssd-detail").innerHTML = ssd.available ? (
-      kv("Device / Model", `${ssd.device} (${ssd.model || "Apple SSD"})`) +
+      kv("Device / Model", `${showV(ssd.device)} (${ssd.model || "model unavailable"})`) +
       kv("SMART Status", ssd.smart_status || "Unknown") +
-      kv("Total Size / Bus", `${fmtBytes(ssd.total_size_bytes)} (${ssd.bus_protocol || "Apple Fabric"})`) +
+      kv("Total Size / Bus", `${fmtBytes(ssd.total_size_bytes)} (${ssd.bus_protocol || "bus unavailable"})`) +
       kv("NVMe % Used / Spare", `${nvme.percentage_used ?? "n/a"}% / ${nvme.available_spare ?? "n/a"}%`) +
       kv("Power-On Hours / Unsafe Shutdowns", `${nvme.power_on_hours ?? "n/a"}h / ${nvme.unsafe_shutdowns ?? "n/a"}`)
     ) : "<div class='kpi-sub'>SSD SMART unavailable</div>";
@@ -1894,11 +1911,11 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
     // 9. Security
     document.getElementById("sec-posture").innerHTML =
-      kv("SIP / Gatekeeper", `${post.sip_enabled ? "Enabled" : "Disabled"} / ${post.gatekeeper_enabled ? "Enabled" : "Disabled"}`) +
-      kv("Firewall / FileVault", `${post.firewall_enabled ? "Enabled" : "Disabled"} / ${post.filevault_enabled ? "On" : "Off (advisory)"}`) +
-      kv("Permission Issues", String((sec.permissions || {}).issue_count ?? 0)) +
-      kv("Baseline Status", sec.baseline_initialized ? `Active (${(sec.integrity || {}).monitored_count ?? 0} files)` : "Uninitialized") +
-      kv("Integrity Drift", String((sec.integrity || {}).drift_count ?? 0)) +
+      kv("SIP / Gatekeeper", `${showBool(post.sip_enabled, "Enabled", "Disabled")} / ${showBool(post.gatekeeper_enabled, "Enabled", "Disabled")}`) +
+      kv("Firewall / FileVault", `${showBool(post.firewall_enabled, "Enabled", "Disabled")} / ${showBool(post.filevault_enabled, "On", "Off (advisory)")}`) +
+      kv("Permission Issues", showV((sec.permissions || {}).issue_count)) +
+      kv("Baseline Status", sec.baseline_initialized == null ? UNAVAIL : (sec.baseline_initialized ? `Active (${showV((sec.integrity || {}).monitored_count)} files)` : "Uninitialized")) +
+      kv("Integrity Drift", showV((sec.integrity || {}).drift_count)) +
       cliAction("sysopt --security --accept-baseline", "Copy Accept-Baseline CLI");
     renderSecNet();
     const pItems = (sec.persistence || {}).plist_items || [];
@@ -1940,17 +1957,17 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     // 12. Developer, Docker & Postgres
     const dCfg = dck.colima_config || {};
     document.getElementById("dev-docker").innerHTML =
-      kv("Colima VM State", dck.running ? `RUNNING (${dck.containers_running} containers)` : "STOPPED (cold-start avoided)") +
-      kv("Idle Guard / Limit", `${dck.idle_seconds ?? -1}s / ${dck.idle_limit ?? 90}s (${dck.idle_limit_source || "default"})`) +
+      kv("Colima VM State", dck.running == null ? UNAVAIL : (dck.running ? `RUNNING (${showV(dck.containers_running)} containers)` : "STOPPED")) +
+      kv("Idle Guard / Limit", `${showV(dck.idle_seconds, "s")} / ${showV(dck.idle_limit, "s")} (${dck.idle_limit_source || "source unavailable"})`) +
       kv("Active Docker Cmds", String(dck.active_docker_cmds ?? 0)) +
-      kv("Colima Spec", dCfg.present ? `${dCfg.cpu || "?"} vCPU, ${dCfg.memory || "?"} GiB, ${dCfg.vmType || "vz"}/${dCfg.arch || "aarch64"}` : "missing") +
+      kv("Colima Spec", dCfg.present ? `${showV(dCfg.cpu)} vCPU, ${showV(dCfg.memory)} GiB, ${dCfg.vmType || UNAVAIL}/${dCfg.arch || UNAVAIL}` : "missing") +
       kv("Images / Volumes", dck.running ? `${dck.images_count} / ${dck.volumes_count}` : "n/a while stopped");
     const pgCl = pgd.cluster || {};
     document.getElementById("dev-postgres").innerHTML =
-      kv("Postgres 5432", pgd.healthy ? "HEALTHY (listening)" : "DOWN") +
-      kv("Cluster Version", pgCl.version || "19") +
+      kv("Postgres 5432", pgd.healthy == null ? UNAVAIL : (pgd.healthy ? "HEALTHY (listening)" : "DOWN")) +
+      kv("Cluster Version", showV(pgCl.version)) +
       kv("pg_isready", pgd.pg_isready || "—") +
-      kv("pgdata Disk / pglogs >10M", `${fmtBytes(pgCl.pgdata_disk_bytes || 0)} / ${pgCl.oversized_logs_count ?? 0}`) +
+      kv("pgdata Disk / pglogs >10M", `${fmtBytes(pgCl.pgdata_disk_bytes)} / ${showV(pgCl.oversized_logs_count)}`) +
       kv("psql Query", `${pgd.psql_query_ok ? "OK" : (pgd.psql_note || "stopped")} (conns=${pgd.total_connections ?? 0})`) +
       (pgd.databases || []).slice(0, 5).map(db => kv(`DB: ${db.name}`, fmtBytes(db.size_bytes))).join("");
     const repo = dev.repo_health || {};
@@ -2011,9 +2028,9 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     const hor = fcast.horizons || {};
     document.getElementById("pred-summary").innerHTML =
       kv("Forecast Gate Status", `${fcast.status || preds.status || "insufficient_data"} (${fcast.sample_count ?? preds.sample_count ?? 0}/${fcast.min_samples ?? 6} samples, ${Math.round((fcast.span_seconds || 0)/60)}m span)`) +
-      kv("Disk Horizon", `${(hor.disk || {}).status || "—"} (${(hor.disk || {}).mib_per_day ?? 0} MiB/d, 7d=${(hor.disk || {}).projected_7d_avail_gib ?? "—"} GiB)`) +
-      kv("Cache / Swap Horizon", `cache ${(hor.cache || {}).mib_per_day ?? 0} MiB/d | swap ${(hor.swap || {}).mb_per_hour ?? 0} MiB/h`) +
-      kv("RAM / Battery Horizon", `RAM ${(hor.ram || {}).pct_per_hour ?? 0}%/h | Batt ${(hor.battery || {}).status || "—"}`) +
+      kv("Disk Horizon", `${(hor.disk || {}).status || UNAVAIL} (${showV((hor.disk || {}).mib_per_day, " MiB/d")}, 7d=${showV((hor.disk || {}).projected_7d_avail_gib, " GiB")})`) +
+      kv("Cache / Swap Horizon", `cache ${showV((hor.cache || {}).mib_per_day, " MiB/d")} | swap ${showV((hor.swap || {}).mb_per_hour, " MiB/h")}`) +
+      kv("RAM / Battery Horizon", `RAM ${showV((hor.ram || {}).pct_per_hour, "%/h")} | Batt ${(hor.battery || {}).status || UNAVAIL}`) +
       kv("Sustained RSS Leaks", `${(fcast.rss_leaks || preds.rss_leaks || []).length} flagged`);
     const histTel = h.telemetry || [];
     renderSpark("chart-ram", histTel.map(r => r.free_pct), "#34d399", "%");
@@ -2033,7 +2050,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
     const blines = Object.values(twin.baselines || {});
     document.getElementById("twin-baselines").innerHTML =
-      kv("Twin Ready / Samples", `${twin.ready ?? false} / ${twin.sample_count ?? 0} (${twin.baseline_source || "—"})`) +
+      kv("Twin Ready / Samples", `${showV(twin.ready)} / ${showV(twin.sample_count)} (${twin.baseline_source || UNAVAIL})`) +
       blines.slice(0, 8).map(b => kv(b.metric_key, `p50=${b.p50} p90=${b.p90} [${b.min_val}..${b.max_val}]`)).join("");
     const dg = twin.dependency_graph || {};
     document.getElementById("twin-graph").innerHTML =
@@ -2046,10 +2063,10 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     const gm3 = s.governor_m3 || {};
     const m3Tr = (gm3.transitions || []).slice(0, 5).map(t => `<div class="kpi-sub mono">${esc(t.from_mode)} -> ${esc(t.to_mode)} (${esc(t.reason)})</div>`).join("");
     document.getElementById("gov-profiles").innerHTML =
-      kv("M3 Governor State", `${gm3.state || "—"} (smoothness_first=${gm3.smoothness_first ?? true}, deferred=${(gm3.deferred_tasks || []).length})`) +
+      kv("M3 Governor State", `${gm3.state || UNAVAIL} (smoothness_first=${showV(gm3.smoothness_first)}, deferred=${Array.isArray(gm3.deferred_tasks) ? gm3.deferred_tasks.length : UNAVAIL})`) +
       m3Tr +
-      kv("Active Profile / Mode", `${activeProf} (${gov.mode || "auto"}, idle=${gov.idle_seconds ?? 90}s)`) +
-      kv("Live Recommendation", `${((gov.recommended || {}).profile) || activeProf} — ${((gov.recommended || {}).reason) || "—"}`) +
+      kv("Active Profile / Mode", `${showV(activeProf)} (${gov.mode || UNAVAIL}, idle=${showV(gov.idle_seconds, "s")})`) +
+      kv("Live Recommendation", `${((gov.recommended || {}).profile) || UNAVAIL} — ${((gov.recommended || {}).reason) || UNAVAIL}`) +
       allProfs.map(pr => `
         <div class="rec-card">
           <div style="display:flex;justify-content:space-between;">
@@ -2062,7 +2079,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       `).join("");
     document.getElementById("gov-effectiveness").innerHTML =
       kv("Logged Executions", String(eff.total_entries ?? 0)) +
-      kv("Total Reclaimed / Avg Time", `${eff.total_bytes_reclaimed_human || "0 KiB"} / ${eff.avg_elapsed_ms ?? 0} ms`) +
+      kv("Total Reclaimed / Avg Time", `${eff.total_bytes_reclaimed_human || UNAVAIL} / ${showV(eff.avg_elapsed_ms, " ms")}`) +
       (eff.entries || []).slice(0, 8).map(e => `
         <div class="rec-card">
           <div style="display:flex;justify-content:space-between;"><strong>${esc(e.rule_id)}</strong><span class="mono">${esc(e.ts_iso)}</span></div>
@@ -2095,8 +2112,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     `).join("") || "<div class='kpi-sub'>No Class B proposals queued in SQLite approvals.</div>";
 
     document.getElementById("ops-plugins").innerHTML =
-      kv("Plugins Dir / Safe", `${plugins.plugins_dir || "—"} (exists=${plugins.exists ?? false}, safe=${plugins.dir_safe ?? true})`) +
-      kv("Valid / Rejected", `${plugins.valid_count ?? 0} / ${plugins.rejected_count ?? 0}`) +
+      kv("Plugins Dir / Safe", `${plugins.plugins_dir || UNAVAIL} (exists=${showV(plugins.exists)}, safe=${showV(plugins.dir_safe)})`) +
+      kv("Valid / Rejected", `${showV(plugins.valid_count)} / ${showV(plugins.rejected_count)}`) +
       (plugins.plugins || []).map(p => kv(p.id, `${p.valid ? "VALID READ_ONLY" : "REJECTED: " + (p.errors || []).join("; ")}`)).join("") +
       "<div class='kpi-sub' style='margin-top:6px;'>Only READ_ONLY plugins owned by current UID without 0o022 write bits are permitted.</div>";
   }
@@ -2111,14 +2128,14 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       if (typeof av === "string") return av.localeCompare(String(bv)) * procSort.dir;
       return ((Number(av) || 0) - (Number(bv) || 0)) * procSort.dir;
     });
-    document.getElementById("all-procs-body").innerHTML = list.map(p => `
+    document.getElementById("all-procs-body").innerHTML = list.length ? list.map(p => `
       <tr>
         <td>${esc(p.name)}</td><td><span class="pill">${esc(p.category)}</span></td>
         <td class="mono">${p.procs}</td><td class="mono">${Number(p.phys_footprint_mb || 0).toFixed(1)}</td>
         <td class="mono">${Number(p.rss_mb || 0).toFixed(1)}</td><td class="mono">${Number(p.logical_writes_mb || 0).toFixed(1)}</td>
         <td class="mono">${p.billed_energy ?? 0}</td><td class="mono">${Number(p.cpu_pct || 0).toFixed(1)}%</td>
       </tr>
-    `).join("");
+    `).join("") : "<tr><td colspan='8' class='kpi-sub'>No process coalitions in snapshot / matching filter</td></tr>";
   }
 
   function renderNetFlows() {
@@ -2140,10 +2157,10 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     const listeners = (((DATA.snapshot.security || {}).network || {}).listeners || []).filter(n =>
       !q || [n.process, n.local_addr, n.proto, n.pid].some(v => String(v || "").toLowerCase().includes(q))
     );
-    document.getElementById("sec-net-body").innerHTML = listeners.slice(0, 40).map(n => `
+    document.getElementById("sec-net-body").innerHTML = listeners.length ? listeners.slice(0, 40).map(n => `
       <tr><td class="mono">${esc(n.proto)}</td><td class="mono">${esc(n.local_addr)}</td><td>${esc(n.process)}</td><td class="mono">${n.pid}</td>
       <td><span class="pill ${n.wildcard ? "warn" : "good"}">${n.wildcard ? "wildcard" : (n.loopback ? "loopback" : "bound")}</span></td></tr>
-    `).join("");
+    `).join("") : "<tr><td colspan='5' class='kpi-sub'>No listening sockets in snapshot / matching filter</td></tr>";
   }
 
   function renderAppsTable() {
@@ -2153,14 +2170,14 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       if (cls !== "all" && a.compat_class !== cls) return false;
       return !q || [a.name, a.bundle_id, a.path].some(v => String(v || "").toLowerCase().includes(q));
     });
-    document.getElementById("apps-body").innerHTML = apps.map(a => `
+    document.getElementById("apps-body").innerHTML = apps.length ? apps.map(a => `
       <tr>
         <td>${esc(a.name)}</td><td class="mono">${esc(a.version || "—")}</td>
         <td class="mono">${esc((a.archs || []).join(",") || "—")}</td>
         <td><span class="pill ${a.rosetta_only ? "warn" : "good"}">${esc(a.compat_class)}</span></td>
         <td class="mono">${esc(a.bundle_id || "—")}</td>
       </tr>
-    `).join("");
+    `).join("") : "<tr><td colspan='5' class='kpi-sub'>No applications in snapshot / matching filter</td></tr>";
   }
 
   function renderDevTools() {
@@ -2168,10 +2185,10 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     const tools = ((DATA.snapshot.developer || {}).tools || []).filter(t =>
       !q || String(t.name).toLowerCase().includes(q) || String(t.path).toLowerCase().includes(q)
     );
-    document.getElementById("dev-tools-body").innerHTML = tools.map(t => `
+    document.getElementById("dev-tools-body").innerHTML = tools.length ? tools.map(t => `
       <tr><td class="mono">${esc(t.name)}</td><td><span class="pill ${t.present ? "good" : ""}">${t.present ? "present" : "missing"}</span></td>
       <td class="mono">${esc(t.version || "—")}</td><td class="mono">${esc(t.path || "—")}</td></tr>
-    `).join("");
+    `).join("") : "<tr><td colspan='4' class='kpi-sub'>No toolchain rows in snapshot / matching filter</td></tr>";
   }
 
   function renderIncidentsTable() {
@@ -2220,9 +2237,13 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     const disk = tel.disk || {};
     const cpu = tel.cpu || {};
     const pdet = s.battery_detail || {};
-    const freePct = Number(mem.free_pct ?? 35);
-    const totalMb = Number(mem.total_gib || 16) * 1024;
-    let dRam = 0, dDisk = 0, dLoad = 0, dWatt = 0, note = "Offline deterministic projection";
+    const KNOWN = ["docker_up","colima_4cpu_4gb","browser_tabs_plus_20","xcode_build","on_battery_eco","cleanup_deep","idle_all_dev"];
+    if (!KNOWN.includes(sc)) return { ok: false, error: "Unknown/custom scenario unavailable offline — open via sysopt --serve for the server simulator" };
+    if (mem.free_pct == null || mem.total_gib == null || disk.avail_gib == null || cpu.load_1m == null)
+      return { ok: false, error: "Projection unavailable — snapshot is missing RAM/disk/load baseline" };
+    const freePct = Number(mem.free_pct);
+    const totalMb = Number(mem.total_gib) * 1024;
+    let dRam = 0, dDisk = 0, dLoad = 0, dWatt = 0, note = "Estimated offline projection using fixed assumed deltas (not measured)";
     if (sc === "docker_up") { dRam = (s.colima || {}).running ? 0 : 1536; dDisk = 0.25; dLoad = 0.45; dWatt = 3.5; }
     else if (sc === "colima_4cpu_4gb") { dRam = (s.colima || {}).running ? 2048 : 4096; dDisk = 0.5; dLoad = 1.2; dWatt = 5.5; }
     else if (sc === "browser_tabs_plus_20") { dRam = 1800; dLoad = 0.65; dWatt = 1.8; }
@@ -2233,8 +2254,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     const projFree = Math.max(0, Math.min(100, (((freePct / 100) * totalMb - dRam) * 100) / totalMb)).toFixed(1);
     const projDisk = Math.max(0, Number(disk.avail_gib || 0) - dDisk).toFixed(2);
     const projLoad = Math.max(0, Number(cpu.load_1m || 0) + dLoad).toFixed(2);
-    const projWatt = Math.max(1, Math.abs(Number(pdet.power_watts || 6)) + dWatt).toFixed(2);
-    return { ok: true, scenario: sc, side_effects: "none (offline JS simulation)", projected: { free_pct: projFree, disk_avail_gib: projDisk, load_1m: projLoad, power_watts: projWatt }, notes: [note] };
+    const projWatt = pdet.power_watts == null ? UNAVAIL : Math.max(0, Math.abs(Number(pdet.power_watts)) + dWatt).toFixed(2);
+    return { ok: true, scenario: sc, side_effects: "none (offline JS estimate)", projected: { free_pct: projFree, disk_avail_gib: projDisk, load_1m: projLoad, power_watts: projWatt }, notes: [note, `Assumed deltas: RAM ${dRam} MiB, disk ${dDisk} GiB, load ${dLoad}, power ${dWatt} W`] };
   }
 
   async function runWhatIf() {
@@ -2245,7 +2266,11 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       try {
         const r = await fetch("/api/what-if?scenario=" + encodeURIComponent(sc));
         res = await r.json();
-      } catch (_) {}
+        if (!r.ok && !(res && res.error)) res = { ok: false, error: "What-if request failed: HTTP " + r.status };
+      } catch (err) {
+        res = offlineSimulate(sc);
+        if (res.ok) res.notes = ["Server unreachable — offline estimate shown"].concat(res.notes || []);
+      }
     }
     if (!res) res = offlineSimulate(sc);
     const el = document.getElementById("whatif-output");
@@ -2270,28 +2295,29 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     const mem = (s.telemetry || {}).memory || {};
     const sto = s.storage || {};
     const top = ((s.processes || {}).top_coalitions || [])[0] || {};
-    let ans = `System Health is ${hs.total}/100 (${hs.grade}). Free RAM ${mem.free_pct}% (${mem.vm_pressure_label}), reclaimable ${sto.total_reclaimable_human}.`;
+    let ans = `System Health is ${showV(hs.total, "/100")} (${showV(hs.grade)}). Free RAM ${showV(mem.free_pct, "%")} (${showV(mem.vm_pressure_label)}), reclaimable ${sto.total_reclaimable_human || UNAVAIL}.`;
     let cmds = ["sysopt --health", `sysopt --copilot --ask ${JSON.stringify(q)}`];
     if (low.includes("ram") || low.includes("memory")) {
-      ans = `RAM is ${mem.free_pct}% free (${mem.vm_pressure_label}, swap ${mem.swap_used}). Top coalition: ${top.name || "—"} (${top.phys_footprint_mb || 0} MiB).`;
+      ans = `RAM is ${showV(mem.free_pct, "%")} free (${showV(mem.vm_pressure_label)}, swap ${showV(mem.swap_used)}). Top coalition: ${top.name || UNAVAIL} (${showV(top.phys_footprint_mb, " MiB")}).`;
       cmds = ["sysopt --performance", "sysopt --twin --what-if idle_all_dev"];
     } else if (low.includes("docker") || low.includes("colima")) {
       const col = s.colima || {};
-      ans = col.running ? `Colima/Docker is running (${col.containers_running} containers, active_cmds=${col.active_docker_cmds}).` : "Colima/Docker VM is stopped (zero VM RAM overhead).";
+      ans = col.running == null ? "Colima/Docker state unavailable in snapshot."
+        : (col.running ? `Colima/Docker is running (${showV(col.containers_running)} containers, active_cmds=${showV(col.active_docker_cmds)}).` : "Colima/Docker VM is stopped.");
       cmds = ["sysopt --docker", "sysopt --services"];
     } else if (low.includes("disk") || low.includes("recover") || low.includes("space")) {
-      ans = `Safely reclaimable caches/logs: ${sto.total_reclaimable_human || "0 KiB"} (protected paths preserved).`;
+      ans = `Safely reclaimable caches/logs: ${sto.total_reclaimable_human || UNAVAIL}.`;
       cmds = ["sysopt --storage", "sysopt --clean --dry-run"];
     } else if (low.includes("backup")) {
       const b = s.backups || {};
-      ans = `SHA-256 config backups: ${(b.config_backups || {}).count ?? 0} (recoverable=${b.recoverable}); Time Machine configured=${(b.time_machine || {}).destinations_configured ?? false}.`;
+      ans = `SHA-256 config backups: ${showV((b.config_backups || {}).count)} (recoverable=${showV(b.recoverable)}); Time Machine configured=${showV((b.time_machine || {}).destinations_configured)}.`;
       cmds = ["sysopt --backups"];
     } else if (low.includes("crash") || low.includes("incident")) {
       const inc = s.incidents || {};
-      ans = `DiagnosticReports scanned: ${inc.total_reports ?? 0}.`;
+      ans = `DiagnosticReports scanned: ${showV(inc.total_reports)}.`;
       cmds = ["sysopt --incidents"];
     }
-    return { question: q, mode: "offline_snapshot_js", confidence: 0.85, safety_tier: "READ_ONLY", answer: ans, evidence: [{ source: "embedded_snapshot", timestamp: s.timestamp, value: ans }], commands: cmds };
+    return { question: q, mode: "offline_snapshot_js", confidence: null, safety_tier: "READ_ONLY", answer: ans, evidence: [{ source: "embedded_snapshot", timestamp: s.timestamp, value: ans }], commands: cmds };
   }
 
   async function askCopilot(qText) {
@@ -2309,7 +2335,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="rec-card">
         <div style="display:flex;justify-content:space-between;gap:8px;">
           <strong>${esc(res.question)}</strong>
-          <span class="pill good">${esc(res.mode)} • conf=${res.confidence} • ${esc(res.safety_tier)}</span>
+          <span class="pill ${res.confidence == null ? "warn" : "good"}">${esc(res.mode)} • conf=${res.confidence == null ? "unavailable (offline snapshot answer)" : esc(res.confidence)} • ${esc(res.safety_tier || UNAVAIL)}</span>
         </div>
         <div style="margin:6px 0;font-size:13px;">${esc(res.answer)}</div>
         <div class="kpi-sub">Evidence:</div>
@@ -2327,14 +2353,14 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     const disk = tel.disk || {};
     const sec = (s.security || {}).posture || {};
     const lines = [
-      `# ORBIT System Report (sysopt v${s.version || "3.0.0"})`,
+      `# ORBIT System Report (sysopt ${s.version ? "v" + s.version : "version unavailable"})`,
       `- Timestamp: ${s.timestamp || "—"}`,
-      `- Health Score: **${hs.total ?? 0}/100 (${hs.grade || "—"})**`,
+      `- Health Score: **${showV(hs.total, "/100")} (${showV(hs.grade)})**`,
       `- Memory: ${mem.free_pct ?? "—"}% free of ${mem.total_gib ?? "—"} GiB (Pressure: ${mem.vm_pressure_label || "—"}, Swap: ${mem.swap_used || "—"})`,
-      `- APFS Disk: ${disk.avail_gib ?? "—"} GiB free (${disk.capacity_pct ?? 0}% used), Reclaimable: ${(s.storage || {}).total_reclaimable_human || "0 KiB"}`,
-      `- Security: SIP=${sec.sip_enabled}, Gatekeeper=${sec.gatekeeper_enabled}, Firewall=${sec.firewall_enabled}, FileVault=${sec.filevault_enabled}`,
-      `- Applications: ${(s.applications || {}).total_apps ?? 0} total (${(s.compatibility || {}).rosetta_only_count ?? 0} Rosetta-only)`,
-      `- Incidents: ${(s.incidents || {}).total_reports ?? 0} diagnostic reports`,
+      `- APFS Disk: ${showV(disk.avail_gib, " GiB free")} (${showV(disk.capacity_pct, "% used")}), Reclaimable: ${(s.storage || {}).total_reclaimable_human || UNAVAIL}`,
+      `- Security: SIP=${showV(sec.sip_enabled)}, Gatekeeper=${showV(sec.gatekeeper_enabled)}, Firewall=${showV(sec.firewall_enabled)}, FileVault=${showV(sec.filevault_enabled)}`,
+      `- Applications: ${showV((s.applications || {}).total_apps)} total (${showV((s.compatibility || {}).rosetta_only_count)} Rosetta-only)`,
+      `- Incidents: ${showV((s.incidents || {}).total_reports)} diagnostic reports`,
       `- Alerts: ${(s.alerts || []).filter(a => a.status === "open").length} open | Pending Approvals: ${(s.approvals || []).filter(a => a.status === "pending").length}`,
       ``,
       `## Top Recommendations`,
@@ -2357,6 +2383,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
     document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
     btn.classList.add("active");
+    document.querySelectorAll(".tab").forEach(x => x.setAttribute("aria-selected", x === btn ? "true" : "false"));
     const panel = document.getElementById("panel-" + btn.dataset.tab);
     if (panel) panel.classList.add("active");
   });
@@ -2366,6 +2393,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     document.querySelectorAll("#tabs .tab").forEach(btn => {
       btn.style.display = (!q || btn.textContent.toLowerCase().includes(q)) ? "flex" : "none";
     });
+    document.querySelectorAll("#tabs .nav-grp").forEach(g => { g.style.display = q ? "none" : ""; });
   });
 
   document.addEventListener("click", (ev) => {
@@ -2420,11 +2448,17 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
   renderAll();
   runWhatIf();
+  if (!window.location.protocol.startsWith("http")) {
+    const lp0 = document.getElementById("live-pill");
+    const ts0 = (DATA.snapshot.telemetry || {}).timestamp || DATA.snapshot.timestamp;
+    lp0.textContent = "Offline snapshot" + (ts0 ? " • " + ts0 : " • timestamp unavailable");
+    lp0.className = "pill warn";
+  }
 
   // Only poll relative endpoints when running over HTTP via `sysopt --serve` (never file://)
   if (window.location.protocol.startsWith("http")) {
     const lp = document.getElementById("live-pill");
-    lp.textContent = "Live Real-Time (1s)";
+    lp.textContent = "Live (polling 1s)";
     lp.className = "pill good";
     let tick = 0;
     setInterval(async () => {
@@ -2432,15 +2466,21 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       tick += 1;
       try {
         const sr = await fetch("/api/snapshot");
-        if (sr.ok) DATA.snapshot = await sr.json();
+        if (!sr.ok) throw new Error("HTTP " + sr.status);
+        DATA.snapshot = await sr.json();
         if (tick % 5 === 0) {
           const hr = await fetch("/api/history");
           if (hr.ok) DATA.history = await hr.json();
           const ar = await fetch("/api/section/adaptive");
           if (ar.ok) DATA.adaptive = await ar.json();
         }
+        lp.textContent = "Live (polling 1s)";
+        lp.className = "pill good";
         renderAll();
-      } catch (_) {}
+      } catch (err) {
+        lp.textContent = "Stale — live update failed (" + err.message + ")";
+        lp.className = "pill bad";
+      }
     }, 1000);
   }
 })();
@@ -2467,7 +2507,7 @@ def generate_dashboard_html(
             cfg=snapshot.get("config")),
     }
     embedded_json = _safe_json_for_script(payload)
-    ver = html.escape(str(snapshot.get("version", "3.0.0")))
+    ver = html.escape(str(snapshot.get("version") or VERSION))
     return (
         _HTML_TEMPLATE.replace("__VERSION__", ver).replace("__EMBEDDED_JSON__", embedded_json)
     )

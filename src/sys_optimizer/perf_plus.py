@@ -9,13 +9,10 @@ No placebo tweaks: no RAM purge, no SIP changes, no sysctl, no auto-kill,
 no auto DNS switch, no wholesale cache wiping.
 """
 
-import gzip
 import json
 import os
 import re
 import shutil
-import socket
-import struct
 import subprocess
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -423,6 +420,7 @@ def rotate_log(log_path: str = LOG_FILE,
             os.remove(src)
         elif os.path.exists(src):
             os.replace(src, dst)
+    import gzip  # lazy: only when a log actually rotates
     with open(log_path, "rb") as fh_in, gzip.open(
             log_path + ".1.gz", "wb") as fh_out:
         shutil.copyfileobj(fh_in, fh_out)
@@ -472,6 +470,7 @@ def dns_recommendation(current_ms, candidates: Dict[str, float]) -> Dict[str, An
 
 
 def _dns_query_packet(name: str = "example.com") -> bytes:
+    import struct  # lazy: perf-audit only, not the 5-min cycle
     tid = 0x4F52
     header = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0)
     qname = b"".join(bytes([len(p)]) + p.encode()
@@ -481,6 +480,7 @@ def _dns_query_packet(name: str = "example.com") -> bytes:
 
 def measure_dns_ms(server_ip: str, samples: int = 3,
                    timeout: float = 2.0) -> Optional[float]:
+    import socket  # lazy: perf-audit only, not the 5-min cycle
     times = []
     pkt = _dns_query_packet()
     for _ in range(max(1, samples)):
@@ -702,9 +702,13 @@ def auto_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
                      scan_fn: Optional[Callable] = None,
                      apply_fn: Optional[Callable] = None,
                      disk_free_pct: Optional[float] = None,
-                     dry_run: bool = False) -> Dict[str, Any]:
+                     dry_run: bool = False,
+                     force_due: bool = False) -> Dict[str, Any]:
     """One gated Tier-A cycle. Config: PERF_PLUS_AUTO_CLEAN=0 disables,
-    =report forces report-only; default enabled (Trash+undo, reversible)."""
+    =report forces report-only; default enabled (Trash+undo, reversible).
+    force_due (storage-prediction urgency) bypasses only the 6h due
+    check: config/report/blocked gates, Tier-A classification, budget
+    and Trash+undo all still apply, and the 6h clock restarts."""
     now = time.time() if now is None else now
     cfg = cfg or {}
     mode_cfg = str(cfg.get("PERF_PLUS_AUTO_CLEAN", "1")).lower()
@@ -717,6 +721,9 @@ def auto_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
     except (OSError, ValueError):
         state = {}
     due = auto_clean_due(state, now, disk_free_pct=disk_free_pct)
+    if force_due and not due["due"]:
+        due = dict(due, due=True, kind="storage_prediction",
+                   budget_bytes=AUTO_CLEAN_BUDGET_BYTES)
     if not due["due"] and not dry_run:
         return {"ran": False, "reason": "not_due", "due": due,
                 "actions": []}
@@ -921,6 +928,15 @@ def build_weekly_summary(log_lines: Sequence[str],
         "manual_work_for_user": ("none" if not pending_approvals else
                                  "review pending Tier-B approvals only"),
     }
+
+
+def weekly_summary_due(now: float,
+                       state_path: str = PERF_PLUS_STATE) -> bool:
+    """True when the weekly summary is due. Lets the 5-min loop skip
+    reading up to 2200 log lines on the ~2015 cycles/week it is not."""
+    last = float(_load_state(state_path).get(
+        "last_weekly_summary_epoch") or 0)
+    return not last or now - last >= WEEKLY_SUMMARY_SEC
 
 
 def weekly_summary_cycle(now: float, log_lines: Sequence[str],
@@ -2038,6 +2054,7 @@ def hamming(a: int, b: int) -> int:
 
 def _parse_bmp_gray(data: bytes):
     """Parse uncompressed BMP -> 9x8 grayscale (nearest sample)."""
+    import struct  # lazy: weekly image-dup path only
     try:
         if data[:2] != b"BM":
             return None

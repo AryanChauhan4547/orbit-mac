@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.5.4 (2026-12-18) gap closure: UI honesty, efficiency, autonomy, security
+- UI fake/stale metrics removed (unavailable labels), buttons wired or disabled-with-reason, orbit-ui Host/Origin check
+- Efficiency measured: run-cycle RSS 21.55->20.59MB, modules 164->142, fewer subprocesses
+- Autonomy: heavy-scan deferral (thermal/battery/charging/wake), intelligence notifications, storage-prediction early Tier-A clean
+- Docs/checklist counts generated from rows; signing-key path removed from docs; quick-install delete guard
+
 ## v2.5.3 (2026-12-18) version-binding fix + gap closure
 - Signed manifest version bound three ways: installer EXPECTED_VERSION (hash-bound in manifest) == signed manifest version == ORBIT_VERSION env if set; mislabel/downgrade/replay/tampered/unsigned abort before any write
 - Audio/video/document similarity wired into weekly duplicate cycle, report-only, never auto-delete
@@ -11,7 +17,7 @@
 - Each destructive subsystem checks the gate itself (RAM/security/dup/auto-clean/orphan/Colima), not only the CLI caller
 - Cross-check: unavailable lsof (with /proc fallback), hash failure, unreadable project dir all block removal
 - Installer + quick-install enforce Ed25519 + SHA-256 signed payload manifest (orbit-manifest.json, per-file hashes) before overwriting; tampered/unsigned aborts with no partial install; quick-install pinned to signed tag
-- CI: concurrency cancel superseded, macOS CI (Ubuntu job not present; workflow is macOS-only); release workflow is build-proof only (no second unsigned DMG in releases)
+- CI: macOS-only workflow; release workflow uploads CI DMG (removed from published releases, one authoritative signed DMG)
 - Tests: 363 pass / 0 fail / 0 skip VM
 ## v2.5.1 (2026-12-18) final verification patch
 - DMG rebuilt to include emergency-disable sentinel fix (9f669a3) missing from v2.5.0 asset

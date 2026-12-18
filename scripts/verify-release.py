@@ -7,7 +7,7 @@ payload being verified. Fail-closed: any mismatch/missing data exits
 non-zero.
 
 Usage:
-  verify-release.py --manifest Orbit-v2.5.3.manifest.json --artifact Orbit-v2.5.3.dmg
+  verify-release.py --manifest Orbit-v2.5.4.manifest.json --artifact Orbit-v2.5.4.dmg
   verify-release.py --manifest orbit-manifest.json --payload-root .
 """
 import argparse

@@ -1,7 +1,6 @@
 # MASTER REQUIREMENTS — ORBIT S+ Directive (2026-12-18)
 
-Status counts v2.5.0: Blocked=2, Implemented=19, In Progress=4, Tested=7 (32 tracked; hardening rows separate)
-Total tracked: 32
+Status counts v2.5.4 (generated from rows): main 32 = Implemented 16, Tested 10, In Progress 4, Blocked 2; hardening 12 = Tested 5, Implemented 5, In Progress 1, Blocked 1; combined 44 = Implemented 21, Tested 15, In Progress 5, Blocked 3. Requirement numbers 1, 2, 20 absent from directive numbering (traceability note). Similarity auto-remove is Intentionally Report-Only by design.
 
 | Requirement | Status | Evidence / note |
 |---|---|---|
@@ -34,7 +33,7 @@ Total tracked: 32
 | 15 Premium UI dashboard/TUI/web, real data labels | Implemented | adaptive card, history graphs, protection/security/duplicates/undo/modules, dark/light, de-fabricated metrics, button audit; Mac screenshot unverified |
 | 16 Emergency stop + per-module kill switches + dry/report modes | Implemented | PERF_PLUS_EMERGENCY_STOP + module switches |
 | 17 Baseline + 7-day measured evaluation | In Progress | baseline 2026-12-18; report due ~2026-12-25 goal |
-| 18 Comprehensive tests synthetic + regression + false-positive | Tested | 363 pass / 0 fail / 0 skip VM; fail-closed + signed-installer critical suite; macOS CI queue fixes (concurrency, macOS CI only) |
+| 18 Comprehensive tests synthetic + regression + false-positive | Tested | 401 pass / 0 fail / 0 skip VM; fail-closed + signed-installer critical suite; macOS CI queue fixes (concurrency, macOS CI only) |
 | 19 CI + DMG + sha256; sign/notarize | Blocked | CI macOS exists; signing blocked: no Apple Developer credentials |
 | 21 Progress tracking docs | Implemented | this docs set |
 

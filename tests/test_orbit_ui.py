@@ -62,7 +62,8 @@ class TestOrbitUIAndGates(unittest.TestCase):
         with urllib.request.urlopen(self.base + "/", timeout=5) as r:
             self.assertEqual(r.status, 200)
             html = r.read().decode("utf-8")
-            self.assertIn("ORBIT 2.0", html)
+            self.assertIn("ORBIT", html)
+            self.assertNotIn("ORBIT 2.0", html)
             self.assertIn(self.token, html)
 
         with urllib.request.urlopen(self.base + "/api/snapshot", timeout=20) as r:

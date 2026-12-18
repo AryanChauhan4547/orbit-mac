@@ -26,3 +26,19 @@ Observed on Apple M3 (`RELEASE_ARM64_T8122`, macOS `27.2.1` build `26B131`, Pyth
 - GPU counters, kernel firewall, per-app bandwidth need entitlements/sudo.
 - Mac idle CPU/RAM/battery impact unverified without shell access; 7-day
   measured evaluation in progress.
+
+## Battery / thermal / network supported-capability check (2026-12-18)
+- Battery: pmset/ioreg/system_profiler state, health, charging and
+  drain anomaly are supported non-root and now drive heavy-scan
+  deferral + notifications. Changing charge limits or Low Power Mode
+  needs sudo/pmset privileges Orbit does not have: recommendation
+  only, never attempted.
+- Thermal: pmset sysload + NSProcessInfo thermalState supported and
+  drive deferral. Fan control / thermal limits need privileged
+  helpers: not supported, never attempted. GPU counters still need
+  sudo/powermetrics (labelled unavailable).
+- Network: DNS cache flush (dscacheutil, non-root) is the supported
+  auto-heal and already runs gated/cooldown. Changing DNS servers,
+  Wi-Fi association or proxy settings is not authorised/supported
+  non-root: recommendation/approval only. Per-app bandwidth still
+  needs NetworkExtension entitlement (hint only).

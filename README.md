@@ -1,4 +1,4 @@
-# ORBIT 2.2 — Autonomous, Zero-Sudo macOS Optimization & Telemetry
+# ORBIT 2.5.4 — Autonomous, Zero-Sudo macOS Optimization & Telemetry
 
 [![macOS](https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon%20%26%20Intel-000000?logo=apple)](https://www.apple.com/macos/)
 [![Python](https://img.shields.io/badge/Python-3.9%E2%80%933.14%20(stdlib%20only)-3776AB?logo=python&logoColor=white)](https://www.python.org/)
@@ -169,7 +169,7 @@ Uninstall cleanly (preserves `history.db` and backups by default; pass `--purge`
 
 ---
 
-## ORBIT 2.2 — Perf-Plus (fully automatic, zero manual work)
+## ORBIT 2.5.4 — Perf-Plus (fully automatic, zero manual work)
 
 Strictly additive release: nothing existing removed or changed in meaning; log format preserved, new data only appended.
 
@@ -188,7 +188,7 @@ Strictly additive release: nothing existing removed or changed in meaning; log f
 
 **Install:** download `Orbit-v2.2.0.dmg` from Releases, open it, run `install.sh` (or drag ORBIT.app to Applications). The DMG is unsigned (no Apple Developer notarization) — first launch: right-click → Open. Verify afterwards with `orbit --status`.
 
-## ORBIT 2.2.1 — Aggressive RAM Guard
+## ORBIT 2.5.4.1 — Aggressive RAM Guard
 
 Additive update on top of Perf-Plus; existing alerts/thresholds unchanged.
 
@@ -208,7 +208,7 @@ Additive update on top of Perf-Plus; existing alerts/thresholds unchanged.
 - Never: `~/Library`, system, `.app` bundles, `.git`/source repos, Photos Library internals, hidden folders, symlinks, Orbit's own data.
 - Kill-switch: `PERF_PLUS_DUP_CLEAN=0` disables, `=report` report-only. Weekly summary reports RAM-guard alerts/quits + SSD/duplicate GB freed for the 1-week measured performance report.
 
-## ORBIT 2.2.2 — Security Guard (all-category scan)
+## ORBIT 2.5.4.2 — Security Guard (all-category scan)
 
 Baseline + diff watch for things you did not install. First run creates
 the baseline and removes **nothing**. Light diff every 5-minute cycle;

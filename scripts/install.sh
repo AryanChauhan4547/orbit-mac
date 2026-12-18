@@ -9,7 +9,7 @@ set -euo pipefail
 #   3. ORBIT_VERSION env, if the caller sets it.
 # An env override can therefore never mislabel a release or bypass
 # anti-downgrade/replay protection.
-EXPECTED_VERSION="2.5.3"
+EXPECTED_VERSION="2.5.4"
 ORBIT_VERSION_REQUESTED="${ORBIT_VERSION:-}"
 ORBIT_VERSION="$EXPECTED_VERSION"
 

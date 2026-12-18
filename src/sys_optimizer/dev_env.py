@@ -6,7 +6,6 @@ import os
 import re
 import shutil
 import signal
-import socket
 import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -470,6 +469,7 @@ def perform_colima_idle_check(
 
 def probe_postgres_fast(deep: bool = False) -> Dict[str, Any]:
     """Fast <1ms Postgres socket + TCP probe."""
+    import socket  # lazy: only the Postgres TCP probe needs it
     sock_exists = os.path.exists(PG_SOCKET)
     tcp_open = False
     try:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ORBIT 2.0 Local-Only Zero-Daemon Web UI Server (127.0.0.1, Python 3.14 stdlib only)."""
+"""ORBIT Local-Only Zero-Daemon Web UI Server (127.0.0.1, Python 3.14 stdlib only)."""
 
 import concurrent.futures
 import gzip
@@ -70,7 +70,7 @@ def get_launchagent_info() -> Dict[str, Any]:
     runs = None
     last_exit = None
     state = "unknown"
-    interval = 300
+    interval = None
     if rc == 0 and out:
         m = re.search(r"runs\s*=\s*(\d+)", out)
         if m:
@@ -96,7 +96,8 @@ def get_launchagent_info() -> Dict[str, Any]:
 def query_db_summary(db_path: str = DB_PATH) -> Dict[str, Any]:
     conn = open_ro_db(db_path)
     try:
-        schema_ver = conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0]
+        _sv = conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
+        schema_ver = _sv[0] if _sv else None
         counts = {}
         for tbl in ("telemetry_samples", "network_samples", "governor_transitions", "cleanup_events", "effectiveness_log", "benchmark_runs"):
             counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
@@ -107,16 +108,17 @@ def query_db_summary(db_path: str = DB_PATH) -> Dict[str, Any]:
         elapsed_hrs = round(max(0, int(max_tel) - int(min_tel)) / 3600.0, 2) if (min_tel and max_tel) else 0.0
 
         # Real cleanup stats (only actual unlink/cleanup rules, not snapshot/accept_baseline)
-        cleanup_rows = [dict(r) for r in conn.execute(
-            "SELECT id, epoch, ts_iso, source, rule_id, action, target, bytes_reclaimed, status, detail_json "
-            "FROM cleanup_events ORDER BY id DESC LIMIT 50"
-        ).fetchall()]
-        real_bytes = sum(int(r.get("bytes_reclaimed") or 0) for r in cleanup_rows)
-        real_deletions = sum(
-            1 for r in cleanup_rows
-            if r.get("rule_id") in ("orbit_housekeeping", "orbit_micro_housekeeping", "orbit_deep_housekeeping", "heavy_cleanup")
-            and int(r.get("bytes_reclaimed") or 0) > 0
-        )
+        # Totals over ALL recorded housekeeping events (not just the
+        # latest page) so the UI never under-reports reclaimed bytes.
+        _agg = conn.execute(
+            "SELECT COALESCE(SUM(bytes_reclaimed),0), "
+            "SUM(CASE WHEN bytes_reclaimed > 0 THEN 1 ELSE 0 END) "
+            "FROM cleanup_events WHERE rule_id IN "
+            "('orbit_housekeeping','orbit_micro_housekeeping',"
+            "'orbit_deep_housekeeping','heavy_cleanup')"
+        ).fetchone()
+        real_bytes = int(_agg[0] or 0)
+        real_deletions = int(_agg[1] or 0)
 
         # Latest benchmark
         bench_rows = [dict(r) for r in conn.execute(
@@ -126,20 +128,21 @@ def query_db_summary(db_path: str = DB_PATH) -> Dict[str, Any]:
 
         # Circuit breaker
         cb_row = conn.execute("SELECT payload_json FROM kv_cache WHERE key='orbit_m6_circuit_breaker'").fetchone()
-        cb_open = False
+        cb_open = None  # unknown until a parseable record proves otherwise
         now = int(time.time())
         if cb_row and cb_row[0]:
             try:
                 cb_data = json.loads(cb_row[0])
+                cb_open = False
                 for v in (cb_data.values() if isinstance(cb_data, dict) else []):
                     if isinstance(v, dict) and now < int(v.get("open_until") or 0):
                         cb_open = True
-            except ValueError:
-                pass
+            except (ValueError, TypeError):
+                cb_open = None
 
         # Latest network_samples row for resilient fallback
         latest_net_row = conn.execute(
-            "SELECT iface, dns_latency_ms, gateway_rtt_ms, link_speed_mbps, vpn_active FROM network_samples ORDER BY id DESC LIMIT 1"
+            "SELECT epoch, iface, dns_latency_ms, gateway_rtt_ms, link_speed_mbps, vpn_active FROM network_samples ORDER BY id DESC LIMIT 1"
         ).fetchone()
         latest_net = dict(latest_net_row) if latest_net_row else None
 
@@ -159,7 +162,7 @@ def query_db_summary(db_path: str = DB_PATH) -> Dict[str, Any]:
                     pass
 
         return {
-            "schema_version": str(schema_ver),
+            "schema_version": str(schema_ver) if schema_ver is not None else None,
             "counts": counts,
             "last_telemetry_epoch": int(latest_tel["epoch"]) if latest_tel else None,
             "last_telemetry_iso": latest_tel["ts_iso"] if latest_tel else None,
@@ -168,7 +171,7 @@ def query_db_summary(db_path: str = DB_PATH) -> Dict[str, Any]:
             "cleanup_real_deletion_events": real_deletions,
             "latest_benchmark": bench_rows[0] if bench_rows else None,
             "latest_network_sample": latest_net,
-            "circuit_breaker": "OPEN" if cb_open else "CLOSED",
+            "circuit_breaker": ("OPEN" if cb_open else "CLOSED") if cb_open is not None else "unavailable",
             "daily_latency_last_run": daily_lat,
             "daily_selftest_last_run": daily_st,
         }
@@ -186,13 +189,13 @@ def query_history_data(db_path: str = DB_PATH, range_key: str = "24h") -> Dict[s
         tel = [dict(r) for r in conn.execute(
             "SELECT epoch, ts_iso, free_pct, vm_pressure, cpu_user_pct, cpu_sys_pct, load_1m, "
             "disk_avail_bytes, disk_cap_pct, battery_pct, on_battery, battery_power_mw, health_score "
-            "FROM telemetry_samples WHERE epoch >= ? ORDER BY epoch ASC LIMIT 500",
+            "FROM telemetry_samples WHERE epoch >= ? ORDER BY epoch DESC LIMIT 500",
             (since,),
         ).fetchall()]
 
         net = [dict(r) for r in conn.execute(
             "SELECT epoch, iface, rx_bytes, tx_bytes, dns_latency_ms, gateway_rtt_ms, link_speed_mbps, vpn_active, quality_source "
-            "FROM network_samples WHERE epoch >= ? ORDER BY epoch ASC LIMIT 500",
+            "FROM network_samples WHERE epoch >= ? ORDER BY epoch DESC LIMIT 500",
             (since,),
         ).fetchall()]
 
@@ -216,6 +219,8 @@ def query_history_data(db_path: str = DB_PATH, range_key: str = "24h") -> Dict[s
             "FROM effectiveness_log ORDER BY id DESC LIMIT 20"
         ).fetchall()]
 
+        tel.reverse()  # latest 500, back to chronological for charts
+        net.reverse()
         hist_payload: Dict[str, Any] = {
             "range": range_key,
             "telemetry": tel,
@@ -262,7 +267,7 @@ def collect_live_snapshot(db_path: str = DB_PATH, emergency_file: str = EMERGENC
     now = int(time.time())
     last_ep = db_sum.get("last_telemetry_epoch")
     next_tick_sec = None
-    if last_ep:
+    if last_ep and la_d.get("loaded") and la_d.get("interval_sec"):
         rem = (int(last_ep) + int(la_d.get("interval_sec") or 300)) - now
         next_tick_sec = max(0, rem)
 
@@ -284,19 +289,35 @@ def collect_live_snapshot(db_path: str = DB_PATH, emergency_file: str = EMERGENC
     gov_obj = gov_d.get("governor_m3") or status_d.get("governor_m3") or {}
     if not gov_obj.get("self_resource_budget"):
         import resource as _res
-        self_mb = round(float(_res.getrusage(_res.RUSAGE_SELF).ru_maxrss) / (1024.0 * 1024.0), 2)
-        gov_obj = {**gov_obj, "self_resource_budget": {"ok": self_mb <= 128.0, "self_rss_mb": self_mb, "budget_mb": 128.0}}
+        import sys as _sys
+        _raw = float(_res.getrusage(_res.RUSAGE_SELF).ru_maxrss)
+        # ru_maxrss: bytes on macOS, KiB on Linux.
+        self_mb = round(_raw / (1024.0 * 1024.0) if _sys.platform == "darwin" else _raw / 1024.0, 2)
+        gov_obj = {**gov_obj, "self_resource_budget": {
+            "ok": self_mb <= 128.0, "self_rss_mb": self_mb, "budget_mb": 128.0,
+            "source": "ui_server_process_peak_rss",
+            "budget_source": "built-in default ORBIT_SELF_RSS_BUDGET_MB"}}
 
-    net_obj = net_d.get("network_diagnose") or {}
-    if not (net_obj.get("dns_probe") or {}).get("latency_ms") and db_sum.get("latest_network_sample"):
-        ln = db_sum["latest_network_sample"]
-        net_obj = {
-            **net_obj,
-            "primary_interface": net_obj.get("primary_interface") or ln.get("iface"),
-            "dns_probe": net_obj.get("dns_probe") or {"status": "from_db", "latency_ms": ln.get("dns_latency_ms")},
-            "gateway_probe": net_obj.get("gateway_probe") or {"status": "from_db", "rtt_ms": ln.get("gateway_rtt_ms")},
-            "vpn": net_obj.get("vpn") or {"vpn_active": ln.get("vpn_active")},
-        }
+    net_obj = dict(net_d.get("network_diagnose") or {})
+    ln = db_sum.get("latest_network_sample")
+    if ln:
+        # Fill ONLY missing fields from the last stored sample and mark
+        # them stale so the UI never presents old values as live.
+        filled = []
+        if not net_obj.get("primary_interface") and ln.get("iface"):
+            net_obj["primary_interface"] = ln["iface"]; filled.append("primary_interface")
+        if (net_obj.get("dns_probe") or {}).get("latency_ms") is None and ln.get("dns_latency_ms") is not None:
+            net_obj["dns_probe"] = {"status": "from_db_stale", "latency_ms": ln["dns_latency_ms"],
+                                    "sample_epoch": ln.get("epoch")}; filled.append("dns_probe")
+        if (net_obj.get("gateway_probe") or {}).get("rtt_ms") is None and ln.get("gateway_rtt_ms") is not None:
+            net_obj["gateway_probe"] = {"status": "from_db_stale", "rtt_ms": ln["gateway_rtt_ms"],
+                                        "sample_epoch": ln.get("epoch")}; filled.append("gateway_probe")
+        if (net_obj.get("vpn") or {}).get("vpn_active") is None and ln.get("vpn_active") is not None:
+            net_obj["vpn"] = {"vpn_active": ln["vpn_active"], "status": "from_db_stale",
+                              "sample_epoch": ln.get("epoch")}; filled.append("vpn")
+        if filled:
+            net_obj["stale_fields"] = filled
+            net_obj["stale_sample_epoch"] = ln.get("epoch")
 
     try:
         hist_24h = query_history_data(db_path=db_path, range_key="24h")
@@ -564,7 +585,23 @@ def create_server(
             hdr = self.headers.get("X-Orbit-Token", "")
             return bool(hdr and secrets.compare_digest(hdr, token))
 
+        def _host_ok(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            allowed = {"127.0.0.1", "localhost", "[::1]"}
+            hostname = host.rsplit(":", 1)[0] if host else ""
+            if hostname not in allowed:
+                return False
+            if origin:
+                parsed = urllib.parse.urlparse(origin)
+                if (parsed.hostname or "") not in allowed:
+                    return False
+            return True
+
         def do_GET(self) -> None:
+            if not self._host_ok():
+                self._send_json(403, {"ok": False, "error": "invalid_host"})
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
@@ -595,6 +632,9 @@ def create_server(
             self._send_json(404, {"ok": False, "error": "not_found"})
 
         def do_POST(self) -> None:
+            if not self._host_ok():
+                self._send_json(403, {"ok": False, "error": "invalid_host"})
+                return
             if not self._check_token():
                 self._send_json(403, {"ok": False, "error": "invalid_or_missing_token"})
                 return
