@@ -63,6 +63,14 @@ def _auto_actions_paused(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
     state: Dict[str, Any] = {"paused": False, "emergency_stop": False,
                              "safe_mode": False, "reason": None}
     try:
+        from sys_optimizer.core import is_emergency_disabled as _e2
+        if _e2(cfg):
+            state.update(paused=True, emergency_stop=True,
+                         reason="emergency_disable_sentinel")
+            return state
+    except Exception:
+        pass
+    try:
         from sys_optimizer import intelligence as _intel
 
         if _intel.emergency_stop_active(cfg):
@@ -2127,10 +2135,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     _payload = _pp.watchdog_check(
                         notify_fn=_deduped_notify_fn("watchdog", "high"),
                         dry_run=bool(opts.get("dry_run")))
-                    try:
-                        _payload["log_rotation"] = _pp.rotate_log()
-                    except Exception:
-                        pass
+                    if not opts.get("dry_run"):
+                        try:
+                            _payload["log_rotation"] = _pp.rotate_log()
+                        except Exception:
+                            pass
                 else:
                     from sys_optimizer.resources import collect_processes
 
