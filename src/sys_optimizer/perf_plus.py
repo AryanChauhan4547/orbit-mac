@@ -2319,12 +2319,18 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
 
 # ---------------------------------------------------------- security guard
 # Security guard (2026-12-18, Aryan approved): baseline+diff watch for
-# things Aryan did not install, notify on new/suspicious, quarantine
-# (Trash+undo, never unlink) only on hard signals, network watch for
-# unknown listeners/outbound. Strictly additive; existing security audit
-# module untouched. Honest limit: no sudo/pf, not a full antivirus.
+# things Aryan did not install, notify on new/suspicious, network watch
+# for unknown listeners/outbound. Strictly additive; existing security
+# audit module untouched. Honest limit: no sudo/pf, not a full antivirus.
 # NEVER touches Codex/ChatGPT/Cursor/Antigravity/Muse/Safari/Xcode/
 # Terminal/Postgres, Apple system/signed binaries, or user-installed apps.
+# Confidence enforcement (v2.5 audit fix): per-item tiers are computed
+# INSIDE security_guard_cycle before any kill/quarantine. Only
+# "verified" (>=2 hard signals, or hard+medium) may kill/quarantine;
+# a single hard signal is "high" = notify + pending-approval record
+# only; "medium" = notify; "low" = record. Kill happens only after
+# the cross-check removal gate passes for the quarantine targets and
+# the PID identity (exe/start) is re-validated.
 SEC_BASELINE_FILE = os.path.join(
     SHARE_DIR, "sys-optimizer", "security_baseline.json")
 SEC_ALERT_COOLDOWN_SEC = 86400
@@ -2356,6 +2362,67 @@ SEC_BAD_PATTERNS = [
     (re.compile(r"base64\s+(-d|--decode)[^\n]*\|\s*(sh|bash)"),
      "base64_pipe_shell"),
 ]
+# Shell interpreters are the attack vector for bad patterns, so an Apple
+# system shell running 'curl|sh' in its args is NOT pattern-exempt;
+# every other protected/dev identity is checked BEFORE pattern matching.
+SEC_SHELL_BASENAMES = {"sh", "bash", "zsh", "dash", "ksh"}
+# Developer tool locations: hidden, but not "hidden suspicious". An
+# unsigned binary here with network activity is medium (notify), not a
+# hard signal; persistence from here is likewise not risky-location.
+SEC_DEV_HOME_DIRS = {
+    ".cache", ".cargo", ".nvm", ".pyenv", ".local", ".config",
+    ".rustup", ".volta", ".bun", ".deno", ".npm", ".yarn", ".gradle",
+    ".m2", ".vscode", ".cursor", ".antigravity", ".pyenv", ".rbenv",
+    ".asdf", ".mise", ".sdkman", ".jabba", ".fnm",
+}
+SEC_DEV_TOOL_BASENAMES = {
+    "python", "python3", "node", "deno", "bun", "cargo", "rustc",
+    "go", "java", "ruby", "perl", "php", "git", "npm", "npx", "yarn",
+    "pnpm", "pip", "pip3", "uv", "poetry", "code", "cursor", "make",
+    "cmake", "gradle", "mvn", "swift", "xcodebuild",
+}
+# Browsers legitimately open their own credential stores (Cookies /
+# Login Data / logins.json ...); never a credential-theft signal.
+SEC_BROWSER_NAMES = {
+    "safari", "google chrome", "chrome", "chromium", "firefox",
+    "mozilla firefox", "arc", "brave", "brave browser",
+    "microsoft edge", "edge", "opera", "vivaldi", "zen", "webkit",
+    "com.apple.webkit", "google chrome helper", "firefox helper",
+}
+SEC_BROWSER_TOKENS = {"firefox", "chrome", "chromium", "safari",
+                      "brave", "vivaldi", "opera", "webkit"}
+# Credential store files themselves are NEVER quarantine targets.
+SEC_CREDENTIAL_FILE_BASENAMES = {
+    "cookies", "login data", "logins.json", "key4.db", "web data",
+    "local state", "cert9.db", "cookies.binarycookies",
+}
+# Confidence signal vocabulary. Hard/medium sets mirror
+# intelligence.security_confidence (intelligence.py) exactly for the
+# canonical signals; the extra medium names are observations that
+# module does not know yet and count as medium under the same rules
+# (see _sec_tier_from_signals). Parity is covered by tests.
+SEC_HARD_SIGNALS = {"miner_pattern", "reverse_shell",
+                    "credential_access", "tmp_persistence",
+                    "unsigned_plus_network"}
+SEC_MEDIUM_SIGNALS = {"new_launch_agent", "new_listening_port",
+                      "dns_change", "hosts_change", "proxy_change",
+                      "new_browser_extension", "shell_profile_change",
+                      "ssh_keys_change",
+                      # extensions (medium under the same counting):
+                      "unsigned_dev_network", "unsigned_downloads_network",
+                      "unknown_outbound", "tor_proxy_process",
+                      "port_scan_like", "exfil_suspect",
+                      "high_cpu_unknown", "unsigned_app"}
+SEC_REASON_SIGNALS = {
+    "reverse_shell": "reverse_shell",
+    "curl_pipe_shell": "reverse_shell",
+    "wget_pipe_shell": "reverse_shell",
+    "base64_pipe_shell": "reverse_shell",
+    "netcat_exec": "reverse_shell",
+    "crypto_miner": "miner_pattern",
+    "credential_theft_path_access": "credential_access",
+    "unsigned_tmp_process_network": "unsigned_plus_network",
+}
 
 
 def _sec_run(argv, timeout=6.0):
@@ -2386,20 +2453,53 @@ def _sec_path(p: Any) -> str:
     return os.path.expanduser(str(p or "")).strip()
 
 
-def _sec_is_tmp(path: str) -> bool:
+def _sec_is_tmp(path: str, home: str = HOME) -> bool:
+    # A path under the user's home is never "tmp" even when home
+    # itself lives under /tmp (test fixtures, some CI setups).
+    if home and path.startswith(home.rstrip("/") + "/"):
+        return False
     return path.startswith(("/tmp/", "/private/tmp/", "/var/tmp/",
                             "/private/var/tmp/")) or path in (
                                 "/tmp", "/private/tmp")
 
 
+def _sec_rel_parts(path: str, home: str = HOME) -> List[str]:
+    rel = path[len(home):] if path.startswith(home + "/") else ""
+    return [x for x in rel.split("/") if x]
+
+
+def _sec_is_dev_tool_path(path: str, home: str = HOME) -> bool:
+    """Developer toolchain location (~/.cargo, ~/.cache, ~/.nvm,
+    ~/.pyenv, ~/.local, ~/.config, any .venv/node_modules, ...).
+    Hidden, but a normal place for unsigned dev binaries to live."""
+    if not path:
+        return False
+    parts = _sec_rel_parts(path, home)
+    if parts and parts[0] in SEC_DEV_HOME_DIRS:
+        return True
+    if ".venv" in parts or "node_modules" in parts:
+        return True
+    if parts[:2] == ["Library", "Caches"]:
+        return True
+    return False
+
+
 def _sec_is_hidden(path: str, home: str = HOME) -> bool:
+    """Risky hidden location. Narrowed (v2.5): dev-tool dirs
+    (~/.cache, ~/.cargo, .venv, ~/.local, ~/.config, ...) are not
+    'hidden suspicious'; a generic ~/.hidden or ~/.evil still is."""
+    if _sec_is_dev_tool_path(path, home):
+        return False
     rel = path[len(home):] if path.startswith(home + "/") else path
     parts = [x for x in rel.split("/") if x]
-    # Orbit's own ~/.local is not "hidden suspicious"
-    if parts[:2] == [".local", "share"] or parts[:2] == [".local", "lib"] \
-            or parts[:2] == [".local", "bin"]:
-        return False
     return any(x.startswith(".") and x not in (".", "..") for x in parts)
+
+
+def _sec_is_known_browser(name: Any) -> bool:
+    norm = _norm_app(name)
+    if norm in SEC_BROWSER_NAMES:
+        return True
+    return bool(set(re.split(r"[^a-z0-9]+", norm)) & SEC_BROWSER_TOKENS)
 
 
 def _sec_is_downloads(path: str, home: str = HOME) -> bool:
@@ -2444,38 +2544,203 @@ def _sec_name_protected(item: Dict[str, Any]) -> bool:
     return any(k in name for k in ("codex", "chatgpt", "antigravity"))
 
 
-def sec_hard_signal(item: Dict[str, Any],
-                    home: str = HOME) -> Optional[str]:
-    """Reason string if very suspicious, else None. Protected => None.
-    Bad-command patterns are checked even for system shells (sh -c
-    'curl|sh' is the attack, not the shell binary); name-protected apps
-    (Codex/ChatGPT/...) are never flagged."""
+def _sec_pattern_exempt(item: Dict[str, Any], home: str = HOME) -> bool:
+    """Protected/dev identity check, run BEFORE bad-pattern matching
+    (v2.5): a pattern string inside a protected app's or dev tool's
+    arguments (docs, test fixtures, script source) is not an attack.
+    Sole exception: a bare shell interpreter (sh/bash/zsh) whose args
+    ARE the command -- 'sh -c curl|sh' stays a hard signal."""
     if _sec_name_protected(item):
-        return None
+        return True
+    prog = _sec_path(item.get("program") or item.get("path"))
+    base = _norm_app(os.path.basename(prog))
+    name = _norm_app(item.get("name"))
+    if base in SEC_PROTECTED_NAMES:
+        return True
+    if "sys_optimizer" in prog or "sys-optimizer" in prog:
+        return True
+    if item.get("apple_signed"):
+        return True
+    if _sec_is_user_app(prog, home):
+        return True
+    if _sec_is_apple_system(prog) and base not in SEC_SHELL_BASENAMES:
+        return True
+    if (base in SEC_DEV_TOOL_BASENAMES
+            or name in SEC_DEV_TOOL_BASENAMES) and (
+            _sec_is_dev_tool_path(prog, home)
+            or prog.startswith(("/opt/homebrew/", "/usr/local/"))
+            or not prog.startswith("/")):
+        return True
+    return False
+
+
+def _sec_tier_from_signals(signals: Sequence[str]) -> Dict[str, Any]:
+    """Tier counting replicated faithfully from
+    intelligence.security_confidence (verified needs >=2 hard or
+    hard+medium; single hard = high/approval; medium = notify;
+    else low/record), extended only with the extra medium signal
+    names in SEC_MEDIUM_SIGNALS. Replicated rather than imported so
+    perf_plus stays standalone-importable; parity with intelligence
+    for canonical signals is test-covered."""
+    sig = set(signals or [])
+    hard_hits = sig & SEC_HARD_SIGNALS
+    med_hits = sig & SEC_MEDIUM_SIGNALS
+    if len(hard_hits) >= 2 or (hard_hits and med_hits):
+        tier, action = "verified", "quarantine"
+    elif hard_hits or len(med_hits) >= 2:
+        tier, action = "high", "approval"
+    elif med_hits:
+        tier, action = "medium", "notify"
+    else:
+        tier, action = "low", "record"
+    return {"tier": tier, "action": action,
+            "hard_signals": sorted(hard_hits),
+            "medium_signals": sorted(med_hits)}
+
+
+def sec_confidence(item: Dict[str, Any],
+                   home: str = HOME) -> Dict[str, Any]:
+    """Per-item confidence: ALL independent signals for one item,
+    computed before any kill/quarantine decision.
+
+    Persistence from a risky location contributes hard
+    tmp_persistence + medium new_launch_agent (the guard only
+    evaluates non-baseline items), so it stays verified, as does
+    risky persistence + quarantined. A single hard signal
+    (reverse_shell, miner, curl|sh, credential access, unsigned
+    tmp/hidden network) is high/approval-only. Network presence
+    that is part of a hard signal's own definition is not counted
+    again as a medium corroboration."""
     kind = str(item.get("kind") or "")
     prog = _sec_path(item.get("program") or item.get("path"))
-    args = str(item.get("args") or "")
-    blob = " ".join([prog, args, str(item.get("plist_text") or "")])
-    for rx, reason in SEC_BAD_PATTERNS:
-        if rx.search(blob):
-            return reason
-    if sec_is_protected(item, home):
-        return None
-    risky_loc = (_sec_is_tmp(prog) or _sec_is_hidden(prog, home)
-                 or _sec_is_downloads(prog, home))
-    if kind in ("launch_agent", "launch_daemon", "login_item") and risky_loc:
-        return "persistence_from_risky_location"
-    if kind in ("process", "outbound", "listening") and risky_loc \
-            and (_sec_is_tmp(prog) or _sec_is_hidden(prog, home)) \
-            and item.get("signed") is False \
-            and (item.get("outbound") or kind == "outbound"):
-        return "unsigned_tmp_process_network"
-    if item.get("quarantine") and item.get("executable") and \
-            kind in ("launch_agent", "launch_daemon", "login_item"):
-        return "quarantined_persistence"
-    if kind == "credential_access" and \
-            _norm_app(item.get("name")) not in SEC_KNOWN_NETWORK_NAMES:
-        return "credential_theft_path_access"
+    name = _norm_app(item.get("name"))
+    protected = sec_is_protected(item, home)
+    reasons: List[str] = []
+    signals: List[str] = []
+
+    def add(reason: str, *sigs: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+        for s in sigs:
+            if s not in signals:
+                signals.append(s)
+
+    # 1. Protected/dev identity BEFORE bad-pattern matching.
+    blob = " ".join([prog, str(item.get("args") or ""),
+                     str(item.get("plist_text") or "")])
+    pattern_hits = [reason for rx, reason in SEC_BAD_PATTERNS
+                    if rx.search(blob)]
+    pattern_exempt = _sec_pattern_exempt(item, home)
+    if pattern_hits and not pattern_exempt:
+        for reason in pattern_hits:
+            add(reason, SEC_REASON_SIGNALS[reason])
+
+    risky_loc = bool(prog) and (_sec_is_tmp(prog, home)
+                                 or _sec_is_hidden(prog, home)
+                                 or _sec_is_downloads(prog, home))
+    persistence = kind in ("launch_agent", "launch_daemon", "login_item")
+    if not protected:
+        # 2. Persistence from a risky location (+ quarantined).
+        if persistence and risky_loc:
+            add("persistence_from_risky_location",
+                "tmp_persistence", "new_launch_agent")
+        if persistence and item.get("quarantine") \
+                and item.get("executable"):
+            add("quarantined_persistence",
+                "tmp_persistence", "new_launch_agent")
+        # 3. Unsigned binary with network activity. Tmp / risky
+        # hidden = hard; dev-tool dir or Downloads = medium only.
+        outbound = bool(item.get("outbound")) or kind == "outbound"
+        if kind in ("process", "outbound", "listening",
+                    "credential_access") and outbound \
+                and item.get("signed") is False and prog:
+            if _sec_is_tmp(prog, home) or _sec_is_hidden(prog, home):
+                add("unsigned_tmp_process_network",
+                    "unsigned_plus_network")
+            elif _sec_is_dev_tool_path(prog, home):
+                if name not in SEC_KNOWN_NETWORK_NAMES \
+                        and name not in SEC_DEV_TOOL_BASENAMES:
+                    add("unsigned_dev_process_network",
+                        "unsigned_dev_network")
+            elif _sec_is_downloads(prog, home):
+                add("unsigned_downloads_process_network",
+                    "unsigned_downloads_network")
+        # 4. Credential-store access by a non-browser unknown.
+        if kind == "credential_access" \
+                and name not in SEC_KNOWN_NETWORK_NAMES \
+                and not _sec_is_known_browser(item.get("name")):
+            add("credential_theft_path_access", "credential_access")
+
+    # 5. Medium observations (new vs baseline). Network mediums are
+    # dropped when a hard signal already covers that observation,
+    # so one observation never corroborates itself into verified.
+    has_hard = bool(set(signals) & SEC_HARD_SIGNALS)
+    kind_medium = {
+        "launch_agent": "new_launch_agent",
+        "launch_daemon": "new_launch_agent",
+        "login_item": "new_launch_agent",
+        "dns_servers": "dns_change",
+        "etc_hosts": "hosts_change",
+        "proxy_config": "proxy_change",
+        "browser_extension": "new_browser_extension",
+        "shell_profile": "shell_profile_change",
+        "ssh_authorized_keys": "ssh_keys_change",
+        "tor_proxy_process": "tor_proxy_process",
+        "port_scan_like": "port_scan_like",
+        "exfil_suspect": "exfil_suspect",
+        "high_cpu_unknown": "high_cpu_unknown",
+        "app_unsigned": "unsigned_app",
+    }
+    if kind in kind_medium and kind_medium[kind] not in signals:
+        signals.append(kind_medium[kind])
+    # Likewise, an unsigned-network medium already covers the
+    # network observation; do not stack unknown_outbound on it.
+    unsigned_net = bool(set(signals) & {"unsigned_dev_network",
+                                        "unsigned_downloads_network"})
+    if not has_hard and not unsigned_net and not protected:
+        if kind == "listening" \
+                and name not in SEC_KNOWN_NETWORK_NAMES:
+            if "new_listening_port" not in signals:
+                signals.append("new_listening_port")
+        if kind == "outbound" \
+                and name not in SEC_KNOWN_NETWORK_NAMES:
+            if "unknown_outbound" not in signals:
+                signals.append("unknown_outbound")
+
+    tier = _sec_tier_from_signals(signals)
+    # Known-noise suppression: record silently, never alert. Browser
+    # credential access, protected processes, and pattern strings in
+    # protected/dev process args.
+    suppressed = False
+    if kind == "credential_access" and (
+            _sec_is_known_browser(item.get("name")) or protected
+            or name in SEC_KNOWN_NETWORK_NAMES):
+        suppressed = True
+    elif kind in ("process", "outbound", "listening") and (
+            protected or (pattern_hits and pattern_exempt)):
+        suppressed = not signals
+    return {"tier": tier["tier"], "action": tier["action"],
+            "signals": signals,
+            "hard_signals": tier["hard_signals"],
+            "medium_signals": tier["medium_signals"],
+            "reason": reasons[0] if reasons else None,
+            "reasons": reasons,
+            "suppressed": suppressed,
+            "pattern_exempt": bool(pattern_hits and pattern_exempt)}
+
+
+def sec_hard_signal(item: Dict[str, Any],
+                    home: str = HOME) -> Optional[str]:
+    """Primary hard-signal reason, else None (medium/low included).
+    Protected/dev identity is checked before bad patterns; a bare
+    shell running 'curl|sh' in its args is still flagged."""
+    conf = sec_confidence(item, home)
+    if conf["hard_signals"]:
+        for reason in conf["reasons"]:
+            if SEC_REASON_SIGNALS.get(reason) in conf["hard_signals"] \
+                    or reason in ("persistence_from_risky_location",
+                                  "quarantined_persistence"):
+                return reason
     return None
 
 
@@ -2573,18 +2838,31 @@ def _collect_security_snapshot_base(home: str = HOME,
             items.extend(_sec_parse_lsof(out))
     except Exception:
         pass
-    # Enrich network/process items with executable path + args (ps)
+    # Enrich network/process items with executable path + args (ps).
+    # lstart is captured so a later kill can re-validate PID identity
+    # (exe + start) against PID reuse; parse is tolerant of ps
+    # variants without lstart.
     try:
-        rc, out = run(["ps", "-axo", "pid=,command="], timeout=8.0)
-        procs = {}
+        rc, out = run(["ps", "-axo", "pid=,lstart=,command="],
+                      timeout=8.0)
+        procs, starts = {}, {}
         if rc == 0:
             for ln in out.splitlines():
                 ln = ln.strip()
                 if not ln:
                     continue
-                pid_s, _, cmd = ln.partition(" ")
+                pid_s, _, rest = ln.partition(" ")
+                rest = rest.strip()
+                toks = rest.split(None, 5)
+                start = None
+                if len(toks) == 6 and ":" in toks[3] \
+                        and toks[4].isdigit() and len(toks[4]) == 4:
+                    start = " ".join(toks[:5])
+                    rest = toks[5]
                 try:
-                    procs[int(pid_s)] = cmd.strip()
+                    procs[int(pid_s)] = rest
+                    if start:
+                        starts[int(pid_s)] = start
                 except ValueError:
                     continue
         for it in items:
@@ -2595,22 +2873,29 @@ def _collect_security_snapshot_base(home: str = HOME,
                 if first.startswith("/"):
                     it["program"] = first
                     it["path"] = first
+            if it.get("pid") in starts:
+                it["pid_start"] = starts[it["pid"]]
         # Standalone bad-pattern / tmp processes even without network
         for pid, cmd in procs.items():
             first = cmd.split()[0] if cmd.split() else ""
             probe = {"kind": "process", "name": os.path.basename(first),
                      "pid": pid, "program": first, "path": first,
                      "args": cmd}
+            if pid in starts:
+                probe["pid_start"] = starts[pid]
             if sec_hard_signal(probe, home) and \
                     not any(i.get("pid") == pid for i in items):
                 items.append(probe)
     except Exception:
         pass
-    # Signature + quarantine only for risky-location candidates (cheap)
+    # Signature + quarantine only for risky/dev-location candidates
+    # (cheap); dev locations included so unsigned dev binaries with
+    # network activity can be downgraded to medium, not missed.
     for it in items:
         prog = _sec_path(it.get("program") or it.get("path"))
-        if prog and (_sec_is_tmp(prog) or _sec_is_hidden(prog, home)
-                     or _sec_is_downloads(prog, home)):
+        if prog and (_sec_is_tmp(prog, home) or _sec_is_hidden(prog, home)
+                     or _sec_is_downloads(prog, home)
+                     or _sec_is_dev_tool_path(prog, home)):
             try:
                 rc, out = run(["codesign", "-dv", prog], timeout=5.0)
                 it["signed"] = (rc == 0)
@@ -2664,6 +2949,134 @@ def _default_kill(pid: int, sig: int) -> bool:
         return False
 
 
+def _sec_default_pid_probe(pid: int,
+                           runner: Optional[Callable] = None
+                           ) -> Optional[Dict[str, Any]]:
+    """Live identity of a PID: {exe, name, start} via ps, or None if
+    the process is gone / ps is unavailable (unknown => never kill)."""
+    run = runner or _sec_run
+    try:
+        rc, out = run(["ps", "-p", str(int(pid)),
+                       "-o", "lstart=", "-o", "comm="], timeout=5.0)
+    except Exception:
+        return None
+    lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+    if rc != 0 or not lines:
+        return None
+    line = lines[0]
+    # lstart is a fixed 24-char field ("Wed Dec 18 20:30:55 2026").
+    start, comm = line[:24].strip(), line[24:].strip()
+    if not comm:
+        return {"exe": line, "name": os.path.basename(line),
+                "start": None}
+    return {"exe": comm, "name": os.path.basename(comm),
+            "start": start or None}
+
+
+def _sec_validate_pid_identity(item: Dict[str, Any], pid: int,
+                               probe_fn: Optional[Callable] = None
+                               ) -> Dict[str, Any]:
+    """Re-validate that pid still is the flagged process before any
+    signal is sent (PID-reuse guard). Fail-closed: mismatch OR
+    unknown identity => do not kill. Compares exe (basename-tolerant,
+    ps comm may be a bare name) and start time when the snapshot
+    recorded one."""
+    probe = probe_fn or _sec_default_pid_probe
+    try:
+        live = probe(int(pid))
+    except Exception:
+        live = None
+    if isinstance(live, str):
+        live = {"exe": live}
+    if not live or not isinstance(live, dict):
+        return {"ok": False, "reason": "pid_identity_unknown"}
+    live_exe = _sec_path(live.get("exe") or live.get("program")
+                         or live.get("path") or live.get("comm"))
+    live_name = _norm_app(live.get("name")
+                          or os.path.basename(live_exe))
+    live_start = live.get("start") or live.get("start_time") \
+        or live.get("lstart")
+    expected_exe = _sec_path(item.get("program"))
+    if not expected_exe and str(item.get("kind") or "") \
+            != "credential_access":
+        expected_exe = _sec_path(item.get("path"))
+    expected_name = _norm_app(item.get("name")
+                              or os.path.basename(expected_exe))
+    expected_start = item.get("pid_start") or item.get("start_time") \
+        or item.get("lstart")
+    if expected_start:
+        if not live_start:
+            return {"ok": False, "reason": "pid_identity_unknown"}
+        if " ".join(str(live_start).split()) != \
+                " ".join(str(expected_start).split()):
+            return {"ok": False, "reason": "pid_start_mismatch"}
+    if expected_exe:
+        if not live_exe:
+            return {"ok": False, "reason": "pid_identity_unknown"}
+        if live_exe != expected_exe and _norm_app(
+                os.path.basename(live_exe)) != _norm_app(
+                os.path.basename(expected_exe)):
+            return {"ok": False, "reason": "pid_exe_mismatch"}
+        return {"ok": True, "reason": "exe_match", "live": live}
+    if expected_name:
+        if not live_name:
+            return {"ok": False, "reason": "pid_identity_unknown"}
+        if live_name != expected_name:
+            return {"ok": False, "reason": "pid_name_mismatch"}
+        return {"ok": True, "reason": "name_match", "live": live}
+    return {"ok": False, "reason": "pid_identity_unknown"}
+
+
+def _sec_is_credential_file(path: str) -> bool:
+    return os.path.basename(path or "").lower() \
+        in SEC_CREDENTIAL_FILE_BASENAMES
+
+
+def _sec_quarantine_targets(item: Dict[str, Any],
+                            home: str = HOME) -> List[str]:
+    """Files a verified item may quarantine. Credential-access items
+    target ONLY the process/program -- the credential file at
+    item['path'] is never a target (nor is any credential store,
+    for any kind)."""
+    kind = str(item.get("kind") or "")
+    if kind == "credential_access":
+        candidates = [_sec_path(item.get("program"))]
+    else:
+        candidates = [_sec_path(item.get("path")),
+                      _sec_path(item.get("program"))]
+    targets = []
+    for target in dict.fromkeys(candidates):
+        if not target or _sec_is_credential_file(target):
+            continue
+        if os.path.exists(target) and not os.path.islink(target) \
+                and not _sec_is_apple_system(target) \
+                and not _sec_is_user_app(target, home):
+            targets.append(target)
+    return targets
+
+
+def _sec_open_by_other(path: str, pid: Optional[int],
+                       runner: Optional[Callable] = None
+                       ) -> Optional[bool]:
+    """True if a process OTHER than the flagged pid holds the file
+    open; None if lsof is unavailable. The flagged process holding
+    its own executable must not deadlock the gate that now runs
+    before the kill."""
+    run = runner or _sec_run
+    try:
+        rc, out = run(["lsof", "-nP", "--", path], timeout=5.0)
+    except Exception:
+        return None
+    if rc not in (0, 1):
+        return None
+    for ln in (out or "").splitlines()[1:]:
+        parts = ln.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            if pid is None or int(parts[1]) != int(pid):
+                return True
+    return False
+
+
 def security_guard_cycle(now: Optional[float] = None,
                          cfg: Optional[Dict] = None,
                          snapshot: Optional[List[Dict[str, Any]]] = None,
@@ -2673,15 +3086,25 @@ def security_guard_cycle(now: Optional[float] = None,
                          undo_dir: str = UNDO_DIR,
                          kill_fn: Optional[Callable] = None,
                          alive_fn: Optional[Callable] = None,
-                         home: str = HOME) -> Dict[str, Any]:
+                         home: str = HOME,
+                         pid_probe_fn: Optional[Callable] = None
+                         ) -> Dict[str, Any]:
     """Baseline+diff security watch. First run: baseline only, removes
-    NOTHING. Hard-signal items quarantined (Trash+undo) in full mode,
-    max 5/cycle. Protected/Apple/user apps never touched."""
+    NOTHING. Per-item confidence is enforced here, before any action:
+    only verified items (see sec_confidence) may be killed/quarantined
+    (Trash+undo, max 5/cycle, full mode); high = notify + pending
+    approval record, no kill, no quarantine; medium = notify; low =
+    record. Kill only after the cross-check gate passes for every
+    quarantine target and PID identity re-validates.
+    Protected/Apple/user apps never touched."""
     import signal as _signal
     now = time.time() if now is None else now
     mode = security_guard_mode(cfg)
     if mode == "off":
-        return {"ran": False, "reason": "disabled_by_config", "actions": []}
+        return {"ran": False, "reason": "disabled_by_config",
+                "actions": [], "alerts": [], "quarantined": [],
+                "approvals": [], "pending_approvals": [],
+                "records": [], "tiers": []}
     baseline = _load_state(baseline_path)
     heavy = (not baseline.get("created_epoch")
              or now - float(baseline.get("last_heavy_epoch") or 0)
@@ -2692,95 +3115,233 @@ def security_guard_cycle(now: Optional[float] = None,
         _save_state(baseline_path, {
             "created_epoch": int(now), "last_heavy_epoch": int(now),
             "items": sorted({_sec_item_key(i) for i in items}),
-            "alerted": {}})
+            "alerted": {}, "pending_approvals": []})
         return {"ran": True, "baseline_created": True,
                 "items": len(items), "alerts": [], "quarantined": [],
+                "approvals": [], "pending_approvals": [],
+                "records": [], "tiers": [],
                 "actions": ["sec_baseline:{}".format(len(items))]}
     known = set(baseline.get("items") or [])
     alerted = dict(baseline.get("alerted") or {})
+    pending: Dict[str, Dict[str, Any]] = {}
+    for entry in baseline.get("pending_approvals") or []:
+        if isinstance(entry, dict) and entry.get("key"):
+            pending[str(entry["key"])] = entry
     alerts, quarantined, actions, moved = [], [], [], []
+    approvals, records, tiers = [], [], []
+    snapshot_keys = set()
     kill = kill_fn or _default_kill
+
+    def record_approval(key, it, name, conf, why):
+        entry = pending.get(key) or {
+            "key": key, "first_seen_epoch": int(now)}
+        entry.update({
+            "name": name, "kind": it.get("kind"),
+            "reason": conf["reason"], "reasons": conf["reasons"],
+            "signals": conf["signals"], "tier": conf["tier"],
+            "path": _sec_path(it.get("path")),
+            "program": _sec_path(it.get("program")),
+            "pid": it.get("pid"), "why": why,
+            "last_seen_epoch": int(now),
+            "action": "approval"})
+        is_new = key not in pending
+        pending[key] = entry
+        if is_new:
+            approvals.append(entry)
+        return entry, is_new
+
     for it in items:
         key = _sec_item_key(it)
+        snapshot_keys.add(key)
         if key in known:
             continue
         name = _clean_name(it.get("name") or
                            os.path.basename(_sec_path(it.get("path"))))
-        reason = sec_hard_signal(it, home)
+        conf = sec_confidence(it, home)
+        reason, tier = conf["reason"], conf["tier"]
+        tiers.append({"name": name, "kind": it.get("kind"),
+                      "reason": reason, "reasons": conf["reasons"],
+                      "tier": tier, "action": conf["action"],
+                      "signals": conf["signals"],
+                      "hard_signals": conf["hard_signals"],
+                      "medium_signals": conf["medium_signals"]})
+        if conf["suppressed"]:
+            # Known noise (browser credential access, protected/dev
+            # process): record + baseline, never alert/kill/remove.
+            records.append({"name": name, "kind": it.get("kind"),
+                            "reason": "known_noise", "tier": tier,
+                            "path": _sec_path(it.get("path"))})
+            known.add(key)
+            pending.pop(key, None)
+            continue
         # Unknown network activity by non-known app = alert-worthy
         net_unknown = it.get("kind") in ("listening", "outbound") and \
             _norm_app(it.get("name")) not in SEC_KNOWN_NETWORK_NAMES and \
             not sec_is_protected(it, home)
-        if reason and mode == "full" and \
+        if tier == "verified" and mode == "full" and \
                 len(quarantined) < SEC_MAX_QUARANTINE_PER_CYCLE:
-            terminated = False
             pid = it.get("pid")
+            targets = _sec_quarantine_targets(it, home)
+            # 1. Cross-check gate FIRST, for every quarantine target.
+            gate_results = []
+            for target in targets:
+                gate = crosscheck_removal(
+                    target, now=now, home=home, scope="security",
+                    security_verified=True,
+                    security_kind=str(it.get("kind") or ""),
+                    open_fn=(lambda p, _pid=pid:
+                             _sec_open_by_other(p, _pid)))
+                gate_results.append((target, gate))
+                if not gate["ok"]:
+                    moved.append({"from": target, "to": None,
+                                  "reason": reason, "name": name,
+                                  "tier": tier,
+                                  "signals": conf["signals"],
+                                  "crosscheck_skip":
+                                      gate["skip_reason"],
+                                  "checks": gate["checks"]})
+            blocked = [t for t, g in gate_results if not g["ok"]]
+            passed = [(t, g) for t, g in gate_results if g["ok"]]
+            # 2. Kill only after the gate passes for all targets
+            #    (or there is no file target), and only after PID
+            #    identity re-validation. Mismatch/unknown: no kill.
+            terminated = False
+            kill_blocked = None
             if pid:
-                terminated = bool(kill(int(pid), _signal.SIGTERM))
-                alive = alive_fn(int(pid)) if alive_fn else False
-                if terminated and alive:
-                    kill(int(pid), _signal.SIGKILL)
-            for target in dict.fromkeys(
-                    [_sec_path(it.get("path")),
-                     _sec_path(it.get("program"))]):
-                if target and os.path.exists(target) \
-                        and not os.path.islink(target) \
-                        and not _sec_is_apple_system(target) \
-                        and not _sec_is_user_app(target, home):
-                    gate = crosscheck_removal(
-                        target, now=now, home=home, scope="security")
-                    if not gate["ok"]:
-                        moved.append({"from": target, "to": None,
-                                      "reason": reason, "name": name,
-                                      "crosscheck_skip":
-                                          gate["skip_reason"],
-                                      "checks": gate["checks"]})
-                        continue
-                    try:
-                        dest = _trash_move(
-                            target, trash_dir or os.path.join(HOME, ".Trash"))
-                        post = crosscheck_postcheck(dest, target)
-                        moved.append({"from": target, "to": dest,
-                                      "reason": reason, "name": name,
-                                      "crosscheck": gate["checks"],
-                                      "postcheck": post})
-                    except OSError:
-                        pass
-            quarantined.append({"name": name, "reason": reason,
-                                "path": _sec_path(it.get("path")),
-                                "terminated": terminated})
+                if blocked:
+                    kill_blocked = "crosscheck_blocked"
+                else:
+                    ident = _sec_validate_pid_identity(
+                        it, int(pid), pid_probe_fn)
+                    if not ident["ok"]:
+                        kill_blocked = ident["reason"]
+                    else:
+                        terminated = bool(
+                            kill(int(pid), _signal.SIGTERM))
+                        alive = alive_fn(int(pid)) if alive_fn \
+                            else False
+                        if terminated and alive:
+                            ident2 = _sec_validate_pid_identity(
+                                it, int(pid), pid_probe_fn)
+                            if ident2["ok"]:
+                                kill(int(pid), _signal.SIGKILL)
+                            else:
+                                kill_blocked = ident2["reason"]
+            # 3. Only now move gate-passed targets to Trash+undo.
+            moved_any = False
+            for target, gate in passed:
+                try:
+                    dest = _trash_move(
+                        target,
+                        trash_dir or os.path.join(HOME, ".Trash"))
+                    post = crosscheck_postcheck(dest, target)
+                    moved.append({"from": target, "to": dest,
+                                  "reason": reason, "name": name,
+                                  "tier": tier,
+                                  "signals": conf["signals"],
+                                  "crosscheck": gate["checks"],
+                                  "postcheck": post})
+                    moved_any = True
+                except OSError:
+                    pass
+            quarantined.append({
+                "name": name, "reason": reason,
+                "reasons": conf["reasons"], "tier": tier,
+                "signals": conf["signals"],
+                "path": _sec_path(it.get("path")),
+                "program": _sec_path(it.get("program")),
+                "terminated": terminated,
+                "kill_blocked": kill_blocked,
+                "gate_blocked": blocked,
+                "blocked": bool(blocked) and not moved_any})
             actions.append("sec_quarantine:{}:{}".format(name, reason))
+            if blocked or kill_blocked:
+                # Verified but not fully remediated: user approval
+                # record, re-checked next cycle (not baselined).
+                _, is_new_approval = record_approval(
+                    key, it, name, conf, "verified_gate_blocked")
+                if is_new_approval:
+                    actions.append("sec_approval:{}:{}".format(
+                        name, reason))
+            else:
+                pending.pop(key, None)
             if notify_fn:
-                notify_fn("Orbit Security",
-                          "Bahut suspicious cheez remove ki: {} ({}) "
-                          "path={} reason={}. Trash me hai, undo ho "
-                          "sakta hai.".format(
-                              name, it.get("kind"),
-                              _sec_path(it.get("path")) or
-                              _sec_path(it.get("program")), reason))
+                if moved_any or terminated:
+                    notify_fn(
+                        "Orbit Security",
+                        "Bahut suspicious cheez remove ki: {} ({}) "
+                        "path={} reason={} tier=verified. Trash me "
+                        "hai, undo ho sakta hai.".format(
+                            name, it.get("kind"),
+                            _sec_path(it.get("path")) or
+                            _sec_path(it.get("program")), reason))
+                elif now - float(alerted.get(key) or 0) \
+                        >= SEC_ALERT_COOLDOWN_SEC:
+                    # Fully blocked items persist across cycles;
+                    # notify on the alert cooldown, not every cycle.
+                    alerted[key] = int(now)
+                    notify_fn(
+                        "Orbit Security",
+                        "Verified suspicious cheez mili lekin safety "
+                        "gate ne remove/kill rok diya: {} ({}) "
+                        "reason={} gate_blocked={} kill_blocked={}. "
+                        "Approval pending hai.".format(
+                            name, it.get("kind"), reason,
+                            blocked, kill_blocked))
             continue  # not added to baseline: re-check until gone
-        # Alert path: any new/changed category item alerts, except
-        # known-app network activity (baseline noise).
-        if reason or net_unknown or it.get("kind") not in (
-                "listening", "outbound"):
+        # ---- Not quarantined: high/verified-deferred approval,
+        # medium notify, low record. No kill, no removal here.
+        deferred = tier == "high" or (
+            tier == "verified" and mode == "full")
+        if deferred:
+            why = "single_hard_signal" if tier == "high" \
+                else "quarantine_cap_reached"
+            _, is_new_approval = record_approval(
+                key, it, name, conf, why)
+            if is_new_approval:
+                actions.append("sec_approval:{}:{}".format(
+                    name, reason))
+        if reason or net_unknown or tier in ("medium", "high",
+                                             "verified") or \
+                it.get("kind") not in ("listening", "outbound"):
             last = float(alerted.get(key) or 0)
             if now - last >= SEC_ALERT_COOLDOWN_SEC:
                 alerted[key] = int(now)
-                alerts.append({"name": name, "kind": it.get("kind"),
-                               "reason": reason or "new_item",
-                               "path": _sec_path(it.get("path"))})
+                alert = {"name": name, "kind": it.get("kind"),
+                         "reason": reason or "new_item",
+                         "reasons": conf["reasons"], "tier": tier,
+                         "signals": conf["signals"],
+                         "path": _sec_path(it.get("path"))}
+                alerts.append(alert)
+                if tier == "low":
+                    records.append(alert)
                 actions.append("sec_alert:{}:{}".format(
                     it.get("kind"), name))
-                if notify_fn:
-                    notify_fn("Orbit Security",
-                              "Suspicious/new cheez mili jo tumne shayad "
-                              "nahi dali: {} ({}) path={}{}.".format(
-                                  name, it.get("kind"),
-                                  _sec_path(it.get("path")) or
-                                  _sec_path(it.get("program")),
-                                  " reason=" + reason if reason else ""))
-        if not reason:
+                # Low = record only; medium/high/verified notify.
+                if notify_fn and tier != "low":
+                    notify_fn(
+                        "Orbit Security",
+                        "Suspicious/new cheez mili jo tumne shayad "
+                        "nahi dali: {} ({}) path={}{} tier={}{}.".format(
+                            name, it.get("kind"),
+                            _sec_path(it.get("path")) or
+                            _sec_path(it.get("program")),
+                            " reason=" + reason if reason else "",
+                            tier,
+                            " Approval pending hai, kuch remove/kill "
+                            "nahi kiya." if tier in ("high", "verified")
+                            else ""))
+        if tier in ("low", "medium"):
             known.add(key)
+            pending.pop(key, None)
+        # high / verified-deferred: not baselined, re-check until
+        # a second signal verifies it or it disappears.
+    # Prune approvals for items no longer present; cap the record.
+    pending = {k: v for k, v in pending.items()
+               if k in snapshot_keys}
+    pending_list = sorted(
+        pending.values(),
+        key=lambda e: int(e.get("first_seen_epoch") or 0))[-100:]
     undo_path = None
     if moved:
         try:
@@ -2796,11 +3357,15 @@ def security_guard_cycle(now: Optional[float] = None,
             undo_path = None
     baseline["items"] = sorted(known)
     baseline["alerted"] = alerted
+    baseline["pending_approvals"] = pending_list
     if heavy:
         baseline["last_heavy_epoch"] = int(now)
     _save_state(baseline_path, baseline)
     return {"ran": True, "baseline_created": False, "items": len(items),
             "alerts": alerts, "quarantined": quarantined,
+            "approvals": approvals,
+            "pending_approvals": pending_list,
+            "records": records, "tiers": tiers,
             "moved": moved, "undo_manifest": undo_path,
             "actions": actions}
 
@@ -2809,7 +3374,8 @@ def security_guard_cycle(now: Optional[float] = None,
 # Comprehensive scan (2026-12-18, Aryan: "har ek type ki cheez scan karo").
 # Light diff every 5-min cycle; heavy scan (apps signing/hash, user-file
 # walk, browser extensions) weekly + first baseline. Baseline+diff,
-# notify new/unknown, quarantine ONLY hard signals (see sec_hard_signal).
+# notify new/unknown, quarantine ONLY verified-confidence items
+# (see sec_confidence); single hard signal = approval-only.
 SEC_HEAVY_INTERVAL_SEC = 7 * 86400
 SEC_SCRIPT_EXTS = {".sh", ".py", ".js", ".command", ".workflow", ".scpt",
                    ".app", ".dmg", ".pkg", ".zip", ".zsh", ".bash", ".rb",
@@ -2939,19 +3505,36 @@ def collect_security_snapshot(home: str = HOME,
         if rc == 0:
             for ln in out.splitlines()[1:]:
                 if any(m in ln for m in SEC_CREDENTIAL_MARKERS):
-                    parts = ln.split()
+                    # NAME is the 9th lsof field and may contain
+                    # spaces ("Login Data"); keep it whole.
+                    parts = ln.split(None, 8)
                     if len(parts) >= 2:
                         cmd = parts[0]
-                        if _norm_app(cmd) in ("safari", "google chrome",
-                                              "chrome", "firefox",
-                                              "webkit", "com.apple"):
+                        # Browsers opening their own credential
+                        # stores are known noise, never a signal.
+                        if _sec_is_known_browser(cmd):
                             continue
                         add({"kind": "credential_access", "name": cmd,
                              "pid": int(parts[1]) if parts[1].isdigit()
                              else None,
-                             "path": parts[-1], "program": ""})
+                             # path = credential file (evidence
+                             # only, NEVER a quarantine target);
+                             # program filled in below.
+                             "path": parts[8].strip()
+                             if len(parts) > 8 else parts[-1],
+                             "program": ""})
     except Exception:
         pass
+    # Credential-access items: resolve the process/program so a
+    # verified item targets the program, never the credential file.
+    for it in items:
+        if it.get("kind") == "credential_access" and it.get("pid") \
+                and not it.get("program"):
+            live = _sec_default_pid_probe(it["pid"], runner=run)
+            if live and str(live.get("exe") or "").startswith("/"):
+                it["program"] = live["exe"]
+                if live.get("start"):
+                    it["pid_start"] = live["start"]
     # port-scan-like: many distinct outbound remotes from one pid
     by_pid: Dict[Any, set] = {}
     for it in items:
@@ -3145,9 +3728,17 @@ def crosscheck_removal(path: str, expected_size=None, expected_hash=None,
                        scheduled_paths=(), now: Optional[float] = None,
                        home: str = HOME, scope: str = "dup",
                        hash_fn: Optional[Callable] = None,
-                       open_fn: Optional[Callable] = None
+                       open_fn: Optional[Callable] = None,
+                       security_verified: bool = False,
+                       security_kind: str = ""
                        ) -> Dict[str, Any]:
-    """All checks must pass. Returns audit record either way."""
+    """All checks must pass. Returns audit record either way.
+
+    Security scope (v2.5): removal requires a verified-confidence
+    item, and protects ~/Library, project dirs, hidden parents,
+    credential stores and protected names. Sole Library exception:
+    the persistence plist itself in ~/Library/LaunchAgents (or
+    /Library/LaunchAgents|LaunchDaemons) for a verified item."""
     now = time.time() if now is None else now
     hash_fn = hash_fn or _sha256_file
     checks: Dict[str, Any] = {}
@@ -3161,8 +3752,32 @@ def crosscheck_removal(path: str, expected_size=None, expected_hash=None,
         if hit:
             return fail("protected:" + hit)
     elif scope == "security":
+        if not security_verified:
+            return fail("protected:unverified_security_removal")
+        if _sec_is_credential_file(path):
+            return fail("protected:credential_file")
+        if _norm_app(os.path.basename(path)) in SEC_PROTECTED_NAMES:
+            return fail("protected:protected_name")
         if _sec_is_apple_system(path) or _sec_is_user_app(path, home):
             return fail("protected:apple_or_user_app")
+        apath = os.path.abspath(path)
+        parent = os.path.dirname(apath)
+        launch_plist = apath.endswith(".plist") and parent in (
+            os.path.join(home, "Library", "LaunchAgents"),
+            "/Library/LaunchAgents", "/Library/LaunchDaemons") \
+            and security_kind in ("launch_agent", "launch_daemon")
+        if not launch_plist:
+            # Library / project / hidden-parent / app-bundle / system
+            hit = _protected_parent_hit(path, home)
+            if hit:
+                return fail("protected:" + hit)
+            rel_parts = _sec_rel_parts(apath, home)
+            if rel_parts and rel_parts[0].startswith("."):
+                return fail("protected:hidden_path")
+            if os.path.isdir(apath) and _is_project_dir(apath):
+                return fail("protected:project_dir")
+        checks["security_verified"] = True
+        checks["launch_plist_exception"] = bool(launch_plist)
     checks["protected"] = True
     # 1. Identity cross-check
     if os.path.islink(path) or not os.path.exists(path):

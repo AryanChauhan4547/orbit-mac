@@ -99,6 +99,60 @@ def _is_watcher_alive(pid: int) -> bool:
     return rc == 0 and "colima-autostop-watcher" in (out or "")
 
 
+# v2.5 cross-check gate coverage for dev_env destructive sites.
+# The unlink sites here are own-artifact exempt: Orbit/docker-wrapper
+# pid/stamp/.cmd lockfiles under the run dir. The removal gate would
+# always block them (fresh mtime, pid/lock identity is the point), so
+# identity is verified instead: exact expected path, regular
+# non-symlink file, owned by this uid, recorded pid dead or lstart
+# mismatched (.cmd), then unlink + postcheck-gone. The watcher
+# SIGTERM is identity-re-validated immediately before signaling;
+# any mismatch is notify-only.
+
+
+def _unlink_own_artifact(path: str, allowed_exact: Tuple[str, ...] = (), allowed_dir: str = "", suffix: str = "") -> bool:
+    """Unlink an Orbit-owned pid/stamp/.cmd artifact after identity
+    checks (see above). Returns True only if removed + postcheck ok."""
+    ap = os.path.abspath(path)
+    if allowed_exact and ap not in {os.path.abspath(x) for x in allowed_exact}:
+        return False
+    if allowed_dir and os.path.dirname(ap) != os.path.abspath(allowed_dir):
+        return False
+    if suffix and not ap.endswith(suffix):
+        return False
+    try:
+        st = os.lstat(ap)
+    except OSError:
+        return False
+    import stat as _stat
+
+    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        return False
+    try:
+        os.unlink(ap)
+    except OSError:
+        return False
+    return not os.path.lexists(ap)  # postcheck
+
+
+def _gate_kill_watcher(pid: int) -> Tuple[bool, Optional[str]]:
+    """Identity re-validation before SIGTERM to the colima-autostop
+    watcher: pid sane/not self, fresh ps command still identifies the
+    watcher (checked twice), no protected process names."""
+    if pid <= 1 or pid == os.getpid() or pid == os.getppid():
+        return False, "protected_pid"
+    for _ in range(2):
+        if not _is_watcher_alive(pid):
+            return False, "identity_not_watcher"
+        rc, out, _ = run_cmd(["ps", "-p", str(pid), "-o", "command="], timeout=2.0)
+        cmd = (out or "").strip()
+        if rc != 0 or "colima-autostop-watcher" not in cmd:
+            return False, "identity_not_watcher"
+        if any(x in cmd for x in ("Postgres.app", "Antigravity", "Cursor", "Safari.app")):
+            return False, "protected_process"
+    return True, None
+
+
 def has_active_docker_cmds(cleanup_dead: bool = False) -> Dict[str, Any]:
     """Check RUN_DIR/colima-active-cmds/*.cmd verifying PID + lstart to stop build races."""
     active: List[Dict[str, Any]] = []
@@ -124,10 +178,9 @@ def has_active_docker_cmds(cleanup_dead: bool = False) -> Dict[str, Any]:
         except (OSError, ValueError):
             dead_files.append(entry.path)
             if cleanup_dead:
-                try:
-                    os.unlink(entry.path)
-                except OSError:
-                    pass
+                # own-artifact exempt (see _unlink_own_artifact):
+                # unreadable/malformed .cmd lockfile in run dir
+                _unlink_own_artifact(entry.path, allowed_dir=COLIMA_ACTIVE_DIR, suffix=".cmd")
             continue
 
         alive = False
@@ -152,10 +205,9 @@ def has_active_docker_cmds(cleanup_dead: bool = False) -> Dict[str, Any]:
         else:
             dead_files.append(entry.path)
             if cleanup_dead:
-                try:
-                    os.unlink(entry.path)
-                except OSError:
-                    pass
+                # own-artifact exempt: recorded pid dead or lstart
+                # mismatch verified above (identity check)
+                _unlink_own_artifact(entry.path, allowed_dir=COLIMA_ACTIVE_DIR, suffix=".cmd")
 
     return {
         "active_count": len(active),
@@ -303,18 +355,23 @@ def perform_colima_idle_check(
                     cleaned = False
                     wp = read_epoch(COLIMA_PID)
                     if _is_watcher_alive(wp):
-                        try:
-                            os.kill(wp, signal.SIGTERM)
-                            cleaned = True
-                        except OSError:
-                            pass
-                    for p in (COLIMA_PID, COLIMA_STAMP):
-                        if os.path.lexists(p):
+                        ok, reason = _gate_kill_watcher(wp)
+                        if ok:
                             try:
-                                os.unlink(p)
+                                os.kill(wp, signal.SIGTERM)
                                 cleaned = True
                             except OSError:
                                 pass
+                        else:
+                            messages.append(
+                                f"Notify-only (cross-check gate: {reason}): watcher PID {wp} not signaled"
+                            )
+                    for p in (COLIMA_PID, COLIMA_STAMP):
+                        # own-artifact exempt pid/stamp lockfiles
+                        if os.path.lexists(p) and _unlink_own_artifact(
+                            p, allowed_exact=(COLIMA_PID, COLIMA_STAMP)
+                        ):
+                            cleaned = True
                     cmd_res = has_active_docker_cmds(cleanup_dead=True)
                     if cmd_res["dead_files"]:
                         cleaned = True
@@ -375,16 +432,22 @@ def perform_colima_idle_check(
                             if rc_after != 0:
                                 wp = read_epoch(COLIMA_PID)
                                 if _is_watcher_alive(wp):
-                                    try:
-                                        os.kill(wp, signal.SIGTERM)
-                                    except OSError:
-                                        pass
+                                    ok, reason = _gate_kill_watcher(wp)
+                                    if ok:
+                                        try:
+                                            os.kill(wp, signal.SIGTERM)
+                                        except OSError:
+                                            pass
+                                    else:
+                                        messages.append(
+                                            f"Notify-only (cross-check gate: {reason}): watcher PID {wp} not signaled"
+                                        )
                                 for p in (COLIMA_PID, COLIMA_STAMP):
-                                    try:
-                                        if os.path.lexists(p):
-                                            os.unlink(p)
-                                    except OSError:
-                                        pass
+                                    # own-artifact exempt pid/stamp lockfiles
+                                    if os.path.lexists(p):
+                                        _unlink_own_artifact(
+                                            p, allowed_exact=(COLIMA_PID, COLIMA_STAMP)
+                                        )
                                 colima["running"] = False
                                 colima["watcher_pid"] = None
                                 actions.append("stopped_idle_colima")

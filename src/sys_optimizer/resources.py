@@ -621,6 +621,45 @@ def find_orphan_candidates(
     return matches
 
 
+def _revalidate_orphan_identity(cand: Dict[str, Any], min_etime: int) -> Tuple[bool, Optional[str]]:
+    """Identity re-validation immediately before SIGTERM: a fresh ps
+    lookup must still show the same pid as a ppid=1, idle, allowlisted
+    orphan with the exact same command. Any mismatch or unavailable
+    ps -> notify-only, never kill (PID-reuse / race protection).
+    There are no exempt kill sites in this module."""
+    pid = int(cand.get("pid") or 0)
+    if pid <= 1 or pid == os.getpid() or pid == os.getppid():
+        return False, "protected_pid"
+    rc, out, _ = run_cmd(
+        ["ps", "-p", str(pid), "-o", "pid=,ppid=,pcpu=,etime=,command="], timeout=3.0
+    )
+    if rc != 0 or not (out or "").strip():
+        return False, "identity_unavailable"
+    parts = out.strip().split(None, 4)
+    if len(parts) < 5:
+        return False, "identity_unavailable"
+    try:
+        cur_pid, cur_ppid = int(parts[0]), int(parts[1])
+        cur_cpu = float(parts[2])
+        cur_etime = parse_etime_seconds(parts[3])
+    except ValueError:
+        return False, "identity_unavailable"
+    cur_cmd = parts[4].strip()
+    if cur_pid != pid:
+        return False, "identity_pid_mismatch"
+    if cur_ppid != 1:
+        return False, "identity_not_orphan"
+    if cur_cmd != str(cand.get("command") or ""):
+        return False, "identity_command_changed"
+    if _ORPHAN_PROTECTED_RE.search(cur_cmd):
+        return False, "protected_process"
+    if not _ORPHAN_TARGET_RE.search(cur_cmd):
+        return False, "identity_not_allowlisted"
+    if cur_etime < min_etime or cur_cpu >= 1.0:
+        return False, "identity_no_longer_idle"
+    return True, None
+
+
 def perform_orphan_sweep(
     cfg: Dict[str, int],
     processes: Optional[Dict[str, Any]] = None,
@@ -631,6 +670,7 @@ def perform_orphan_sweep(
     killed = 0
     signaled = 0
     messages: List[str] = []
+    skipped: List[Dict[str, Any]] = []
 
     for c in candidates:
         pid = c["pid"]
@@ -638,6 +678,13 @@ def perform_orphan_sweep(
             messages.append(
                 f"[dry-run] Would send SIGTERM to orphan PID {pid} "
                 f"(ppid=1, etime={c['etime_seconds']}s, cpu={c['cpu_pct']:.1f}%): {c['command']}"
+            )
+            continue
+        ok, reason = _revalidate_orphan_identity(c, cfg["ORPHAN_MIN_ETIME"])
+        if not ok:
+            skipped.append({"pid": pid, "reason": reason, "command": c["command"]})
+            messages.append(
+                f"Notify-only (cross-check gate: {reason}): orphan PID {pid} not signaled: {c['command']}"
             )
             continue
         try:
@@ -661,6 +708,7 @@ def perform_orphan_sweep(
         "candidates": candidates,
         "killed": killed,
         "signaled": signaled,
+        "skipped": skipped,
         "actions": actions,
         "messages": messages,
     }

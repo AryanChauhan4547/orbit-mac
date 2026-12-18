@@ -242,6 +242,8 @@ def collect_power_detail(
     ro_conn=None,
     force_live: bool = False,
     cfg: Optional[Dict[str, int]] = None,
+    battery_samples=None,
+    last_seen_epoch: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Assemble full battery health, wattage, thermal state, assertions, and drain attribution."""
     ioreg = collect_ioreg_battery()
@@ -275,4 +277,324 @@ def collect_power_detail(
         "assertions": assertions,
         "top_cpu_drain": top_drain,
         "adaptive_profile": adaptive,
+        "battery_health": battery_health_summary(ioreg, sppower),
+        "charging_recommendation": recommend_charging_profile(
+            on_battery=telemetry.get("power", {}).get("on_battery"),
+            is_charging=ioreg.get("is_charging"),
+            external_connected=ioreg.get("external_connected"),
+            battery_pct=telemetry.get("power", {}).get("battery_pct"),
+            low_power_mode=bool(telemetry.get("power", {}).get("low_power_mode")),
+            thermal_healthy=bool(telemetry.get("sysload", {}).get("thermal_healthy", True)),
+            fully_charged=bool(ioreg.get("fully_charged")),
+        ),
+        "sleep_wake": sleep_wake_status(last_seen_epoch),
+        "drain_anomaly": drain_anomaly_status(battery_samples),
     }
+
+
+# ------------------------------------------------- v2.5: charging / sleep / health
+# All parsers take injectable text/dict input (fixtures in tests, live
+# command output in production). Everything here is recommendation /
+# report only: nothing changes macOS power settings.
+
+def parse_pmset_battery(output: Optional[str]) -> Dict[str, Any]:
+    """Parse ``pmset -g batt`` output.
+
+    Example:
+        Now drawing from 'Battery Power'
+         -InternalBattery-0 (id=1234567)  87%; discharging; 5:12 remaining present: true
+    """
+    res: Dict[str, Any] = {
+        "available": False, "kind": "unavailable", "source": None,
+        "on_battery": None, "battery_pct": None, "state": None,
+        "is_charging": False, "fully_charged": False,
+        "time_remaining_min": None, "present": None,
+    }
+    if not output:
+        return res
+    m = re.search(r"Now drawing from '([^']+)'", output)
+    if m:
+        res["source"] = m.group(1)
+        res["on_battery"] = "battery" in m.group(1).lower()
+    m = re.search(r"-InternalBattery-\d+\s*(?:\(id=\d+\))?\s*(\d+)%;\s*([^;]+);"
+                  r"\s*([^;]*?)\s*present:\s*(true|false)", output)
+    if not m:
+        # Desktop / no battery, or unrecognised format: label honestly.
+        if res["source"] is not None:
+            res["available"] = True
+            res["kind"] = "observed"
+            res["present"] = False
+        return res
+    res.update(available=True, kind="observed", present=(m.group(4) == "true"),
+               battery_pct=int(m.group(1)))
+    state = m.group(2).strip().lower()
+    res["state"] = state
+    res["is_charging"] = state == "charging"
+    res["fully_charged"] = state in ("charged", "finishing charge")
+    t = re.match(r"(\d+):(\d{2})\s+remaining", m.group(3).strip())
+    if t:
+        res["time_remaining_min"] = int(t.group(1)) * 60 + int(t.group(2))
+    # "(no estimate)" / "0:00 remaining" while charged -> stays None/0 as parsed
+    if res["on_battery"] is None:
+        res["on_battery"] = state in ("discharging",)
+    return res
+
+
+def collect_pmset_battery(runner=None) -> Dict[str, Any]:
+    """Live pmset battery state; ``runner`` injectable for tests.
+
+    runner(cmd) -> (rc, out, err) like core.run_cmd, or a plain string.
+    """
+    if runner is not None:
+        out = runner(["pmset", "-g", "batt"])
+        if isinstance(out, tuple):
+            if out[0] != 0:
+                return parse_pmset_battery(None)
+            out = out[1]
+        return parse_pmset_battery(out)
+    rc, out, _ = run_cmd(["pmset", "-g", "batt"], timeout=3.0)
+    return parse_pmset_battery(out if rc == 0 else None)
+
+
+def parse_system_profiler_power(data: Any) -> Dict[str, Any]:
+    """Parse SPPowerDataType as dict (``-json``), JSON text, or plain text.
+
+    Plain-text form (``system_profiler SPPowerDataType``) health block:
+        Health Information:
+          Cycle Count: 123
+          Condition: Normal
+          Maximum Capacity: 91%
+        AC Charger Information:
+          Connected: Yes
+          Wattage (W): 70
+          Charging: Yes
+    """
+    res: Dict[str, Any] = {
+        "available": False, "kind": "unavailable",
+        "health_status": "Unknown", "condition": None,
+        "max_capacity_pct": None, "cycle_count": None,
+        "charger_connected": False, "charger_watts": None,
+        "charging": None,
+    }
+    if data is None:
+        return res
+    if isinstance(data, str):
+        text = data.strip()
+        if text.startswith("{"):
+            try:
+                data = json.loads(text)
+            except ValueError:
+                return res
+        else:
+            def _grab(pattern, cast=str):
+                m = re.search(pattern, text, re.IGNORECASE)
+                return cast(m.group(1)) if m else None
+            cap = _grab(r"Maximum Capacity:\s*(\d+)\s*%", int)
+            cyc = _grab(r"Cycle Count:\s*(\d+)", int)
+            cond = _grab(r"Condition:\s*([A-Za-z ]+)")
+            conn = _grab(r"AC Charger Information:.*?Connected:\s*(Yes|No)")
+            if conn is None:
+                conn = _grab(r"Connected:\s*(Yes|No)")
+            watts = _grab(r"Wattage \(W\):\s*(\d+)", int)
+            chg = _grab(r"Charging:\s*(Yes|No)")
+            if cap is None and cyc is None and cond is None and conn is None:
+                return res
+            res.update(available=True, kind="observed",
+                       max_capacity_pct=cap, cycle_count=cyc,
+                       condition=cond.strip() if cond else None,
+                       health_status=cond.strip() if cond else "Unknown",
+                       charger_connected=(conn or "").lower() == "yes",
+                       charger_watts=watts,
+                       charging=None if chg is None else chg.lower() == "yes")
+            return res
+    if isinstance(data, dict):
+        for item in data.get("SPPowerDataType", []) or []:
+            name = item.get("_name", "")
+            if name == "spbattery_information":
+                hi = item.get("sppower_battery_health_info") or {}
+                res["available"] = True
+                res["kind"] = "observed"
+                res["health_status"] = hi.get("sppower_battery_health", "Unknown")
+                res["condition"] = res["health_status"]
+                cap = str(hi.get("sppower_battery_health_maximum_capacity", "")).rstrip("%")
+                if cap.isdigit():
+                    res["max_capacity_pct"] = int(cap)
+                cc = hi.get("sppower_battery_cycle_count")
+                if isinstance(cc, int):
+                    res["cycle_count"] = cc
+            elif name == "sppower_ac_charger_information":
+                res["charger_connected"] = (
+                    str(item.get("sppower_battery_charger_connected", "FALSE")).upper() == "TRUE")
+                watts = item.get("sppower_ac_charger_watts",
+                                 item.get("sppower_battery_charger_watts"))
+                if watts is not None:
+                    try:
+                        res["charger_watts"] = int(str(watts).strip())
+                    except ValueError:
+                        pass
+                chg = item.get("sppower_battery_charger_charging")
+                if chg is not None:
+                    res["charging"] = str(chg).upper() in ("TRUE", "YES")
+    return res
+
+
+def battery_health_summary(ioreg: Optional[Dict[str, Any]] = None,
+                           sppower: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Effective health with honest source labelling.
+
+    Prefers calibrated system_profiler capacity, falls back to raw
+    ioreg health, else unavailable (never fabricates a percentage).
+    Accepts either collect_sppower() keys or parse_system_profiler_power().
+    """
+    ioreg = ioreg or {}
+    sppower = sppower or {}
+    calibrated = sppower.get("calibrated_max_capacity_pct",
+                             sppower.get("max_capacity_pct"))
+    raw = ioreg.get("raw_health_pct")
+    if calibrated is not None:
+        effective, source = calibrated, "system_profiler_calibrated"
+    elif raw is not None:
+        effective, source = raw, "ioreg_raw"
+    else:
+        effective, source = None, None
+    condition = sppower.get("health_status") or sppower.get("condition")
+    return {
+        "available": effective is not None,
+        "kind": "observed" if effective is not None else "unavailable",
+        "effective_health_pct": effective,
+        "source": source,
+        "calibrated_health_pct": calibrated,
+        "raw_health_pct": raw,
+        "condition": condition if condition and condition != "Unknown" else None,
+        "cycle_count": ioreg.get("cycle_count") or sppower.get("cycle_count"),
+        # Apple service threshold is commonly <80% maximum capacity.
+        "degraded": (effective is not None and effective < 80),
+        "reason": None if effective is not None else
+                  "no battery health data from system_profiler or ioreg",
+    }
+
+
+def recommend_charging_profile(on_battery: Optional[bool] = None,
+                               is_charging: Optional[bool] = None,
+                               external_connected: Optional[bool] = None,
+                               battery_pct: Optional[float] = None,
+                               low_power_mode: bool = False,
+                               thermal_healthy: bool = True,
+                               fully_charged: bool = False) -> Dict[str, Any]:
+    """Charging-state-aware profile recommendation (never applies settings)."""
+    base = {"action": "recommendation_only", "kind": "observed"}
+    if not thermal_healthy:
+        return {**base, "profile": "Thermal-Throttle", "heavy_scans": "defer",
+                "reason": "thermal state unhealthy; defer heavy scans"}
+    if on_battery is None and external_connected is None and is_charging is None:
+        return {**base, "kind": "unavailable", "profile": "Unknown-Conservative",
+                "heavy_scans": "defer",
+                "reason": "charging state unavailable; defer heavy scans"}
+    on_ac = bool(external_connected) or on_battery is False
+    if low_power_mode or (on_battery and battery_pct is not None and battery_pct <= 30):
+        return {**base, "profile": "Battery-Saver", "heavy_scans": "defer",
+                "reason": "low battery or Low Power Mode"}
+    if on_ac and is_charging and not fully_charged:
+        if battery_pct is not None and battery_pct < 80:
+            return {**base, "profile": "AC-Charging", "heavy_scans": "defer",
+                    "reason": "charging below 80%; avoid adding heat/load, "
+                              "run heavy scans once charged"}
+        return {**base, "profile": "AC-Charging", "heavy_scans": "allow",
+                "reason": "on AC and nearly charged"}
+    if on_ac:
+        return {**base, "profile": "AC-Performance", "heavy_scans": "allow",
+                "reason": "on AC power" + (" and fully charged" if fully_charged else "")}
+    return {**base, "profile": "Balanced-Battery", "heavy_scans": "allow",
+            "reason": "on battery above saver threshold"}
+
+
+def sleep_wake_status(last_seen_epoch: Optional[float],
+                      now: Optional[float] = None,
+                      expected_interval_sec: float = 300,
+                      wake_defer_sec: float = 600,
+                      wake_detected_epoch: Optional[float] = None) -> Dict[str, Any]:
+    """Detect a sleep/wake gap from the agent's own run cadence.
+
+    The LaunchAgent runs every ~300s; a gap far beyond that means the
+    Mac slept (or the agent was stopped). Heavy scans are deferred for
+    ``wake_defer_sec`` after wake so Orbit does not pile onto post-wake
+    indexing/Spotlight load. First run / clock skew are labelled, not
+    treated as wake events.
+    """
+    now = float(time.time() if now is None else now)
+    if last_seen_epoch is None:
+        return {"kind": "unavailable", "woke": False, "gap_sec": None,
+                "defer_heavy_scans": False, "defer_until_epoch": None,
+                "reason": "no previous run timestamp (first run)"}
+    gap = now - float(last_seen_epoch)
+    if gap < 0:
+        return {"kind": "anomaly", "woke": False, "gap_sec": gap,
+                "defer_heavy_scans": False, "defer_until_epoch": None,
+                "reason": "clock moved backwards; not treated as wake"}
+    threshold = max(2.0 * expected_interval_sec, expected_interval_sec + 120)
+    woke = gap > threshold
+    if not woke:
+        return {"kind": "observed", "woke": False, "gap_sec": gap,
+                "missed_intervals": 0, "defer_heavy_scans": False,
+                "defer_until_epoch": None, "reason": "normal run cadence"}
+    detected = float(wake_detected_epoch) if wake_detected_epoch else now
+    defer_until = detected + wake_defer_sec
+    defer = now < defer_until
+    return {"kind": "observed", "woke": True, "gap_sec": gap,
+            "missed_intervals": max(0, int(gap // expected_interval_sec) - 1),
+            "defer_heavy_scans": defer,
+            "defer_until_epoch": defer_until if defer else None,
+            "seconds_remaining": max(0.0, defer_until - now) if defer else 0.0,
+            "reason": "run gap %.0fs exceeds %.0fs threshold; likely sleep/wake"
+                      % (gap, threshold)}
+
+
+def parse_pmset_sleep_wake_log(output: Optional[str]) -> Dict[str, Any]:
+    """Extract last Sleep/Wake epochs from ``pmset -g log`` text (injectable).
+
+    Lines look like: ``2026-12-18 01:02:03 +0530 Sleep  Entering Sleep state...``
+    """
+    import datetime as _dt  # lazy, only for log parsing
+
+    events = []
+    for ln in (output or "").splitlines():
+        m = re.match(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4})\s+"
+                     r"(Sleep|Wake|DarkWake|WakeTime)\b", ln.strip())
+        if not m:
+            continue
+        try:
+            epoch = _dt.datetime.strptime(
+                m.group(1), "%Y-%m-%d %H:%M:%S %z").timestamp()
+        except ValueError:
+            continue
+        events.append({"type": m.group(2), "epoch": epoch})
+    if not events:
+        return {"available": False, "kind": "unavailable", "events": [],
+                "last_sleep_epoch": None, "last_wake_epoch": None,
+                "reason": "no Sleep/Wake lines in pmset log output"}
+    sleeps = [e["epoch"] for e in events if e["type"] == "Sleep"]
+    wakes = [e["epoch"] for e in events if e["type"] in ("Wake", "DarkWake")]
+    return {"available": True, "kind": "observed", "events": events[-20:],
+            "event_count": len(events),
+            "last_sleep_epoch": max(sleeps) if sleeps else None,
+            "last_wake_epoch": max(wakes) if wakes else None}
+
+
+def drain_anomaly_status(samples=None,
+                         baseline_pct_per_hour: float = 8.0) -> Dict[str, Any]:
+    """Battery drain anomaly, delegating to intelligence.battery_drain_anomaly.
+
+    Without timestamped battery samples this is honestly ``unavailable``
+    here; the detector itself lives in intelligence.py.
+    """
+    if not samples:
+        return {"status": "unavailable", "kind": "unavailable",
+                "drain_pct_per_hour": None,
+                "source": "intelligence.battery_drain_anomaly",
+                "reason": "no battery samples supplied"}
+    from sys_optimizer.intelligence import battery_drain_anomaly  # lazy
+
+    out = dict(battery_drain_anomaly(samples, baseline_pct_per_hour))
+    out["kind"] = "estimated"
+    out["source"] = "intelligence.battery_drain_anomaly"
+    return out

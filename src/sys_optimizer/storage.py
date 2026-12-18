@@ -478,6 +478,179 @@ def _entry_size_bytes(path: str) -> int:
     return stats["disk_bytes"]
 
 
+# ---------------------------------------------------------------------------
+# v2.5 universal cross-check gate coverage.
+# Every AUTO destructive site in this module (and, via lazy import of
+# _gated_remove/_crosscheck_gate, in self_heal.py and backup.py) routes
+# through perf_plus.crosscheck_removal before removal and a postcheck
+# after. perf_plus imports nothing from sys_optimizer (checked: stdlib
+# only), so there is no import cycle either way; the import is still
+# lazy inside the function so storage stays importable and auto
+# removal FAILS CLOSED (report-only) if the gate is unavailable.
+# scope="cache": the gate's dup-scope protected/recent rules would
+# block legitimate ~/Library/Caches and hidden-cache targets, so this
+# wrapper adds cache-appropriate protected + recently-modified checks
+# itself and lets the gate do identity (size/hash), in-use (lsof) and
+# second-scan verification. Directory trees: the root is gated and the
+# tree is scanned for socket/lock/pid entries and recently-modified
+# contents; an unscannable/oversized tree blocks auto removal.
+# Exempt (documented at each site): own-artifact tmp/lockfile unlink,
+# empty-dir rmdir (fails if non-empty, no data can be lost), and
+# in-place log tail-truncation preserving the active inode.
+# ---------------------------------------------------------------------------
+_GATE_RECENT_SEC = 600
+_GATE_TREE_MAX_ENTRIES = 50000
+
+
+def _gate_protected_reason(path: str, allow_hard_denylist: bool = False) -> Optional[str]:
+    ap = os.path.abspath(path)
+    if ap in ("/", os.path.abspath(HOME)):
+        return "protected:root_or_home"
+    if ap.startswith(("/System/", "/usr/", "/bin/", "/sbin/", "/Library/Apple/")):
+        return "protected:system_path"
+    if ".app/" in ap + "/" or "Photos Library" in ap or ".photoslibrary" in ap:
+        return "protected:app_or_photos_bundle"
+    if not allow_hard_denylist and _is_hard_denylisted_path(ap):
+        return "protected:hard_denylist"
+    return None
+
+
+def _gate_tree_reason(path: str, now: float) -> Optional[str]:
+    count = 0
+    for root, dirs, files in os.walk(path, followlinks=False):
+        for name in dirs + files:
+            count += 1
+            if count > _GATE_TREE_MAX_ENTRIES:
+                return "tree_too_large_unverified"
+            if name.endswith((".sock", ".lock", ".pid")) or name.startswith(".s."):
+                return "tree_contains_socket_lock_pid"
+            try:
+                st = os.lstat(os.path.join(root, name))
+            except OSError:
+                return "tree_stat_failed"
+            if stat.S_ISLNK(st.st_mode):
+                continue  # rmtree unlinks the link itself, never follows it
+            if stat.S_ISSOCK(st.st_mode):
+                return "tree_contains_socket"
+            if now - st.st_mtime < _GATE_RECENT_SEC:
+                return "recently_modified_in_tree"
+    return None
+
+
+def _crosscheck_gate(
+    path: str,
+    scope: str = "cache",
+    expected_size: Optional[int] = None,
+    expected_hash: Optional[str] = None,
+    keep_path: Optional[str] = None,
+    now: Optional[float] = None,
+    manual_confirm: bool = False,
+    open_paths: Optional[Set[str]] = None,
+    allow_hard_denylist: bool = False,
+    tree_scan: bool = True,
+) -> Dict[str, Any]:
+    """Cross-check gate for one removal. manual_confirm (approval- or
+    user-confirmed cleanup) bypasses only the root recently-modified
+    check; protected, identity, in-use and tree checks still apply --
+    the gate API has no confirm flag, so this is the confirm path."""
+    now = time.time() if now is None else now
+    prot = _gate_protected_reason(path, allow_hard_denylist=allow_hard_denylist)
+    if prot:
+        return {"ok": False, "skip_reason": prot, "path": path}
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return {"ok": False, "skip_reason": "missing_or_symlink", "path": path}
+    if stat.S_ISLNK(st.st_mode):
+        return {"ok": False, "skip_reason": "missing_or_symlink", "path": path}
+    if not manual_confirm and now - st.st_mtime < _GATE_RECENT_SEC:
+        return {"ok": False, "skip_reason": "recently_modified", "path": path}
+    if tree_scan and stat.S_ISDIR(st.st_mode):
+        tree_reason = _gate_tree_reason(path, now)
+        if tree_reason:
+            return {"ok": False, "skip_reason": tree_reason, "path": path}
+    try:
+        from sys_optimizer.perf_plus import crosscheck_removal
+    except Exception as exc:  # fail closed: auto removal -> report-only
+        return {"ok": False, "skip_reason": f"gate_unavailable:{type(exc).__name__}", "path": path}
+    open_fn = None
+    if open_paths is not None:
+        open_fn = lambda p: p in open_paths or os.path.realpath(p) in open_paths
+    try:
+        return crosscheck_removal(
+            path,
+            expected_size=expected_size,
+            expected_hash=expected_hash,
+            keep_path=keep_path,
+            now=now,
+            scope=scope,
+            open_fn=open_fn,
+        )
+    except Exception as exc:  # fail closed on any gate error
+        return {"ok": False, "skip_reason": f"gate_error:{type(exc).__name__}", "path": path}
+
+
+def _crosscheck_postcheck(
+    path: str,
+    keep_path: Optional[str] = None,
+    staged_dest: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Post-removal verification. With a Trash/quarantine staging dest
+    this delegates to perf_plus.crosscheck_postcheck (auto-restore on
+    failure); permanent unlink/rmtree has no staging dest, so the
+    equivalent check is original-gone + keep-copy intact."""
+    if staged_dest is not None and os.path.islink(staged_dest):
+        # Broken-symlink staging (self_heal quarantine): exists()
+        # follows the link and reports False, so the trash postcheck
+        # would "restore" it. Equivalent lexists-based check.
+        ok = not os.path.lexists(path) and (keep_path is None or os.path.exists(keep_path))
+        return {"ok": ok, "restored": False, "staged_exists": True}
+    if staged_dest is not None:
+        from sys_optimizer.perf_plus import crosscheck_postcheck
+
+        post = crosscheck_postcheck(staged_dest, path, keep_path=keep_path)
+        if post.get("ok") and os.path.lexists(path):
+            return {"ok": False, "restored": False, "reason": "original_still_exists"}
+        return post
+    gone = not os.path.lexists(path)
+    keep_ok = keep_path is None or os.path.exists(keep_path)
+    return {"ok": gone and keep_ok, "restored": False, "original_gone": gone, "keep_exists": keep_ok}
+
+
+def _gated_remove(path: str, is_dir: bool = False, **gate_kw: Any) -> Tuple[bool, Optional[str]]:
+    """Gate -> remove -> postcheck. Returns (removed, skip_reason)."""
+    gate = _crosscheck_gate(path, **gate_kw)
+    if not gate.get("ok"):
+        return False, gate.get("skip_reason") or "gate_failed"
+    try:
+        if is_dir:
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+    except OSError as exc:
+        return False, f"remove_error:{exc.strerror or exc}"
+    post = _crosscheck_postcheck(path, keep_path=gate_kw.get("keep_path"))
+    if not post.get("ok"):
+        return False, "postcheck_failed"
+    return True, None
+
+
+def _gated_tool_prune(root: str, argv: List[str], timeout: float, now: float) -> Tuple[int, Optional[str]]:
+    """Gate the root of a tool-managed cache (uv/npm/pnpm/bun prune)
+    before invoking the tool, postcheck the root still exists after.
+    Contents are verified/pruned by the tool itself -- complete
+    per-file verification is impossible without reimplementing each
+    tool -- so this is root-gated, not per-file gated (tree_scan off,
+    root-recent bypassed: an actively used cache root is normal)."""
+    gate = _crosscheck_gate(root, now=now, manual_confirm=True, tree_scan=False)
+    if not gate.get("ok"):
+        return -1, gate.get("skip_reason") or "gate_failed"
+    rc, _, _ = run_cmd(argv, timeout=timeout)
+    if rc == 0 and not os.path.isdir(root):
+        return rc, "postcheck_root_missing"
+    return rc, None
+
+
 def perform_heavy_cleanup(
     cfg: Dict[str, int],
     colima_running: bool,
@@ -520,16 +693,18 @@ def perform_heavy_cleanup(
                             tmp_count += 1
                             bytes_reclaimed += sz
                         else:
-                            try:
-                                if entry.is_dir(follow_symlinks=False):
-                                    shutil.rmtree(entry.path)
-                                else:
-                                    os.unlink(entry.path)
+                            ok, reason = _gated_remove(
+                                entry.path,
+                                is_dir=entry.is_dir(follow_symlinks=False),
+                                expected_size=None if entry.is_dir(follow_symlinks=False) else int(st.st_size),
+                                now=now,
+                            )
+                            if ok:
                                 tmp_count += 1
                                 bytes_reclaimed += sz
                                 events.append({"rule": "tmp_dev", "target": entry.path, "bytes": sz})
-                            except OSError:
-                                pass
+                            else:
+                                messages.append(f"Skip (cross-check gate: {reason}): {entry.path}")
         except OSError:
             pass
 
@@ -559,21 +734,23 @@ def perform_heavy_cleanup(
                             tmp_count += 1
                             bytes_reclaimed += sz
                         else:
-                            try:
-                                if entry.is_dir(follow_symlinks=False):
-                                    shutil.rmtree(entry.path)
-                                else:
-                                    os.unlink(entry.path)
+                            ok, reason = _gated_remove(
+                                entry.path,
+                                is_dir=entry.is_dir(follow_symlinks=False),
+                                expected_size=None if entry.is_dir(follow_symlinks=False) else int(st.st_size),
+                                now=now,
+                            )
+                            if ok:
                                 tmp_count += 1
                                 bytes_reclaimed += sz
                                 events.append({"rule": "tmp_lima", "target": entry.path, "bytes": sz})
-                            except OSError:
-                                pass
+                            else:
+                                messages.append(f"Skip (cross-check gate: {reason}): {entry.path}")
             except OSError:
                 pass
 
     # 2. Safe logs (>14d crash/diag/library logs excluding Antigravity/Cursor; >3d npm logs)
-    crash_candidates: List[Tuple[str, int]] = []
+    crash_candidates: List[Tuple[str, int, int]] = []
     for crash_dir in (
         os.path.join(HOME, "Library", "Logs", "DiagnosticReports"),
         os.path.join(HOME, "Library", "Logs", "CrashReporter"),
@@ -587,13 +764,13 @@ def perform_heavy_cleanup(
                         st = entry.stat(follow_symlinks=False)
                         if st.st_uid != my_uid or (now - st.st_mtime) <= 3 * 86400:
                             continue
-                        crash_candidates.append((entry.path, int(st.st_blocks) * 512))
+                        crash_candidates.append((entry.path, int(st.st_blocks) * 512, int(st.st_size)))
             except OSError:
                 pass
 
     if crash_candidates:
-        open_crash = _batch_open_paths([p for p, _ in crash_candidates])
-        for fp, sz in crash_candidates:
+        open_crash = _batch_open_paths([p for p, _, _ in crash_candidates])
+        for fp, sz, fsize in crash_candidates:
             if open_crash is None or fp in open_crash or os.path.realpath(fp) in open_crash:
                 continue
             if dry_run:
@@ -601,17 +778,17 @@ def perform_heavy_cleanup(
                 log_count += 1
                 bytes_reclaimed += sz
             else:
-                try:
-                    os.unlink(fp)
+                ok, reason = _gated_remove(fp, expected_size=fsize, now=now, open_paths=open_crash)
+                if ok:
                     log_count += 1
                     bytes_reclaimed += sz
                     events.append({"rule": "crash_report", "target": fp, "bytes": sz})
-                except OSError:
-                    pass
+                else:
+                    messages.append(f"Skip (cross-check gate: {reason}): {fp}")
 
     lib_logs = os.path.join(HOME, "Library", "Logs")
     skip_log_dirs = {"Antigravity", "Cursor", "DiagnosticReports", "CrashReporter"}
-    lib_log_candidates: List[Tuple[str, int]] = []
+    lib_log_candidates: List[Tuple[str, int, int]] = []
     if os.path.isdir(lib_logs):
         stack: List[Tuple[str, int]] = [(lib_logs, 0)]
         while stack:
@@ -634,13 +811,13 @@ def perform_heavy_cleanup(
                             st = entry.stat(follow_symlinks=False)
                             if (now - st.st_mtime) <= 3 * 86400:
                                 continue
-                            lib_log_candidates.append((entry.path, int(st.st_blocks) * 512))
+                            lib_log_candidates.append((entry.path, int(st.st_blocks) * 512, int(st.st_size)))
             except OSError:
                 continue
 
     if lib_log_candidates:
-        open_logs = _batch_open_paths([p for p, _ in lib_log_candidates])
-        for fp, sz in lib_log_candidates:
+        open_logs = _batch_open_paths([p for p, _, _ in lib_log_candidates])
+        for fp, sz, fsize in lib_log_candidates:
             if open_logs is None or fp in open_logs or os.path.realpath(fp) in open_logs:
                 continue
             if dry_run:
@@ -648,13 +825,13 @@ def perform_heavy_cleanup(
                 log_count += 1
                 bytes_reclaimed += sz
             else:
-                try:
-                    os.unlink(fp)
+                ok, reason = _gated_remove(fp, expected_size=fsize, now=now, open_paths=open_logs)
+                if ok:
                     log_count += 1
                     bytes_reclaimed += sz
                     events.append({"rule": "lib_logs", "target": fp, "bytes": sz})
-                except OSError:
-                    pass
+                else:
+                    messages.append(f"Skip (cross-check gate: {reason}): {fp}")
 
     npm_logs = os.path.join(HOME, ".npm", "_logs")
     if os.path.isdir(npm_logs):
@@ -671,14 +848,20 @@ def perform_heavy_cleanup(
                         log_count += 1
                         bytes_reclaimed += sz
                     else:
-                        os.unlink(fp)
-                        log_count += 1
-                        bytes_reclaimed += sz
-                        events.append({"rule": "npm_logs", "target": fp, "bytes": sz})
+                        ok, reason = _gated_remove(fp, expected_size=int(st.st_size), now=now)
+                        if ok:
+                            log_count += 1
+                            bytes_reclaimed += sz
+                            events.append({"rule": "npm_logs", "target": fp, "bytes": sz})
+                        else:
+                            messages.append(f"Skip (cross-check gate: {reason}): {fp}")
                 except OSError:
                     pass
 
-    # Cap/rotate ~/.local/pglogs/*.log in-place ONLY if >10 MiB (preserving active inode)
+    # Cap/rotate ~/.local/pglogs/*.log in-place ONLY if >10 MiB (preserving active inode).
+    # Gate-exempt: in-place tail truncation, not a removal -- the file
+    # is actively written (open/recent by design, so the removal gate
+    # would always block) and the inode + tail are preserved.
     pglogs = os.path.join(HOME, ".local", "pglogs")
     if os.path.isdir(pglogs):
         try:
@@ -731,16 +914,23 @@ def perform_heavy_cleanup(
                                 cache_count += 1
                                 bytes_reclaimed += sz
                             else:
-                                os.unlink(fp)
-                                cache_count += 1
-                                bytes_reclaimed += sz
-                                events.append({"rule": "pip", "target": fp, "bytes": sz})
+                                ok, reason = _gated_remove(fp, expected_size=int(st.st_size), now=now)
+                                if ok:
+                                    cache_count += 1
+                                    bytes_reclaimed += sz
+                                    events.append({"rule": "pip", "target": fp, "bytes": sz})
+                                else:
+                                    messages.append(f"Skip (cross-check gate: {reason}): {fp}")
                     except OSError:
                         pass
                 if not dry_run:
                     for dn in dirs:
                         dp = os.path.join(root, dn)
                         try:
+                            # Gate-exempt: rmdir only succeeds on an
+                            # empty dir, so no data can be lost; the
+                            # dir mtime is fresh after file removal,
+                            # so the recent check would always block.
                             if not os.listdir(dp):
                                 os.rmdir(dp)
                         except OSError:
@@ -761,16 +951,18 @@ def perform_heavy_cleanup(
                             cache_count += 1
                             bytes_reclaimed += sz
                         else:
-                            try:
-                                if entry.is_dir(follow_symlinks=False):
-                                    shutil.rmtree(entry.path)
-                                else:
-                                    os.unlink(entry.path)
+                            ok, reason = _gated_remove(
+                                entry.path,
+                                is_dir=entry.is_dir(follow_symlinks=False),
+                                expected_size=None if entry.is_dir(follow_symlinks=False) else int(st.st_size),
+                                now=now,
+                            )
+                            if ok:
                                 cache_count += 1
                                 bytes_reclaimed += sz
                                 events.append({"rule": "npx", "target": entry.path, "bytes": sz})
-                            except OSError:
-                                pass
+                            else:
+                                messages.append(f"Skip (cross-check gate: {reason}): {entry.path}")
         except OSError:
             pass
 
@@ -788,10 +980,13 @@ def perform_heavy_cleanup(
                             cache_count += 1
                             bytes_reclaimed += sz
                         else:
-                            os.unlink(fp)
-                            cache_count += 1
-                            bytes_reclaimed += sz
-                            events.append({"rule": "python_cache", "target": fp, "bytes": sz})
+                            ok, reason = _gated_remove(fp, expected_size=int(st.st_size), now=now)
+                            if ok:
+                                cache_count += 1
+                                bytes_reclaimed += sz
+                                events.append({"rule": "python_cache", "target": fp, "bytes": sz})
+                            else:
+                                messages.append(f"Skip (cross-check gate: {reason}): {fp}")
                 except OSError:
                     pass
 
@@ -806,18 +1001,25 @@ def perform_heavy_cleanup(
                 cache_count += 1
                 bytes_reclaimed += helpd_bytes
             else:
+                removed_entries = 0
                 try:
                     with os.scandir(helpd_dir) as it:
-                        for entry in it:
-                            if entry.is_dir(follow_symlinks=False):
-                                shutil.rmtree(entry.path)
-                            else:
-                                os.unlink(entry.path)
-                    cache_count += 1
-                    bytes_reclaimed += helpd_bytes
-                    events.append({"rule": "helpd", "target": helpd_dir, "bytes": helpd_bytes})
+                        entries = list(it)
                 except OSError:
-                    pass
+                    entries = []
+                for entry in entries:
+                    ok, reason = _gated_remove(
+                        entry.path, is_dir=entry.is_dir(follow_symlinks=False), now=now
+                    )
+                    if ok:
+                        removed_entries += 1
+                    else:
+                        messages.append(f"Skip (cross-check gate: {reason}): {entry.path}")
+                if removed_entries:
+                    saved = max(0, helpd_bytes - scan_dir_stats(helpd_dir)["disk_bytes"])
+                    cache_count += 1
+                    bytes_reclaimed += saved
+                    events.append({"rule": "helpd", "target": helpd_dir, "bytes": saved})
 
     # 4. Safe package-manager store/cache prune
     uv_cache = os.path.join(HOME, ".cache", "uv")
@@ -827,8 +1029,10 @@ def perform_heavy_cleanup(
             if dry_run:
                 messages.append(f"[dry-run] Would run 'uv cache prune' (current {format_bytes(uv_b)})")
             else:
-                rc, _, _ = run_cmd(["uv", "cache", "prune", "--quiet"], timeout=20.0)
-                if rc == 0:
+                rc, gate_reason = _gated_tool_prune(uv_cache, ["uv", "cache", "prune", "--quiet"], 20.0, now)
+                if gate_reason:
+                    messages.append(f"Skip (cross-check gate: {gate_reason}): {uv_cache}")
+                if rc == 0 and not gate_reason:
                     pm_pruned += 1
                     after = scan_dir_stats(uv_cache)["disk_bytes"]
                     saved = max(0, uv_b - after)
@@ -853,11 +1057,21 @@ def perform_heavy_cleanup(
                                 try:
                                     st = os.lstat(fp)
                                     if (now - st.st_mtime) > 7 * 86400:
-                                        os.unlink(fp)
+                                        # deep_clean is user-confirmed;
+                                        # gate still applies (protected/
+                                        # identity/in-use), root-recent
+                                        # bypassed via manual_confirm.
+                                        ok, reason = _gated_remove(
+                                            fp, expected_size=int(st.st_size), now=now, manual_confirm=True
+                                        )
+                                        if not ok:
+                                            messages.append(f"Skip (cross-check gate: {reason}): {fp}")
                                 except OSError:
                                     pass
-                rc, _, _ = run_cmd(["npm", "cache", "verify"], timeout=30.0)
-                if rc == 0:
+                rc, gate_reason = _gated_tool_prune(npm_cache, ["npm", "cache", "verify"], 30.0, now)
+                if gate_reason:
+                    messages.append(f"Skip (cross-check gate: {gate_reason}): {npm_cache}")
+                if rc == 0 and not gate_reason:
                     pm_pruned += 1
                     after = scan_dir_stats(npm_cache)["disk_bytes"]
                     saved = max(0, npm_b - after)
@@ -878,8 +1092,10 @@ def perform_heavy_cleanup(
             if dry_run:
                 messages.append(f"[dry-run] Would run 'pnpm store prune' (current {format_bytes(pnpm_b)})")
             else:
-                rc, _, _ = run_cmd(["pnpm", "store", "prune"], timeout=30.0)
-                if rc == 0:
+                rc, gate_reason = _gated_tool_prune(pnpm_store, ["pnpm", "store", "prune"], 30.0, now)
+                if gate_reason:
+                    messages.append(f"Skip (cross-check gate: {gate_reason}): {pnpm_store}")
+                if rc == 0 and not gate_reason:
                     pm_pruned += 1
                     after = scan_dir_stats(pnpm_store)["disk_bytes"]
                     saved = max(0, pnpm_b - after)
@@ -896,8 +1112,12 @@ def perform_heavy_cleanup(
                 if rc_b == 0 and out_b:
                     messages.extend(out_b.strip().splitlines()[:10])
             else:
-                rc, _, _ = run_cmd(["bun", "pm", "cache", "prune", "--max-age", "7"], timeout=20.0)
-                if rc == 0:
+                rc, gate_reason = _gated_tool_prune(
+                    bun_cache, ["bun", "pm", "cache", "prune", "--max-age", "7"], 20.0, now
+                )
+                if gate_reason:
+                    messages.append(f"Skip (cross-check gate: {gate_reason}): {bun_cache}")
+                if rc == 0 and not gate_reason:
                     pm_pruned += 1
                     after = scan_dir_stats(bun_cache)["disk_bytes"]
                     saved = max(0, bun_b - after)
@@ -1195,7 +1415,12 @@ def _is_hard_denylisted_path(path: str) -> bool:
 
 
 def _rotate_launchd_stderr_log(log_path: str = _LAUNCHD_STDERR_LOG, dry_run: bool = False) -> Dict[str, Any]:
-    """Rotate/cap launchd-stderr.log in-place to max 1 MiB without unlinking an open fd."""
+    """Rotate/cap launchd-stderr.log in-place to max 1 MiB without unlinking an open fd.
+
+    Gate-exempt own-artifact: Orbit's own log, in-place truncation
+    preserving the active inode; identity (regular file, owner,
+    non-symlink) is verified below. The removal gate would always
+    block it (open + recently modified by design)."""
     if not os.path.exists(log_path):
         return {"rotated": False, "bytes_reclaimed": 0}
     try:
@@ -1581,7 +1806,15 @@ def run_autonomous_housekeeping(
                 ):
                     skipped_reasons["toctou_rejected"] = skipped_reasons.get("toctou_rejected", 0) + 1
                     continue
-                os.unlink(fp)
+                ok, reason = _gated_remove(
+                    fp, expected_size=int(lst2.st_size), now=now, open_paths=open_set
+                )
+                if not ok:
+                    key = f"crosscheck_{reason}"
+                    skipped_reasons[key] = skipped_reasons.get(key, 0) + 1
+                    if len(errors) < 10:
+                        errors.append(f"{scope_tag}:{os.path.basename(fp)}:crosscheck_gate:{reason}")
+                    continue
                 deleted_files.append(fp)
                 bytes_reclaimed += sz
                 sc = by_scope.setdefault(scope_tag, {"files": 0, "bytes": 0})

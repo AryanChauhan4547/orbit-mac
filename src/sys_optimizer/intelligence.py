@@ -15,8 +15,6 @@ still goes through perf_plus cross-check gate only.
 import json
 import os
 import re
-import sqlite3
-import statistics
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -26,6 +24,12 @@ LIFECYCLE_FILE = os.path.join(SHARE_DIR, "lifecycle.jsonl")
 INTEL_STATE = os.path.join(SHARE_DIR, "intelligence_state.json")
 DUP_INDEX_FILE = os.path.join(SHARE_DIR, "dup_index.json")
 LIFECYCLE_MAX_BYTES = 1024 * 1024
+
+
+def _fmean(values):
+    """Mean of values; avoids importing the statistics module at startup."""
+    vals = list(values)
+    return sum(vals) / len(vals) if vals else 0.0
 
 
 # ------------------------------------------------------------ emergency stop
@@ -85,7 +89,7 @@ def _slope_per_hour(samples: Sequence[Sequence[float]]) -> Optional[float]:
     ys = [v for _, v in pts]
     if max(xs) <= 0:
         return None
-    mx, my = statistics.fmean(xs), statistics.fmean(ys)
+    mx, my = _fmean(xs), _fmean(ys)
     den = sum((x - mx) ** 2 for x in xs)
     if den == 0:
         return None
@@ -201,6 +205,8 @@ def db_integrity_check(db_path: str) -> Dict[str, Any]:
     if not os.path.isfile(db_path):
         return {"status": "missing", "ok": False}
     try:
+        import sqlite3  # lazy: only needed for this integrity check
+
         conn = sqlite3.connect("file:{}?mode=ro".format(db_path), uri=True)
         try:
             row = conn.execute("PRAGMA quick_check").fetchone()
@@ -209,7 +215,7 @@ def db_integrity_check(db_path: str) -> Dict[str, Any]:
         ok = bool(row) and str(row[0]).lower() == "ok"
         return {"status": "ok" if ok else "corrupt", "ok": ok,
                 "detail": str(row[0]) if row else None}
-    except sqlite3.Error as exc:
+    except Exception as exc:  # sqlite3.Error or import failure
         return {"status": "error", "ok": False, "detail": str(exc)}
 
 
@@ -471,7 +477,7 @@ def learned_baseline(samples, window_sec: Optional[float] = None,
             "median": med, "p10": percentile(vals, 10),
             "p90": percentile(vals, 90), "p95": percentile(vals, 95),
             "min": min(vals), "max": max(vals),
-            "mean": statistics.fmean(vals), "mad": mad,
+            "mean": _fmean(vals), "mad": mad,
             "span_hours": round(span_h, 3),
             "window_sec": window_sec}
 
@@ -656,7 +662,7 @@ def _fit_line(pts):
     t0 = pts[0][0]
     xs = [(t - t0) / 3600.0 for t, _ in pts]
     ys = [v for _, v in pts]
-    mx, my = statistics.fmean(xs), statistics.fmean(ys)
+    mx, my = _fmean(xs), _fmean(ys)
     den = sum((x - mx) ** 2 for x in xs)
     if den == 0:
         return None

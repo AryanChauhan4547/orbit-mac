@@ -350,17 +350,28 @@ def execute_approved_proposal(
         if os.path.isdir(dd_dir):
             before = scan_dir_stats(dd_dir)["disk_bytes"]
             removed = 0
+            gate_skipped = 0
+            # Approval-confirmed path: gate still applies via
+            # manual_confirm (bypasses only root-recent; protected,
+            # identity, in-use and tree-recent/socket checks remain).
+            from sys_optimizer.storage import _gated_remove
+
             for ent in os.scandir(dd_dir):
                 if ent.is_symlink():
                     continue
                 try:
                     st = ent.stat(follow_symlinks=False)
                     if (now - int(st.st_mtime)) >= 14 * 86400 and not is_path_in_use_or_socket(ent.path):
-                        if ent.is_dir(follow_symlinks=False):
-                            shutil.rmtree(ent.path, ignore_errors=True)
+                        ok, _reason = _gated_remove(
+                            ent.path,
+                            is_dir=ent.is_dir(follow_symlinks=False),
+                            now=now,
+                            manual_confirm=True,
+                        )
+                        if ok:
+                            removed += 1
                         else:
-                            os.unlink(ent.path)
-                        removed += 1
+                            gate_skipped += 1
                 except OSError:
                     continue
             after = scan_dir_stats(dd_dir)["disk_bytes"]
@@ -372,6 +383,8 @@ def execute_approved_proposal(
             post = capture_effect_metrics(refresh_telemetry=True, cfg=cfg)
             record_effectiveness(conn, rule_id, "xcode_derived_data_prune", pre, post, elapsed_ms, bytes_reclaimed=saved, epoch=now)
             detail = f"Pruned {removed} aged DerivedData entries ({format_bytes(saved)})"
+            if gate_skipped:
+                detail += f"; {gate_skipped} skipped by cross-check gate"
             mark_approval_executed(conn, aid, note=detail)
             return {"executed": True, "status": "executed", "detail": detail, "elapsed_ms": round(elapsed_ms, 2)}
 
@@ -511,18 +524,31 @@ def run_self_heal(
                 else:
                     pre = capture_effect_metrics(telemetry=telemetry)
                     t0 = time.monotonic()
+                    from sys_optimizer.storage import _gated_remove
+
                     reclaimed = 0
+                    removed_paths: List[str] = []
+                    gate_skipped = 0
                     for p in found:
-                        reclaimed += scan_dir_stats(p)["disk_bytes"]
-                        shutil.rmtree(p, ignore_errors=True)
+                        sz = scan_dir_stats(p)["disk_bytes"]
+                        ok, _reason = _gated_remove(p, is_dir=os.path.isdir(p), now=now)
+                        if ok:
+                            reclaimed += sz
+                            removed_paths.append(p)
+                        else:
+                            gate_skipped += 1
                     el_ms = (time.monotonic() - t0) * 1000.0
+                    detail = f"Removed {len(removed_paths)} stale Lima tmp dir(s)"
+                    if gate_skipped:
+                        detail += f"; {gate_skipped} skipped by cross-check gate"
                     results.append(
-                        {"rule": rule, "risk_class": "A", "status": "applied", "detail": f"Removed {len(found)} stale Lima tmp dir(s)"}
+                        {"rule": rule, "risk_class": "A", "status": "applied" if removed_paths else "noop", "detail": detail}
                     )
-                    actions_tags.append(f"heal_lima_{len(found)}")
-                    if conn is not None:
+                    if removed_paths:
+                        actions_tags.append(f"heal_lima_{len(removed_paths)}")
+                    if conn is not None and removed_paths:
                         record_cleanup_event(
-                            conn, "self_heal", rule, "remove_lima_tmp", target=";".join(found), bytes_reclaimed=reclaimed, status="applied", epoch=now
+                            conn, "self_heal", rule, "remove_lima_tmp", target=";".join(removed_paths), bytes_reclaimed=reclaimed, status="applied", epoch=now
                         )
                         post = capture_effect_metrics(refresh_telemetry=True, cfg=cfg)
                         if record_effectiveness(conn, rule, "remove_lima_tmp", pre, post, el_ms, bytes_reclaimed=reclaimed, epoch=now):
@@ -551,10 +577,38 @@ def run_self_heal(
                     t0 = time.monotonic()
                     qdir = os.path.join(QUARANTINE_DIR, time.strftime("%Y%m%d-%H%M%S", time.gmtime(now)))
                     os.makedirs(qdir, exist_ok=True)
+                    quarantined = 0
                     for b in broken:
+                        # Gate-exempt by necessity: crosscheck_removal
+                        # rejects symlinks outright, so a broken-link
+                        # removal can never pass it. Equivalent checks:
+                        # identity re-validation (still a symlink in
+                        # ~/.local/bin, same target, still broken),
+                        # quarantine staging copy first, then
+                        # crosscheck_postcheck on the staged dest.
+                        from sys_optimizer.storage import _crosscheck_postcheck
+
+                        if (
+                            os.path.dirname(os.path.abspath(b["path"])) != os.path.abspath(LOCAL_BIN)
+                            or not os.path.islink(b["path"])
+                            or os.readlink(b["path"]) != b["target"]
+                            or os.path.exists(b["path"])
+                        ):
+                            continue
                         dest = os.path.join(qdir, os.path.basename(b["path"]))
                         os.symlink(b["target"], dest)
-                        os.unlink(b["path"])
+                        try:
+                            os.unlink(b["path"])
+                        except OSError:
+                            # own-artifact cleanup of the staging link
+                            try:
+                                os.unlink(dest)
+                            except OSError:
+                                pass
+                            continue
+                        if not _crosscheck_postcheck(b["path"], staged_dest=dest).get("ok"):
+                            continue
+                        quarantined += 1
                         if conn is not None:
                             record_cleanup_event(
                                 conn,
@@ -568,9 +622,10 @@ def run_self_heal(
                             )
                     el_ms = (time.monotonic() - t0) * 1000.0
                     results.append(
-                        {"rule": rule, "risk_class": "A", "status": "applied", "detail": f"Quarantined {len(broken)} broken symlink(s) to {qdir}"}
+                        {"rule": rule, "risk_class": "A", "status": "applied" if quarantined else "noop", "detail": f"Quarantined {quarantined} broken symlink(s) to {qdir}"}
                     )
-                    actions_tags.append(f"quarantined_{len(broken)}_links")
+                    if quarantined:
+                        actions_tags.append(f"quarantined_{quarantined}_links")
                     if conn is not None:
                         post = capture_effect_metrics(refresh_telemetry=True, cfg=cfg, reclaimable_bytes=0)
                         if record_effectiveness(conn, rule, f"quarantine_{len(broken)}_links", pre, post, el_ms, bytes_reclaimed=0, epoch=now):
@@ -596,6 +651,9 @@ def run_self_heal(
                     t0 = time.monotonic()
                     saved_total = 0
                     for fp in oversized:
+                        # Gate-exempt: in-place tail truncation
+                        # preserving the active inode, not a removal
+                        # (open/recent by design; see storage.py).
                         sz = os.stat(fp).st_size
                         keep = 2097152
                         with open(fp, "r+b") as f:

@@ -222,14 +222,54 @@ def create_backup(
         mode=0o644,
     )
 
-    # Prune backups beyond MAX_BACKUPS (10)
+    # Prune backups beyond MAX_BACKUPS (10), cross-check gated:
+    # containment under BACKUPS_DIR + manifest identity (backup_id
+    # matches dir) verified here, then gate (protected/identity/
+    # in-use/tree-recent) with the newest snapshot's manifest as the
+    # keep-copy; postcheck verifies pruned-gone + keep intact.
+    # allow_hard_denylist: the "backups" path component is on
+    # storage's hard denylist by design; containment + manifest
+    # identity above are the equivalent protection for this site.
+    from sys_optimizer.storage import _gated_remove
+
     max_keep = (cfg or {}).get("MAX_BACKUPS", 10)
     all_bkps = list_backups()
+    keep_manifest = None
+    if all_bkps:
+        cand_keep = os.path.join(all_bkps[0]["path"], "manifest.json")
+        if os.path.isfile(cand_keep):
+            keep_manifest = cand_keep
+    pruned_backups = 0
+    prune_skipped: List[Dict[str, Any]] = []
+    backups_root = os.path.realpath(BACKUPS_DIR)
     for old in all_bkps[max_keep:]:
-        try:
-            shutil.rmtree(old["path"], ignore_errors=True)
-        except OSError:
-            pass
+        old_path = old["path"]
+        reason = None
+        if os.path.dirname(os.path.realpath(old_path)) != backups_root:
+            reason = "outside_backups_dir"
+        elif not os.path.basename(old_path).startswith("snap-"):
+            reason = "unexpected_backup_name"
+        elif keep_manifest and os.path.realpath(old_path) == os.path.dirname(os.path.realpath(keep_manifest)):
+            reason = "is_keep_copy"
+        else:
+            try:
+                with open(os.path.join(old_path, "manifest.json"), encoding="utf-8") as fh:
+                    if json.load(fh).get("backup_id") != os.path.basename(old_path):
+                        reason = "manifest_identity_mismatch"
+            except (OSError, ValueError):
+                reason = "manifest_unreadable"
+        if reason is None:
+            ok, reason = _gated_remove(
+                old_path,
+                is_dir=True,
+                keep_path=keep_manifest,
+                now=now,
+                allow_hard_denylist=True,
+            )
+            if ok:
+                pruned_backups += 1
+                continue
+        prune_skipped.append({"path": old_path, "reason": reason})
 
     if conn is not None:
         conn.execute(
@@ -257,6 +297,8 @@ def create_backup(
         "path": bdir,
         "item_count": len(items),
         "verified": True,
+        "pruned_backups": pruned_backups,
+        "prune_skipped": prune_skipped,
     }
 
 
@@ -331,7 +373,20 @@ def rollback_backup(
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         if item["kind"] == "symlink":
             if os.path.lexists(dst):
+                # Manual rollback (user-confirmed) of an allowlisted
+                # restore target (verified above). The removal gate
+                # rejects symlinks outright, so identity is
+                # re-validated here instead: dst must still be a
+                # symlink (or absent) -- a regular file/dir at an
+                # allowlisted symlink target is never unlinked.
+                if not os.path.islink(dst):
+                    return {
+                        "ok": False,
+                        "error": f"Refusing to replace non-symlink at symlink restore target: {dst}",
+                    }
                 os.unlink(dst)
+                if os.path.lexists(dst):  # postcheck
+                    return {"ok": False, "error": f"Failed to clear symlink restore target: {dst}"}
             os.symlink(item["symlink_target"], dst)
             restored.append(dst)
         else:
@@ -354,6 +409,9 @@ def rollback_backup(
                     plist_changed = True
                 os.replace(tmp_dst, dst)
             except Exception:
+                # Gate-exempt own-artifact: tmp file created by this
+                # rollback via mkstemp in the target dir, removed on
+                # failure before os.replace.
                 try:
                     if os.path.exists(tmp_dst):
                         os.unlink(tmp_dst)

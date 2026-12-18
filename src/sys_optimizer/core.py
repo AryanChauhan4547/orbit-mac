@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
-import urllib.request
+from collections import deque
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sys_optimizer import SCHEMA_VERSION
@@ -495,13 +495,20 @@ def format_kb(kb: float) -> str:
 
 
 def read_recent_legacy_logs(limit: int = 30, log_path: str = LOG_FILE) -> List[str]:
-    """Read last N lines of ~/.local/share/sys-optimizer.log without mutating."""
+    """Read last N lines of ~/.local/share/sys-optimizer.log without mutating.
+
+    Bounded memory: a positive limit keeps only the last ``limit`` lines in
+    a deque while streaming, so an unexpectedly huge log cannot be loaded
+    whole. ``limit <= 0`` preserves the legacy "all lines" semantics.
+    """
     if not os.path.isfile(log_path) or not os.access(log_path, os.R_OK):
         return []
     try:
         with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-            lines = [ln.rstrip("\n") for ln in f]
-        return lines[-limit:] if limit > 0 else lines
+            if limit > 0:
+                return list(deque((ln.rstrip("\n") for ln in f),
+                                  maxlen=limit))
+            return [ln.rstrip("\n") for ln in f]
     except OSError:
         return []
 
@@ -510,15 +517,20 @@ def append_legacy_log(log_line: str, log_path: str = LOG_FILE, max_lines: int = 
     """Append v1 single-line log and atomically cap to max_lines."""
     parent = os.path.dirname(os.path.abspath(log_path))
     os.makedirs(parent, exist_ok=True)
-    lines: List[str] = []
+    # Bounded memory: retain at most max_lines-1 existing non-blank lines
+    # (deque drops older lines as it streams) plus the new line.
+    keep: Any = deque(maxlen=max_lines - 1) if max_lines >= 1 else []
     if os.path.isfile(log_path):
         try:
             with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                lines = [ln.rstrip("\n") for ln in f if ln.strip()]
+                for ln in f:
+                    if ln.strip():
+                        keep.append(ln.rstrip("\n"))
         except OSError:
-            lines = []
+            keep = deque(maxlen=max_lines - 1) if max_lines >= 1 else []
+    lines = list(keep)
     lines.append(log_line)
-    if len(lines) > max_lines:
+    if max_lines >= 1 and len(lines) > max_lines:
         lines = lines[-max_lines:]
     atomic_write_text(log_path, "\n".join(lines) + "\n", mode=0o644)
 
@@ -801,7 +813,12 @@ def open_readonly_db(db_path: str = DB_PATH) -> Optional[sqlite3.Connection]:
     if not os.path.isfile(db_path):
         return None
     try:
-        uri = f"file:{urllib.request.pathname2url(os.path.abspath(db_path))}?mode=ro&immutable=1"
+        # Lazy import: urllib.request pulls in ssl/http machinery
+        # (~8 MB RSS measured) for what is only a path-quoting call.
+        # urllib.parse.quote with safe="/" is pathname2url's core.
+        from urllib.parse import quote as _quote_path
+
+        uri = f"file:{_quote_path(os.path.abspath(db_path))}?mode=ro&immutable=1"
         conn = sqlite3.connect(uri, uri=True, timeout=1.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")

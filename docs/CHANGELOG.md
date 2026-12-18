@@ -1,4 +1,12 @@
-# CHANGELOG
+# Changelog
+
+## v2.5.0 (2026-12-18) targeted safety+efficiency hardening
+- Cross-check gate into storage/self_heal/resources/dev_env/backup removal paths; unsafe auto actions report-only
+- Security confidence enforced per-item: single hard signal = notify/approval only, verified = quarantine; kill after gate + PID identity check; credential files never quarantine targets; dev-tool false-positive narrowing
+- Memory: lazy urllib/sqlite/statistics, cli import RSS 21.1->14.3MB VM measured
+- Charging/sleep/battery parsers + wake defer; audio/video/document similarity report-only (never auto-delete)
+- Install/rollback/uninstall integrity synthetic tests; tests 345 pass/0 fail/0 skip
+
 
 ## 2.3.0 — S+ Intelligence milestone (2026-12-18)
 - New intelligence module: lifecycle records, RAM leak trend, runaway CPU,
