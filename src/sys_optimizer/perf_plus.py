@@ -1255,7 +1255,7 @@ DUP_EXCLUDE_DIRS = {"Library", "Applications", "node_modules", ".git",
                     ".Trash", ".local", ".cache", ".config"}
 DUP_FOLDER_PRIORITY = {"Documents": 0, "Pictures": 1, "Desktop": 2,
                        "Movies": 3, "Music": 4, "Downloads": 5}
-DUP_DHASH_MAX_HAMMING = 5
+DUP_DHASH_MAX_HAMMING = 3
 
 
 def _dup_folder_rank(path: str, home: str) -> int:
@@ -1275,6 +1275,23 @@ def _sha256_file(path: str) -> Optional[str]:
     except OSError:
         return None
     return h.hexdigest()
+
+
+_PROJECT_MARKERS = (".git", "package.json", "Cargo.toml", "go.mod",
+                    "pyproject.toml", "composer.json", "Gemfile")
+
+
+def _is_project_dir(path: str) -> bool:
+    """Source/project tree: .git dir OR file (worktree), manifests,
+    Xcode projects. Never scanned for duplicates."""
+    for marker in _PROJECT_MARKERS:
+        if os.path.exists(os.path.join(path, marker)):
+            return True
+    try:
+        return any(fn.endswith((".xcodeproj", ".xcworkspace"))
+                   for fn in os.listdir(path))
+    except OSError:
+        return False
 
 
 def scan_duplicate_candidates(home: str = HOME,
@@ -1302,8 +1319,8 @@ def scan_duplicate_candidates(home: str = HOME,
                 and not d.endswith(".app")
                 and not d.endswith(".photoslibrary")
                 and not os.path.islink(os.path.join(dirpath, d))
-                and not os.path.isdir(os.path.join(dirpath, d, ".git"))]
-            if os.path.isdir(os.path.join(dirpath, ".git")):
+                and not _is_project_dir(os.path.join(dirpath, d))]
+            if _is_project_dir(dirpath):
                 dirnames[:] = []
                 continue
             for fn in filenames:
@@ -1444,6 +1461,32 @@ def image_dhash(path: str, decoder: Optional[Callable] = None
                 pass
 
 
+def image_gray(path: str):
+    """9x8 grayscale via macOS sips -> BMP; None if unavailable."""
+    if not shutil.which("sips"):
+        return None
+    import tempfile
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(suffix=".bmp")
+        os.close(fd)
+        res = subprocess.run(
+            ["sips", "-s", "format", "bmp", "-z", "8", "9", path,
+             "--out", tmp], capture_output=True, timeout=15)
+        if res.returncode != 0:
+            return None
+        with open(tmp, "rb") as fh:
+            return _parse_bmp_gray(fh.read())
+    except Exception:
+        return None
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def image_dimensions(path: str, runner=None):
     run = runner or _run
     rc, out = run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", path])
@@ -1455,18 +1498,29 @@ def image_dimensions(path: str, runner=None):
 
 
 def plan_image_dup_removal(images, dhash_fn=None, dims_fn=None,
-                           max_hamming: int = DUP_DHASH_MAX_HAMMING):
-    """Visually same (hamming<=5/64). Keep highest res, largest, priority."""
-    dhash_fn = dhash_fn or image_dhash
+                           max_hamming: int = DUP_DHASH_MAX_HAMMING,
+                           gray_fn=None):
+    """Visually same: hamming<=3/64 AND same aspect AND mean-gray
+    diff<=4 (similar-layout screenshots must NOT match). Keep highest
+    res, largest, priority."""
     dims_fn = dims_fn or image_dimensions
     hashed = []
     for img in images or []:
-        dh = dhash_fn(img["path"])
+        gray = gray_fn(img["path"]) if gray_fn else None
+        if gray:
+            dh = dhash_from_gray(gray)
+            mean = sum(sum(r) for r in gray) / 72.0
+        elif dhash_fn is not None:
+            dh = dhash_fn(img["path"])
+            mean = None
+        else:
+            dh = image_dhash(img["path"])
+            mean = None
         if dh is None:
             continue
         w, h = dims_fn(img["path"])
         hashed.append(dict(img, dhash=dh, width=w, height=h,
-                           pixels=int(w) * int(h)))
+                           pixels=int(w) * int(h), mean_gray=mean))
     used = set()
     keep, remove = [], []
     for i, a in enumerate(hashed):
@@ -1477,9 +1531,24 @@ def plan_image_dup_removal(images, dhash_fn=None, dims_fn=None,
         for j in range(i + 1, len(hashed)):
             if j in used:
                 continue
-            if hamming(a["dhash"], hashed[j]["dhash"]) <= max_hamming:
-                group.append(hashed[j])
-                used.add(j)
+            b = hashed[j]
+            if hamming(a["dhash"], b["dhash"]) > max_hamming:
+                continue
+            if a.get("width") and b.get("width") and a.get("height") \
+                    and b.get("height"):
+                aspect_a = a["width"] / a["height"]
+                aspect_b = b["width"] / b["height"]
+                if abs(aspect_a - aspect_b) / max(aspect_a, aspect_b) > 0.01:
+                    continue
+            if a.get("mean_gray") is not None and \
+                    b.get("mean_gray") is not None and \
+                    abs(a["mean_gray"] - b["mean_gray"]) > 4:
+                continue
+            if a.get("mean_gray") is None and \
+                    hamming(a["dhash"], b["dhash"]) > 2:
+                continue
+            group.append(b)
+            used.add(j)
         if len(group) < 2:
             continue
         group.sort(key=lambda r: (-r.get("pixels", 0),
@@ -1524,7 +1593,8 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
     images = [c for c in candidates
               if c.get("is_image") and c["path"] not in removed_paths]
     _ikeep, img_remove, hashed_count = plan_image_dup_removal(
-        images, dhash_fn=dhash_fn, dims_fn=dims_fn)
+        images, dhash_fn=dhash_fn, dims_fn=dims_fn,
+        gray_fn=None if dhash_fn is not None else image_gray)
     # Budgets across both kinds
     def budget(rows):
         kept_rows, total = [], 0

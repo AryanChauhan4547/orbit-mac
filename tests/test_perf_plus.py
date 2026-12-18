@@ -687,3 +687,32 @@ class DuplicateCleanerTests(unittest.TestCase):
         self.assertEqual(s["duplicates"]["exact_files"], 3)
         self.assertEqual(s["duplicates"]["image_files"], 2)
         self.assertEqual(s["space_freed_mb"], 1024.0)
+
+    def test_project_worktree_excluded(self):
+        data = b"E" * (2 * 1024 * 1024)
+        # worktree: .git is a FILE, not a directory
+        self.write("deadly-roads-graphics/.git",
+                   b"gitdir: /elsewhere/.git/worktrees/x")
+        self.write("deadly-roads-graphics/docs/shot.png", data)
+        self.write("deadly-roads-graphics/public/lib.wasm", data)
+        self.write("Downloads/lib.wasm", data)
+        cands = pp.scan_duplicate_candidates(home=self.home)
+        paths = [c["path"] for c in cands]
+        self.assertFalse(any("deadly-roads-graphics" in p for p in paths))
+        self.assertTrue(any("Downloads" in p for p in paths))
+
+    def test_similar_screenshots_not_visual_dup(self):
+        # Same layout, different mean brightness = different screenshot
+        dark = [[60 - x * 2 for x in range(9)] for _ in range(8)]
+        bright = [[220 - x * 2 for x in range(9)] for _ in range(8)]
+        images = [
+            {"path": "/h/Pictures/driving.png", "size_bytes": 900000,
+             "mtime": 1, "rank": 1, "is_image": True},
+            {"path": "/h/Pictures/menu.png", "size_bytes": 850000,
+             "mtime": 2, "rank": 1, "is_image": True},
+        ]
+        grays = {"driving.png": dark, "menu.png": bright}
+        keep, remove, hashed = pp.plan_image_dup_removal(
+            images, gray_fn=lambda p: grays[os.path.basename(p)],
+            dims_fn=lambda p: (1920, 1080))
+        self.assertEqual(remove, [])
