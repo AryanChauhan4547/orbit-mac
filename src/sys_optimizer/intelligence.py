@@ -37,10 +37,19 @@ def emergency_stop_active(cfg: Optional[Dict] = None,
                           env: Optional[Dict] = None) -> bool:
     """PERF_PLUS_EMERGENCY_STOP=1 (env or cfg) pauses all auto actions."""
     env = os.environ if env is None else env
-    if str(env.get("PERF_PLUS_EMERGENCY_STOP", "")).strip() == "1":
-        return True
-    if cfg and str(cfg.get("PERF_PLUS_EMERGENCY_STOP", "")).strip() == "1":
-        return True
+    for source in (env, cfg or {}):
+        if "PERF_PLUS_EMERGENCY_STOP" not in source:
+            continue
+        value = source.get("PERF_PLUS_EMERGENCY_STOP")
+        if isinstance(value, bool):
+            if value:
+                return True
+            continue
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text not in ("0", "false", "no", "off", ""):
+            return True  # unrecognised: fail closed, never guess "off"
     return False
 
 

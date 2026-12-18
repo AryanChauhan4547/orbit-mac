@@ -2,18 +2,26 @@
 set -euo pipefail
 
 # ORBIT installer (zero-sudo). Version is parameterised to avoid drift:
-#   ORBIT_VERSION=2.5.0 ./scripts/install.sh
-ORBIT_VERSION="${ORBIT_VERSION:-2.5.0}"
+#   ORBIT_VERSION=2.5.2 ./scripts/install.sh
+ORBIT_VERSION="${ORBIT_VERSION:-2.5.2}"
 
 DRY_RUN=0
 NO_LAUNCHD=0
 ROLLBACK=0
 ROLLBACK_DIR=""
+MANIFEST=""
+ARTIFACT=""
+ARTIFACT_MANIFEST=""
+ALLOW_UNSIGNED_DEV=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
     --no-launchd) NO_LAUNCHD=1; shift ;;
+    --manifest) MANIFEST="${2:-}"; shift 2 ;;
+    --artifact) ARTIFACT="${2:-}"; shift 2 ;;
+    --artifact-manifest) ARTIFACT_MANIFEST="${2:-}"; shift 2 ;;
+    --allow-unsigned-dev) ALLOW_UNSIGNED_DEV=1; shift ;;
     --rollback)
       ROLLBACK=1; shift
       if [[ $# -gt 0 && "$1" != --* ]]; then ROLLBACK_DIR="$1"; shift; fi
@@ -25,6 +33,14 @@ ORBIT $ORBIT_VERSION Installer for macOS (Zero-Sudo, Single 300s LaunchAgent)
 Usage: ./scripts/install.sh [OPTIONS]
   --dry-run          Preview installation actions without writing files
   --no-launchd       Install without calling launchctl
+  --manifest FILE    Signed payload manifest (default: orbit-manifest.json
+                     in the payload root). Ed25519 + per-file SHA-256 are
+                     verified before anything is overwritten.
+  --artifact FILE --artifact-manifest FILE
+                     Also verify a DMG artifact against its signed manifest.
+  --allow-unsigned-dev
+                     Developer-only: install a local tree with no signed
+                     manifest. Never use for release installs.
   --rollback [DIR]   Restore previous install from backup DIR
                      (default: ~/.local/share/sys-optimizer/backups/previous-install)
                      Verifies backup hashes first; never touches user
@@ -159,6 +175,180 @@ restore_snapshot() {
   fi
 }
 
+
+# --- Signed-release verification (embedded, pinned public key) ---
+# The verifier is embedded in this script and never imports code from
+# the payload being installed. Fail-closed: any signature/hash
+# mismatch aborts before backup/overwrite, with no partial install.
+verify_signed() {  # $@ = verify-release.py arguments
+  "$PY_BIN" - "$@" <<'ORBIT_VERIFY_PY'
+import argparse
+import hashlib
+import json
+import os
+import sys
+
+RELEASE_PUBLIC_KEY_HEX = "e0376b57d6169cd4afa5b3afc089dea877c914875ec574f98e00443b913e1c6a"
+
+# Pure-Python Ed25519 verification (RFC 8032), verify-only.
+_Q = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_D = (-121665 * pow(121666, _Q - 2, _Q)) % _Q
+_I = pow(2, (_Q - 1) // 4, _Q)
+
+
+def _ed_decode_point(s: bytes):
+    y = int.from_bytes(s, "little") & ((1 << 255) - 1)
+    sign = (s[31] >> 7) & 1
+    if y >= _Q:
+        return None
+    u = (y * y - 1) % _Q
+    v = (_D * y * y + 1) % _Q
+    x = pow(u * pow(v, _Q - 2, _Q) % _Q, (_Q + 3) // 8, _Q)
+    if (v * x * x - u) % _Q != 0:
+        x = x * _I % _Q
+    if (v * x * x - u) % _Q != 0:
+        return None
+    if x % 2 != sign:
+        x = _Q - x
+    return (x, y)
+
+
+def _ed_add(P, Q):
+    x1, y1 = P; x2, y2 = Q
+    t = _D * x1 * x2 * y1 * y2 % _Q
+    x3 = (x1 * y2 + x2 * y1) * pow(1 + t, _Q - 2, _Q) % _Q
+    y3 = (y1 * y2 + x1 * x2) * pow(1 - t, _Q - 2, _Q) % _Q
+    return (x3, y3)
+
+
+def _ed_mul(P, e: int):
+    Q = (0, 1)
+    while e > 0:
+        if e & 1:
+            Q = _ed_add(Q, P)
+        P = _ed_add(P, P)
+        e >>= 1
+    return Q
+
+
+_ED_B = _ed_decode_point(bytes.fromhex(
+    "5866666666666666666666666666666666666666666666666666666666666666"))
+
+
+def ed25519_verify(public_key: bytes, message: bytes,
+                   signature: bytes) -> bool:
+    try:
+        if len(public_key) != 32 or len(signature) != 64:
+            return False
+        A = _ed_decode_point(public_key)
+        R = _ed_decode_point(signature[:32])
+        if A is None or R is None or _ED_B is None:
+            return False
+        S = int.from_bytes(signature[32:], "little")
+        if S >= _L:
+            return False
+        h = int.from_bytes(hashlib.sha512(
+            signature[:32] + public_key + message).digest(), "little")
+        return _ed_mul(_ED_B, S) == _ed_add(R, _ed_mul(A, h))
+    except Exception:
+        return False
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _canonical(manifest):
+    body = {k: manifest.get(k) for k in
+             ("version", "artifact", "sha256", "files")
+             if manifest.get(k) is not None}
+    return json.dumps(body, sort_keys=True,
+                      separators=(",", ":")).encode()
+
+
+def _signature_ok(manifest):
+    sig = manifest.get("signature_hex") or ""
+    # v2 manifests sign canonical JSON; v1 signed "version:artifact:sha256".
+    payloads = [_canonical(manifest),
+                "{}:{}:{}".format(manifest.get("version"),
+                                       manifest.get("artifact"),
+                                       manifest.get("sha256")).encode()]
+    for payload in payloads:
+        try:
+            if ed25519_verify(bytes.fromhex(RELEASE_PUBLIC_KEY_HEX),
+                              payload, bytes.fromhex(sig)):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--manifest", required=True)
+    ap.add_argument("--artifact")
+    ap.add_argument("--payload-root")
+    args = ap.parse_args()
+    try:
+        with open(args.manifest, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError) as exc:
+        print("VERIFY FAILED: manifest unreadable: %s" % exc, file=sys.stderr)
+        return 1
+    if not _signature_ok(manifest):
+        print("VERIFY FAILED: Ed25519 signature invalid", file=sys.stderr)
+        return 1
+    if args.artifact:
+        if os.path.basename(args.artifact) != manifest.get("artifact"):
+            print("VERIFY FAILED: artifact name mismatch", file=sys.stderr)
+            return 1
+        try:
+            actual = _sha256_file(args.artifact)
+        except OSError as exc:
+            print("VERIFY FAILED: artifact unreadable: %s" % exc,
+                  file=sys.stderr)
+            return 1
+        if actual.lower() != str(manifest.get("sha256") or "").lower():
+            print("VERIFY FAILED: artifact SHA-256 mismatch",
+                  file=sys.stderr)
+            return 1
+    if args.payload_root:
+        files = manifest.get("files")
+        if not isinstance(files, dict) or not files:
+            print("VERIFY FAILED: manifest has no payload file list",
+                  file=sys.stderr)
+            return 1
+        # Payload manifest sha256 binds the canonical file list.
+        files_digest = hashlib.sha256(json.dumps(
+            files, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        if manifest.get("artifact") == "payload" and \
+                files_digest != str(manifest.get("sha256") or "").lower():
+            print("VERIFY FAILED: payload file-list digest mismatch",
+                  file=sys.stderr)
+            return 1
+        for rel, expected in sorted(files.items()):
+            path = os.path.join(args.payload_root, rel)
+            if os.path.islink(path) or not os.path.isfile(path):
+                print("VERIFY FAILED: payload file missing: %s" % rel,
+                      file=sys.stderr)
+                return 1
+            if _sha256_file(path).lower() != str(expected).lower():
+                print("VERIFY FAILED: payload hash mismatch: %s" % rel,
+                      file=sys.stderr)
+                return 1
+    print("VERIFY OK: version=%s artifact=%s signature+sha256 valid"
+          % (manifest.get("version"), manifest.get("artifact")))
+    return 0
+sys.exit(main())
+ORBIT_VERIFY_PY
+}
+
 bootstrap_launchd() {
   [[ "$NO_LAUNCHD" -eq 1 ]] && { echo "Skipped launchctl bootstrap (--no-launchd)."; return 0; }
   command -v launchctl >/dev/null 2>&1 || { echo "launchctl not found; skipping bootstrap."; return 0; }
@@ -214,6 +404,33 @@ fi
 
 PY_VER="$("$PY_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
 echo "ORBIT $ORBIT_VERSION Installer — Python $PY_VER ($PY_BIN)"
+
+# Verify release authenticity BEFORE backup/overwrite (fail-closed).
+if [[ -z "$MANIFEST" && -f "$REPO_ROOT/orbit-manifest.json" ]]; then
+  MANIFEST="$REPO_ROOT/orbit-manifest.json"
+fi
+if [[ -n "$ARTIFACT" || -n "$ARTIFACT_MANIFEST" ]]; then
+  if [[ -z "$ARTIFACT" || -z "$ARTIFACT_MANIFEST" ]]; then
+    echo "ERROR: --artifact and --artifact-manifest must be given together." >&2
+    exit 1
+  fi
+  verify_signed --manifest "$ARTIFACT_MANIFEST" --artifact "$ARTIFACT" || {
+    echo "ERROR: artifact signature/SHA-256 verification failed; nothing installed." >&2
+    exit 1
+  }
+fi
+if [[ -n "$MANIFEST" ]]; then
+  verify_signed --manifest "$MANIFEST" --payload-root "$REPO_ROOT" || {
+    echo "ERROR: payload signature/SHA-256 verification failed; nothing installed." >&2
+    exit 1
+  }
+elif [[ "$ALLOW_UNSIGNED_DEV" -eq 1 ]]; then
+  echo "WARNING: --allow-unsigned-dev: installing UNVERIFIED local tree." >&2
+else
+  echo "ERROR: no signed manifest found (orbit-manifest.json). Refusing unverified install." >&2
+  echo "Release installs include a signed manifest; developers may pass --allow-unsigned-dev for a local tree." >&2
+  exit 1
+fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] Would back up existing install to $BACKUPS_ROOT/pre-install-<timestamp> with SHA-256 manifest and verify it before overwriting"

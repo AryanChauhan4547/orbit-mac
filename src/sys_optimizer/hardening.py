@@ -51,10 +51,23 @@ def journal_recover(journal_path: str = JOURNAL_FILE,
     try:
         with open(journal_path, encoding="utf-8") as fh:
             rec = json.load(fh)
+    except FileNotFoundError:
+        return {"recovered": 0, "status": "no_journal", "unresolved": 0}
     except (OSError, ValueError):
-        return {"recovered": 0, "status": "no_journal"}
-    restored, skipped = 0, 0
+        # Corrupt journal: keep it, report unresolved so destructive
+        # callers fail closed instead of proceeding blind.
+        return {"recovered": 0, "status": "journal_unreadable",
+                "unresolved": 1}
+    if not isinstance(rec, dict) or not isinstance(
+            rec.get("entries"), list):
+        return {"recovered": 0, "status": "journal_corrupt",
+                "unresolved": 1}
+    restored, skipped, unresolved_entries = 0, 0, []
     for entry in rec.get("entries") or []:
+        if not isinstance(entry, dict):
+            unresolved_entries.append(entry)
+            skipped += 1
+            continue
         original, moved = entry.get("from"), entry.get("to")
         if original and moved and not os.path.exists(original) \
                 and os.path.exists(moved):
@@ -64,13 +77,37 @@ def journal_recover(journal_path: str = JOURNAL_FILE,
                     restore_fn(moved, original)
                 else:
                     shutil.move(moved, original)
-                restored += 1
+                if os.path.exists(original):
+                    restored += 1
+                else:
+                    unresolved_entries.append(entry)
+                    skipped += 1
             except OSError:
+                unresolved_entries.append(entry)
                 skipped += 1
-        else:
+        elif original and os.path.exists(original):
+            skipped += 1  # already in place: resolved, nothing to do
+        elif original and moved and not os.path.exists(moved):
+            # Neither copy exists: cannot resolve; keep for audit.
+            unresolved_entries.append(entry)
             skipped += 1
+        else:
+            unresolved_entries.append(entry)
+            skipped += 1
+    if unresolved_entries:
+        # Never delete the journal while entries are unresolved.
+        rec["entries"] = unresolved_entries
+        rec["status"] = "recovery_incomplete"
+        try:
+            _write_json(journal_path, rec)
+        except OSError:
+            pass
+        return {"recovered": restored, "skipped": skipped,
+                "unresolved": len(unresolved_entries),
+                "status": "recovery_incomplete",
+                "action": rec.get("action")}
     journal_complete(journal_path)
-    return {"recovered": restored, "skipped": skipped,
+    return {"recovered": restored, "skipped": skipped, "unresolved": 0,
             "status": "rolled_back", "action": rec.get("action")}
 
 
@@ -231,20 +268,63 @@ def verify_release(manifest: Dict[str, Any], artifact_path: str,
     signed manifest before any update is applied. No verification,
     no update."""
     expected = manifest.get("sha256") or ""
+    if manifest.get("artifact") != os.path.basename(artifact_path):
+        return {"ok": False, "reason": "artifact_name_mismatch"}
     if not verify_sha256(artifact_path, expected):
         return {"ok": False, "reason": "sha256_mismatch"}
-    sig_hex = manifest.get("signature_hex") or ""
-    signed_payload = "{}:{}:{}".format(
-        manifest.get("version"), manifest.get("artifact"), expected)
-    try:
-        ok = ed25519_verify(bytes.fromhex(public_key_hex),
-                            signed_payload.encode(),
-                            bytes.fromhex(sig_hex))
-    except ValueError:
-        ok = False
-    if not ok:
+    if not _manifest_signature_ok(manifest, public_key_hex):
         return {"ok": False, "reason": "signature_invalid"}
     return {"ok": True, "version": manifest.get("version")}
+
+
+def _manifest_signature_ok(manifest: Dict[str, Any],
+                           public_key_hex: str) -> bool:
+    """v2 manifests sign canonical JSON; v1 signed
+    "version:artifact:sha256". Either must verify exactly."""
+    sig_hex = manifest.get("signature_hex") or ""
+    body = {k: manifest.get(k) for k in
+            ("version", "artifact", "sha256", "files")
+            if manifest.get(k) is not None}
+    payloads = [
+        json.dumps(body, sort_keys=True, separators=(",", ":")).encode(),
+        "{}:{}:{}".format(manifest.get("version"),
+                          manifest.get("artifact"),
+                          manifest.get("sha256")).encode(),
+    ]
+    for payload in payloads:
+        try:
+            if ed25519_verify(bytes.fromhex(public_key_hex), payload,
+                              bytes.fromhex(sig_hex)):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def verify_payload(manifest: Dict[str, Any], root: str,
+                   public_key_hex: str = RELEASE_PUBLIC_KEY_HEX
+                   ) -> Dict[str, Any]:
+    """Verify an extracted/cloned payload tree against a signed v2
+    manifest (per-file SHA-256 + Ed25519). Fail-closed."""
+    files = manifest.get("files")
+    if not isinstance(files, dict) or not files:
+        return {"ok": False, "reason": "no_payload_file_list"}
+    if not _manifest_signature_ok(manifest, public_key_hex):
+        return {"ok": False, "reason": "signature_invalid"}
+    if manifest.get("artifact") == "payload":
+        digest = hashlib.sha256(json.dumps(
+            files, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        if digest != str(manifest.get("sha256") or "").lower():
+            return {"ok": False, "reason": "payload_digest_mismatch"}
+    for rel, expected in sorted(files.items()):
+        path = os.path.join(root, rel)
+        if os.path.islink(path) or not os.path.isfile(path):
+            return {"ok": False, "reason": "payload_missing:" + rel}
+        if not verify_sha256(path, str(expected)):
+            return {"ok": False, "reason": "payload_hash_mismatch:" + rel}
+    return {"ok": True, "version": manifest.get("version"),
+            "files": len(files)}
 
 
 # ------------------------------------------------------- benchmark regression
@@ -309,11 +389,26 @@ def safe_mode_activate(reason: str, path: str = SAFE_MODE_FILE) -> None:
 
 
 def safe_mode_active(path: str = SAFE_MODE_FILE) -> bool:
+    """Missing file = inactive. Corrupt/unreadable state = ACTIVE
+    (fail-closed): unknown safety state must block destructive work."""
     try:
         with open(path, encoding="utf-8") as fh:
-            return bool(json.load(fh).get("active"))
-    except (OSError, ValueError):
+            data = json.load(fh)
+    except FileNotFoundError:
         return False
+    except (OSError, ValueError):
+        return True
+    if not isinstance(data, dict) or "active" not in data:
+        return True
+    value = data.get("active")
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return True
 
 
 def macos_compatibility(version: Optional[str] = None,

@@ -58,7 +58,9 @@ def _auto_actions_paused(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
     sweep, housekeeping and heavy cleanup ran despite the stop).
     Explicit manual invocations (--clean, --self-heal, --dev-cache
     --confirm, approval decisions) are not automatic and stay allowed.
-    Fail-open: if the check itself fails, the loop behaves as before.
+    Fail-closed: if any check itself fails or state is
+    unreadable/corrupt, automatic destructive actions are paused;
+    telemetry/reporting still run.
     """
     state: Dict[str, Any] = {"paused": False, "emergency_stop": False,
                              "safe_mode": False, "reason": None}
@@ -69,7 +71,9 @@ def _auto_actions_paused(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
                          reason="emergency_disable_sentinel")
             return state
     except Exception:
-        pass
+        state.update(paused=True, safe_mode=True,
+                     reason="safety_unverified:emergency_check_failed")
+        return state
     try:
         from sys_optimizer import intelligence as _intel
 
@@ -78,7 +82,9 @@ def _auto_actions_paused(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
                          reason="emergency_stop")
             return state
     except Exception:
-        pass
+        state.update(paused=True, safe_mode=True,
+                     reason="safety_unverified:emergency_stop_check_failed")
+        return state
     try:
         from sys_optimizer import hardening as _hard
 
@@ -92,7 +98,9 @@ def _auto_actions_paused(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
                          reason="safe_mode_macos_incompatible")
             return state
     except Exception:
-        pass
+        state.update(paused=True, safe_mode=True,
+                     reason="safety_unverified:safe_mode_check_failed")
+        return state
     return state
 
 
@@ -2570,6 +2578,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         # persistence below still run; explicit --clean heavy cleanup
         # is a manual invocation and stays allowed.
         _pause = _auto_actions_paused(cfg)
+        if int((_journal_recovery or {}).get("unresolved") or 0) > 0:
+            _pause = {"paused": True, "emergency_stop": False,
+                      "safe_mode": True,
+                      "reason": "safety_unverified:journal_unresolved"}
         _paused = bool(_pause.get("paused"))
         _sec_tiers: List[Dict[str, Any]] = []
         if int((_journal_recovery or {}).get("recovered") or 0) > 0:

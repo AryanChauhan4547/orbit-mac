@@ -31,6 +31,7 @@ IDLE_APP_STATE_FILE = os.path.join(OPT_DIR, "idle_apps.json")
 CONF_FILE = os.path.join(HOME, ".config", "sys-optimizer.conf")
 RUNTIME_CONF = os.path.join(HOME, ".config", "sys-optimizer.runtime")
 EMERGENCY_DISABLE_FILE = os.path.join(HOME, ".config", "sys-optimizer.emergency-disable")
+SAFE_MODE_FILE = os.path.join(OPT_DIR, "safe_mode.json")
 
 LAUNCHAGENT_LABEL = "com.user.sys-optimizer"
 LAUNCHAGENT_PLIST = os.path.join(
@@ -232,17 +233,101 @@ _VALID_GOVERNOR_MODES = {
 }
 
 
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+_FALSE_VALUES = {"0", "false", "no", "off", ""}
+
+
+def _flag_state(value: Any) -> Optional[bool]:
+    """True/False for a recognised flag value, None if unrecognised.
+
+    Unrecognised values are a safety-check failure: callers that gate
+    destructive actions must fail closed, never guess "off".
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    text = str(value).strip().lower()
+    if text in _TRUE_VALUES:
+        return True
+    if text in _FALSE_VALUES:
+        return False
+    return None
+
+
 def is_emergency_disabled(
     cfg: Optional[Dict[str, Any]] = None,
     sentinel_path: str = EMERGENCY_DISABLE_FILE,
 ) -> bool:
-    """Return True when ORBIT automatic optimization is paused via config or emergency sentinel file."""
-    if cfg is not None and int(cfg.get("ORBIT_EMERGENCY_DISABLE", 0)) == 1:
-        return True
+    """Emergency sentinel/config check, fail-closed.
+
+    The sentinel file is checked first so a malformed config value can
+    never lose sentinel protection. An unrecognised config value or an
+    unreadable sentinel state counts as disabled (paused), not as off.
+    """
     try:
-        return os.path.exists(sentinel_path)
+        os.lstat(sentinel_path)
+        return True
+    except FileNotFoundError:
+        pass
     except OSError:
-        return False
+        return True
+    if cfg is not None and "ORBIT_EMERGENCY_DISABLE" in cfg:
+        state = _flag_state(cfg.get("ORBIT_EMERGENCY_DISABLE"))
+        if state is None:
+            return True
+        if state:
+            return True
+    return False
+
+
+def destructive_blocked_reason(
+    cfg: Optional[Dict[str, Any]] = None,
+    env: Optional[Dict[str, Any]] = None,
+    sentinel_path: str = EMERGENCY_DISABLE_FILE,
+    safe_mode_path: str = SAFE_MODE_FILE,
+) -> Optional[str]:
+    """Fail-closed gate for every destructive operation.
+
+    Returns a block reason, or None only when every safety check was
+    positively verified as clear. Unreadable/corrupt/unknown safety
+    state blocks destructive actions; read-only/report/notify paths
+    do not consult this gate and keep working.
+    """
+    try:
+        if is_emergency_disabled(cfg, sentinel_path=sentinel_path):
+            return "emergency_stop"
+        env = os.environ if env is None else env
+        for key in ("PERF_PLUS_EMERGENCY_STOP", "ORBIT_EMERGENCY_DISABLE"):
+            if key in env:
+                state = _flag_state(env.get(key))
+                if state is None:
+                    return "safety_unverified:bad_env_flag"
+                if state:
+                    return "emergency_stop"
+        if cfg is not None and "PERF_PLUS_EMERGENCY_STOP" in cfg:
+            state = _flag_state(cfg.get("PERF_PLUS_EMERGENCY_STOP"))
+            if state is None:
+                return "safety_unverified:bad_cfg_flag"
+            if state:
+                return "emergency_stop"
+        try:
+            with open(safe_mode_path, encoding="utf-8") as fh:
+                safe = json.load(fh)
+        except FileNotFoundError:
+            safe = {"active": False}
+        except (OSError, ValueError):
+            return "safety_unverified:safe_mode_unreadable"
+        if not isinstance(safe, dict) or "active" not in safe:
+            return "safety_unverified:safe_mode_corrupt"
+        active = _flag_state(safe.get("active"))
+        if active is None:
+            return "safety_unverified:safe_mode_corrupt"
+        if active:
+            return "safe_mode"
+    except Exception:
+        return "safety_unverified:check_failed"
+    return None
 
 
 def load_config(

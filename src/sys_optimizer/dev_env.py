@@ -327,6 +327,18 @@ def perform_colima_idle_check(
     dry_run: bool = False,
 ) -> Dict[str, Any]:
     """Stop idle Colima VM (respecting active docker commands) or clean stale watcher."""
+    if not dry_run:
+        try:
+            from sys_optimizer.core import destructive_blocked_reason
+            blocked = destructive_blocked_reason(cfg)
+        except Exception:
+            blocked = "safety_unverified:gate_unavailable"
+        if blocked:
+            colima = probe_colima(cfg, power, deep_probe=False)
+            return {"colima": colima, "actions": [],
+                    "messages": ["Destructive actions blocked "
+                                 "(fail-closed): " + blocked],
+                    "destructive_blocked": blocked}
     colima = probe_colima(cfg, power, deep_probe=True)
     now = int(time.time())
     actions: List[str] = []

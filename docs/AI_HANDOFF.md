@@ -1,3 +1,4 @@
+v2.5.2: fail-closed safety + signed manifest installer; see SAFETY_GAPS_REPORT in workspace. Publish only after macOS CI green. Rating 82/100 pending verified evidence.
 v2.5.1: final verification done, see FINAL_VERIFICATION_REPORT in workspace; rating 82/100, blockers signing/7-day/entitlements/CI queue.
 # AI HANDOFF
 

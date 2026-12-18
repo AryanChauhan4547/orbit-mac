@@ -7,7 +7,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${1:-2.2.0}"
+VERSION="${1:-2.5.2}"
 DIST_DIR="$REPO_ROOT/dist"
 STAGE_DIR="$DIST_DIR/dmg-stage"
 APP_DIR="$STAGE_DIR/ORBIT.app"
@@ -24,6 +24,9 @@ cp -R "$REPO_ROOT/config" "$APP_DIR/Contents/Resources/payload/"
 cp -R "$REPO_ROOT/launchd" "$APP_DIR/Contents/Resources/payload/"
 cp -R "$REPO_ROOT/scripts" "$APP_DIR/Contents/Resources/payload/"
 cp -p "$REPO_ROOT/LICENSE" "$APP_DIR/Contents/Resources/payload/LICENSE"
+# Signed payload manifest: install.sh verifies it (Ed25519 + SHA-256)
+# before overwriting anything. Required; fail the build without it.
+cp -p "$REPO_ROOT/orbit-manifest.json" "$APP_DIR/Contents/Resources/payload/orbit-manifest.json"
 
 # Generate Info.plist
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
@@ -42,7 +45,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <key>CFBundleName</key>
   <string>ORBIT</string>
   <key>CFBundleDisplayName</key>
-  <string>ORBIT 2.2</string>
+  <string>ORBIT ${VERSION}</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -70,14 +73,18 @@ LOG_DIR="$HOME/.local/share/sys-optimizer/logs"
 mkdir -p "$LOG_DIR"
 APP_LOG="$LOG_DIR/orbit-app.log"
 
-# First-run (or upgrade) bootstrap: install ORBIT into ~/.local + LaunchAgent if missing
-if [[ ! -x "$HOME/.local/bin/orbit-ui" || ! -x "$HOME/.local/bin/sysopt" ]]; then
+# First-run / upgrade bootstrap: install when missing OR when the
+# installed version differs from this payload (install.sh verifies
+# the signed manifest first and backs up the previous install).
+PAYLOAD_VERSION="__ORBIT_VERSION__"
+INSTALLED_VERSION="$(cat "$HOME/.local/share/sys-optimizer/installed-version.txt" 2>/dev/null || echo none)"
+if [[ ! -x "$HOME/.local/bin/orbit-ui" || ! -x "$HOME/.local/bin/sysopt" || "$INSTALLED_VERSION" != "$PAYLOAD_VERSION" ]]; then
   if command -v osascript >/dev/null 2>&1; then
-    osascript -e 'display notification "Setting up ORBIT 2.2 background optimizer & web dashboard..." with title "ORBIT 2.2"' >/dev/null 2>&1 || true
+    osascript -e "display notification \"Setting up ORBIT $PAYLOAD_VERSION background optimizer & web dashboard...\" with title \"ORBIT $PAYLOAD_VERSION\"" >/dev/null 2>&1 || true
   fi
-  bash "$PAYLOAD/scripts/install.sh" >> "$APP_LOG" 2>&1 || {
+  ORBIT_VERSION="$PAYLOAD_VERSION" bash "$PAYLOAD/scripts/install.sh" >> "$APP_LOG" 2>&1 || {
     if command -v osascript >/dev/null 2>&1; then
-      osascript -e 'display dialog "ORBIT setup encountered an error. Check ~/.local/share/sys-optimizer/logs/orbit-app.log" buttons {"OK"} default button 1 with title "ORBIT 2.2"' >/dev/null 2>&1 || true
+      osascript -e "display dialog \"ORBIT setup encountered an error. Check ~/.local/share/sys-optimizer/logs/orbit-app.log\" buttons {\"OK\"} default button 1 with title \"ORBIT $PAYLOAD_VERSION\"" >/dev/null 2>&1 || true
     fi
     exit 1
   }
@@ -92,6 +99,7 @@ fi
 exec "$HOME/.local/bin/orbit-ui" >> "$APP_LOG" 2>&1
 LAUNCHER
 
+sed -i '' "s/__ORBIT_VERSION__/${VERSION}/g" "$APP_DIR/Contents/MacOS/ORBIT" 2>/dev/null || sed -i "s/__ORBIT_VERSION__/${VERSION}/g" "$APP_DIR/Contents/MacOS/ORBIT"
 chmod 755 "$APP_DIR/Contents/MacOS/ORBIT"
 chmod 755 "$APP_DIR/Contents/Resources/payload/scripts/"*.sh \
           "$APP_DIR/Contents/Resources/payload/bin/"*
@@ -99,7 +107,7 @@ chmod 755 "$APP_DIR/Contents/Resources/payload/scripts/"*.sh \
 # Add /Applications symlink & clean README note in DMG
 ln -s /Applications "$STAGE_DIR/Applications"
 cat > "$STAGE_DIR/HOW TO RUN.txt" <<'TXT'
-ORBIT 2.2 for macOS (Zero-Sudo)
+ORBIT ${VERSION} for macOS (Zero-Sudo)
 ===============================
 
 1. Drag ORBIT.app to Applications (or double-click ORBIT.app directly).
@@ -108,10 +116,10 @@ ORBIT 2.2 for macOS (Zero-Sudo)
 3. ORBIT will automatically:
    - Install sysopt & orbit-ui into ~/.local/bin
    - Start the 300s background LaunchAgent (com.user.sys-optimizer)
-   - Open your live ORBIT 2.2 Web Dashboard at http://127.0.0.1:47821/
+   - Open your live ORBIT Web Dashboard at http://127.0.0.1:47821/
 
 Prefer Terminal? Run:
-  curl -fsSL https://raw.githubusercontent.com/AryanChauhan4547/orbit-mac/main/scripts/quick-install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/AryanChauhan4547/orbit-mac/v${VERSION}/scripts/quick-install.sh | bash
 TXT
 
 # Ad-hoc sign ORBIT.app so Apple Silicon / macOS validates bundle integrity cleanly

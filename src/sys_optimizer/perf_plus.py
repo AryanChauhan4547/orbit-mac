@@ -39,6 +39,20 @@ DNS_SWITCH_MIN_GAIN_PCT = 20.0
 FREE_SPACE_FLOOR_PCT = 15.0
 
 
+def _destructive_blocked(cfg=None):
+    """Own fail-closed check for destructive subsystems.
+
+    Each destructive cycle consults this itself instead of relying
+    solely on the CLI caller gate. Unknown/corrupt safety state
+    blocks; report/notify behaviour remains available.
+    """
+    try:
+        from sys_optimizer.core import destructive_blocked_reason
+        return destructive_blocked_reason(cfg)
+    except Exception:
+        return "safety_unverified:gate_unavailable"
+
+
 # ---------------------------------------------------------------- culprit
 def should_name_culprit(pressure: Any, free_pct: Any,
                         swap_delta_bytes: Any = 0) -> bool:
@@ -715,8 +729,10 @@ def auto_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
     manifest = dict(manifest, items=tier_a, item_count=len(tier_a),
                     total_bytes=sum(int(i.get("size_bytes") or 0)
                                     for i in tier_a))
-    report_only = dry_run or mode_cfg == "report"
+    blocked = _destructive_blocked(cfg)
+    report_only = dry_run or mode_cfg == "report" or bool(blocked)
     result = {"ran": True, "kind": due["kind"] or "dry_run",
+              "destructive_blocked": blocked,
               "report_only": report_only,
               "disk_pressure_report": due["disk_pressure_report"],
               "manifest": manifest, "actions": []}
@@ -1662,6 +1678,9 @@ def ram_guard_cycle(now: Optional[float] = None,
     mode = ram_guard_mode(cfg)
     if mode == "off":
         return {"ran": False, "reason": "disabled_by_config", "actions": []}
+    blocked = _destructive_blocked(cfg)
+    if blocked and mode == "full":
+        mode = "notify"  # fail-closed: alert, never quit
     quiet = int(cfg.get("QUIET_ALERTS", 0) or 0) != 0
     state = _load_state(state_path)
     actions: List[str] = []
@@ -1898,13 +1917,17 @@ def _is_project_dir(path: str) -> bool:
     """Source/project tree: .git dir OR file (worktree), manifests,
     Xcode projects. Never scanned for duplicates."""
     for marker in _PROJECT_MARKERS:
-        if os.path.exists(os.path.join(path, marker)):
+        if os.path.lexists(os.path.join(path, marker)):
             return True
     try:
         return any(fn.endswith((".xcodeproj", ".xcworkspace"))
                    for fn in os.listdir(path))
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        # Unreadable directory: cannot prove it is NOT a project.
+        # Treat as protected (fail-closed).
+        return os.path.isdir(path)
 
 
 def scan_duplicate_candidates(home: str = HOME,
@@ -2233,7 +2256,9 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
         os.environ.get("PERF_PLUS_DUP_VISUAL", "0"))).lower() in (
             "1", "true", "yes")
     first_run = not state.get("dup_crosscheck_v1")
-    report_only = dry_run or mode_cfg == "report" or first_run
+    blocked = _destructive_blocked(cfg)
+    report_only = (dry_run or mode_cfg == "report" or first_run
+                   or bool(blocked))
     img_report = list(img_remove)
     if not visual_auto and not report_only:
         img_remove, img_bytes = [], 0
@@ -3100,6 +3125,8 @@ def security_guard_cycle(now: Optional[float] = None,
     import signal as _signal
     now = time.time() if now is None else now
     mode = security_guard_mode(cfg)
+    if _destructive_blocked(cfg) and mode == "full":
+        mode = "notify"  # fail-closed: alert/record, never kill/quarantine
     if mode == "off":
         return {"ran": False, "reason": "disabled_by_config",
                 "actions": [], "alerts": [], "quarantined": [],
@@ -3685,13 +3712,40 @@ DUP_INCIDENT_MANIFESTS = ("dup-undo-20261218-192853.json",
 
 
 def _file_open_by_process(path: str, runner=None) -> Optional[bool]:
-    """True/False, None if lsof unavailable (check noted, not blocking)."""
+    """True/False, None if in-use status cannot be verified.
+
+    None BLOCKS removal in crosscheck_removal (fail-closed): an
+    unavailable lsof must never be read as "not open". On Linux
+    without lsof, /proc/*/fd is scanned as an equivalent check.
+    """
     run = runner or _sec_run
     try:
         rc, out = run(["lsof", "-nP", "--", path], timeout=5.0)
         if rc == 0 and len((out or "").splitlines()) > 1:
             return True
         if rc in (0, 1):
+            return False
+    except Exception:
+        pass
+    # Fallback: Linux /proc fd scan (equivalent in-use evidence).
+    try:
+        target = os.path.realpath(path)
+        if os.path.isdir("/proc"):
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                fd_dir = os.path.join("/proc", pid, "fd")
+                try:
+                    fds = os.listdir(fd_dir)
+                except OSError:
+                    continue
+                for fd in fds:
+                    try:
+                        if os.path.realpath(os.path.join(
+                                fd_dir, fd)) == target:
+                            return True
+                    except OSError:
+                        continue
             return False
     except Exception:
         pass
@@ -3746,6 +3800,17 @@ def crosscheck_removal(path: str, expected_size=None, expected_hash=None,
         checks[reason] = False
         return {"ok": False, "skip_reason": reason, "checks": checks,
                 "path": path, "keep_path": keep_path}
+    # 0. Emergency-stop / safe-mode fail-closed gate. Every removal
+    # path in every subsystem routes through here, so no caller can
+    # bypass it by forgetting its own check.
+    try:
+        from sys_optimizer.core import destructive_blocked_reason
+        blocked = destructive_blocked_reason()
+    except Exception:
+        blocked = "safety_unverified:gate_unavailable"
+    checks["destructive_gate"] = blocked or "clear"
+    if blocked:
+        return fail("destructive_blocked:" + blocked)
     # 3. Protected cross-check (re-run at removal time)
     if scope == "dup":
         hit = _protected_parent_hit(path, home)
@@ -3792,6 +3857,8 @@ def crosscheck_removal(path: str, expected_size=None, expected_hash=None,
     digest = None
     if os.path.isfile(path):
         digest = hash_fn(path)
+        if not digest:
+            return fail("identity_hash_unavailable")
         if expected_hash and digest != expected_hash:
             return fail("identity_hash_changed")
     checks["identity"] = True
@@ -3805,6 +3872,8 @@ def crosscheck_removal(path: str, expected_size=None, expected_hash=None,
             return fail("keep_copy_missing")
         keep_digest = hash_fn(keep_path)
         checks["keep_sha256"] = keep_digest
+        if not keep_digest:
+            return fail("keep_copy_hash_unavailable")
         if expected_hash and keep_digest != expected_hash:
             return fail("keep_copy_hash_mismatch")
         if digest and keep_digest and scope == "dup" \
@@ -3814,9 +3883,14 @@ def crosscheck_removal(path: str, expected_size=None, expected_hash=None,
     # 4. In-use cross-check
     if now - st.st_mtime < CROSSCHECK_RECENT_SEC and scope == "dup":
         return fail("recently_modified")
-    is_open = open_fn(path) if open_fn else _file_open_by_process(path)
+    try:
+        is_open = open_fn(path) if open_fn else _file_open_by_process(path)
+    except Exception:
+        is_open = None
     checks["open_check"] = ("unavailable" if is_open is None
                             else not is_open)
+    if is_open is None:
+        return fail("open_check_unavailable")
     if is_open:
         return fail("open_by_process")
     checks["in_use"] = True

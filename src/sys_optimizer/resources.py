@@ -666,6 +666,18 @@ def perform_orphan_sweep(
     dry_run: bool = False,
 ) -> Dict[str, Any]:
     """Terminate allowlisted ppid=1 idle orphan processes cleanly."""
+    if not dry_run:
+        try:
+            from sys_optimizer.core import destructive_blocked_reason
+            blocked = destructive_blocked_reason(cfg)
+        except Exception:
+            blocked = "safety_unverified:gate_unavailable"
+        if blocked:
+            return {"candidates": [], "killed": 0, "signaled": 0,
+                    "skipped": [], "actions": [],
+                    "messages": ["Destructive actions blocked "
+                                 "(fail-closed): " + blocked],
+                    "destructive_blocked": blocked}
     candidates = find_orphan_candidates(min_etime=cfg["ORPHAN_MIN_ETIME"])
     killed = 0
     signaled = 0

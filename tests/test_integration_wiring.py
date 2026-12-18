@@ -372,14 +372,14 @@ class HelperTest(unittest.TestCase):
             self.assertEqual(actions, [])
             self.assertTrue(os.path.isdir(folder))  # stays in Trash
 
-    def test_pause_and_journal_helpers_fail_open(self):
+    def test_pause_and_journal_helpers_fail_closed(self):
         with mock.patch.object(intelligence, "emergency_stop_active",
                                side_effect=RuntimeError("boom")), \
                 mock.patch.object(hardening, "safe_mode_active",
                                   side_effect=RuntimeError("boom")), \
                 mock.patch.object(hardening, "journal_recover",
                                   side_effect=RuntimeError("boom")):
-            self.assertFalse(cli._auto_actions_paused({})["paused"])
+            self.assertTrue(cli._auto_actions_paused({})["paused"])  # fail-closed v2.5.2
             self.assertEqual(
                 cli._startup_journal_recovery()["recovered"], 0)
 
