@@ -1,4 +1,4 @@
-v2.5.2 (2026-12-18): 362 pass / 0 fail / 0 skip VM unittest discover. Critical fail-closed + signed-installer suite tests/test_safety_failclosed_v252.py. macOS CI status recorded in SAFETY_GAPS_REPORT (workspace). Skips never counted as pass.
+v2.5.2 (2026-12-18): 363 pass / 0 fail / 0 skip VM unittest discover. Critical fail-closed + signed-installer suite tests/test_safety_failclosed_v252.py. macOS CI status recorded in SAFETY_GAPS_REPORT (workspace). Skips never counted as pass.
 v2.5.1 final verification (2026-12-18): 345 pass / 0 fail / 0 skip VM unittest discover 12.7s. macOS CI: v2.4.0/v2.3.0-release/v2.2.2-release jobs cancelled in runner queue after 15m with 0 steps executed (infrastructure queue starvation, not test failure); latest runs queued at verification time. Skips never counted as pass.
 # TEST RESULTS
 

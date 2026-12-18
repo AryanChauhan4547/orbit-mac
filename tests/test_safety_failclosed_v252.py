@@ -248,6 +248,24 @@ class TestSignedInstaller(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_installer_refuses_downgrade(self):
+        td = tempfile.mkdtemp(prefix="orbit_down_")
+        try:
+            share = os.path.join(td, ".local/share/sys-optimizer")
+            os.makedirs(share)
+            with open(os.path.join(share, "installed-version.txt"),
+                      "w") as fh:
+                fh.write("9.9.9\n")
+            env = dict(os.environ, HOME=td)
+            res = subprocess.run(
+                ["bash", os.path.join(REPO, "scripts", "install.sh"),
+                 "--dry-run", "--no-launchd"],
+                capture_output=True, text=True, timeout=60, env=env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("refusing downgrade", res.stdout + res.stderr)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

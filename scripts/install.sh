@@ -13,6 +13,7 @@ MANIFEST=""
 ARTIFACT=""
 ARTIFACT_MANIFEST=""
 ALLOW_UNSIGNED_DEV=0
+ALLOW_DOWNGRADE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -22,6 +23,7 @@ while [[ $# -gt 0 ]]; do
     --artifact) ARTIFACT="${2:-}"; shift 2 ;;
     --artifact-manifest) ARTIFACT_MANIFEST="${2:-}"; shift 2 ;;
     --allow-unsigned-dev) ALLOW_UNSIGNED_DEV=1; shift ;;
+    --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
     --rollback)
       ROLLBACK=1; shift
       if [[ $# -gt 0 && "$1" != --* ]]; then ROLLBACK_DIR="$1"; shift; fi
@@ -41,6 +43,9 @@ Usage: ./scripts/install.sh [OPTIONS]
   --allow-unsigned-dev
                      Developer-only: install a local tree with no signed
                      manifest. Never use for release installs.
+  --allow-downgrade  Permit installing an older version over a newer
+                     install (anti-downgrade/replay protection is on
+                     by default; --rollback is the supported path).
   --rollback [DIR]   Restore previous install from backup DIR
                      (default: ~/.local/share/sys-optimizer/backups/previous-install)
                      Verifies backup hashes first; never touches user
@@ -430,6 +435,18 @@ else
   echo "ERROR: no signed manifest found (orbit-manifest.json). Refusing unverified install." >&2
   echo "Release installs include a signed manifest; developers may pass --allow-unsigned-dev for a local tree." >&2
   exit 1
+fi
+
+# Anti-downgrade / replay protection: refuse to install an older
+# signed release over a newer install (rollback stays available).
+INSTALLED_VERSION="$(cat "$OPT_SHARE/installed-version.txt" 2>/dev/null || echo "")"
+if [[ -n "$INSTALLED_VERSION" && "$ALLOW_DOWNGRADE" -eq 0 ]]; then
+  NEWEST="$(printf '%s\n%s\n' "$INSTALLED_VERSION" "$ORBIT_VERSION" | sort -V | tail -1)"
+  if [[ "$NEWEST" == "$INSTALLED_VERSION" && "$INSTALLED_VERSION" != "$ORBIT_VERSION" ]]; then
+    echo "ERROR: installed version $INSTALLED_VERSION is newer than $ORBIT_VERSION; refusing downgrade." >&2
+    echo "Use --rollback to restore the previous install, or --allow-downgrade if you really mean it." >&2
+    exit 1
+  fi
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then

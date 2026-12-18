@@ -1,7 +1,7 @@
 {
   "version": "2.5.2",
   "artifact": "payload",
-  "sha256": "416655f395d78c6e6fc5479e5e4f80536fccb1b2024607d2bd8122114688da56",
+  "sha256": "eef8ffec1bed8f2fba972112c360a25ad4aff0d4e5165c7ceeda78ee82e491af",
   "files": {
     "src/sys_optimizer/__init__.py": "572b147071e058c11400a72b4b0b38e599dc2f3de29026623f5fd8bc73003700",
     "src/sys_optimizer/__main__.py": "251fbaa4f3fe8dbdd6a20dd97e86b05c27f0a30f30a88eb945735dd8ef3530c9",
@@ -36,7 +36,7 @@
     "bin/sys-auto-optimize": "079a51bc2bd932c4bf19ae1b40beaa63f675529abf588c5faa5102f69ba76b1a",
     "bin/orbit-ui": "d01e9c9a2ec68ff520bbeec6b7f97ae0c1080f977cb6fe0f83c8fc3b26e32d9c",
     "bin/orbit-verify-gates": "fa3ab2f3f1620cbaf2bb3fd649416b036ed0bd2d16566ad35b07b5073fc7128a",
-    "scripts/install.sh": "6768b6dd76d3738f17d8f72b264d184ea9c7ecb954300e8511f495d509ddb33d",
+    "scripts/install.sh": "862700252e6acbf10074f173b991488240867d964d0d5b2c9005504a4bd361b0",
     "scripts/uninstall.sh": "4677051b97288887ae6ead1ed17eb582dc5295b0d0a51b3e3f07cf990596471a",
     "scripts/quick-install.sh": "63fc3b175987bfc4647418d2658abd00252f8c5ecef0ca93039bf5b4bb22b191",
     "scripts/verify-release.py": "719e42d7fdd1dc7f3e0dbc51e4b51af7edb0dabda0d12d1cf16eac5f9c90776f",
@@ -44,5 +44,5 @@
     "launchd/com.user.sys-optimizer.plist.template": "83ff40d1529057623341fc66c3f782d1e80210bed2d369c477b1c4ea4ea754ef",
     "launchd/com.user.sys-optimizer.watchdog.plist.template": "1902b764d4b6cefc221f2ebad44e07294913c194f6359ba91688d79e0b049016"
   },
-  "signature_hex": "9dbde160412a2c7eecb9fcc1c86512ac8bf6550a4f0b1560d0250f0ce13f9304e1cafcac56981b84b6364ab6ccaff242ae84972334c21eef7e0a81e998d88f01"
+  "signature_hex": "5d75df3bcddb91cab005505e99b9e5bc7cdb52cb117906c89d20e3b0a09459e21de7fbdfe6d880deea5a4c43fe14d5b5dce7aec0637868cdf1f29fe9083f410f"
 }

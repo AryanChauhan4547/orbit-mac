@@ -6,7 +6,7 @@
 - Cross-check: unavailable lsof (with /proc fallback), hash failure, unreadable project dir all block removal
 - Installer + quick-install enforce Ed25519 + SHA-256 signed payload manifest (orbit-manifest.json, per-file hashes) before overwriting; tampered/unsigned aborts with no partial install; quick-install pinned to signed tag
 - CI: concurrency cancel superseded, Ubuntu portable suite + macOS smoke; release workflow is build-proof only (no second unsigned DMG in releases)
-- Tests: 362 pass / 0 fail / 0 skip VM
+- Tests: 363 pass / 0 fail / 0 skip VM
 ## v2.5.1 (2026-12-18) final verification patch
 - DMG rebuilt to include emergency-disable sentinel fix (9f669a3) missing from v2.5.0 asset
 - UI placeholder defaults removed: missing data shows unavailable, never fabricated values
