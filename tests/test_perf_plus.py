@@ -588,13 +588,13 @@ class DuplicateCleanerTests(unittest.TestCase):
         self.write("Documents/repo/file.bin", data)
         # repo dir has .git -> whole repo skipped; create marker properly
         self.write("Documents/MyApp.app/Contents/big.bin", data)
-        self.write("Documents/small.bin", b"x" * 1000)  # <1MB non-image
+        self.write("Documents/empty.bin", b"")  # 0-byte marker, excluded
         cands = pp.scan_duplicate_candidates(home=self.home)
         paths = [c["path"] for c in cands]
         self.assertFalse(any("Library" in p for p in paths))
         self.assertFalse(any(".hidden" in p for p in paths))
         self.assertFalse(any(".app" in p for p in paths))
-        self.assertFalse(any("small.bin" in p for p in paths))
+        self.assertFalse(any("empty.bin" in p for p in paths))
 
     def test_cycle_trash_undo_budget_killswitch(self):
         data = b"D" * (2 * 1024 * 1024)
@@ -665,12 +665,12 @@ class DuplicateCleanerTests(unittest.TestCase):
         keep, remove, hashed = pp.plan_image_dup_removal(
             images, dhash_fn=lambda p: None, dims_fn=lambda p: (0, 0))
         self.assertEqual((keep, remove, hashed), ([], [], 0))
-        # image min size 100KB in scan
-        self.write("Pictures/tiny.jpg", b"x" * 50000)
+        # no minimum size: KB images scanned too
+        self.write("Pictures/tiny.jpg", b"x" * 5000)
         self.write("Pictures/ok.jpg", b"x" * 150000)
         cands = pp.scan_duplicate_candidates(home=self.home)
         paths = [c["path"] for c in cands]
-        self.assertFalse(any("tiny.jpg" in p for p in paths))
+        self.assertTrue(any("tiny.jpg" in p for p in paths))
         self.assertTrue(any("ok.jpg" in p for p in paths))
 
     def test_weekly_summary_ram_and_dup_metrics(self):
@@ -716,3 +716,22 @@ class DuplicateCleanerTests(unittest.TestCase):
             images, gray_fn=lambda p: grays[os.path.basename(p)],
             dims_fn=lambda p: (1920, 1080))
         self.assertEqual(remove, [])
+
+    def test_kb_size_duplicates_removed(self):
+        data = b"small but exact" * 100  # ~1.5KB
+        self.write("Downloads/note.txt", data)
+        self.write("Documents/note.txt", data)
+        img = b"\xff\xd8" + b"i" * 3000
+        self.write("Downloads/pic.jpg", img)
+        self.write("Pictures/pic.jpg", img)
+        trash = os.path.join(self.tmp, "Trash2")
+        r = pp.dup_clean_cycle(
+            now=self.now, cfg={}, home=self.home,
+            state_path=os.path.join(self.tmp, "state2.json"),
+            trash_dir=trash, undo_dir=os.path.join(self.tmp, "undo2"),
+            dhash_fn=lambda p: None, dims_fn=lambda p: (0, 0))
+        moved = [m["from"] for m in r["moved"]]
+        self.assertEqual(len(moved), 2)
+        self.assertTrue(any("Downloads" in m for m in moved))
+        self.assertEqual(pp.DUP_MAX_FILES_PER_RUN, 1000)
+        self.assertEqual(pp.DUP_MIN_BYTES, 1)

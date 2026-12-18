@@ -1243,10 +1243,13 @@ def ram_guard_cycle(now: Optional[float] = None,
 # undo only, never unlink. Weekly deep scan, budgeted, kill-switch.
 import hashlib as _hashlib
 
-DUP_MIN_BYTES = 1024 * 1024
-DUP_IMAGE_MIN_BYTES = 100 * 1024
+# No minimum size (Aryan 2026-12-18: KB files bhi scan honge).
+# Only 0-byte files excluded: all empty files are trivially identical
+# and often act as markers/placeholders.
+DUP_MIN_BYTES = 1
+DUP_IMAGE_MIN_BYTES = 1
 DUP_MAX_BYTES_PER_RUN = 2 * 1024 ** 3
-DUP_MAX_FILES_PER_RUN = 100
+DUP_MAX_FILES_PER_RUN = 1000
 DUP_INTERVAL_SEC = 7 * 86400
 DUP_SCAN_BUDGET_SEC = 90.0
 DUP_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp",
