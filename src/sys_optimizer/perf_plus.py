@@ -873,3 +873,323 @@ def weekly_summary_cycle(now: float, log_lines: Sequence[str],
     _save_state(state_path, state)
     return {"ran": True, "summary": summary, "path": path,
             "actions": ["weekly_summary"]}
+
+
+# ------------------------------------------------------------ RAM guard
+# Aggressive RAM guard (2026-12-18, Aryan approved): sensitive alert with
+# culprit name + graceful quit of idle allowlisted apps. Strictly additive:
+# existing pressure alert / idle warning thresholds are untouched. Never
+# force-kill, never frontmost/protected/system, never when RAM is healthy.
+RAM_GUARD_FREE_PCT_TRIGGER = 30
+RAM_GUARD_QUIT_FREE_PCT = 35
+RAM_GUARD_SWAP_GROWTH_BYTES = 128 * 1024 * 1024
+RAM_GUARD_ALERT_COOLDOWN_SEC = 600
+RAM_GUARD_QUIT_COOLDOWN_SEC = 1800
+RAM_GUARD_IDLE_SEC = 900
+RAM_GUARD_MIN_MB = 500.0
+RAM_GUARD_MAX_CPU_PCT = 5.0
+RAM_GUARD_ALLOWLIST_FILE = os.path.join(
+    SHARE_DIR, "sys-optimizer", "ram_guard_allowlist.json")
+RAM_GUARD_STATE_FILE = os.path.join(
+    SHARE_DIR, "sys-optimizer", "ram_guard_state.json")
+IDLE_APP_STATE_FILE_PP = os.path.join(
+    SHARE_DIR, "sys-optimizer", "idle_apps.json")
+RAM_GUARD_DEFAULT_ALLOWLIST = [
+    "Xcode", "Terminal", "Safari", "Google Chrome", "Spotify", "Music",
+    "TV", "Podcasts", "Stremio", "GameOverlayUI",
+]
+# Notify-only, NEVER auto-quit (Aryan 2026-12-18): Codex, ChatGPT.
+RAM_GUARD_NOTIFY_ONLY = {"codex", "chatgpt"}
+RAM_GUARD_PROTECTED = {
+    "finder", "cursor", "antigravity", "codex", "chatgpt",
+    "system settings", "activity monitor", "muse", "postgres",
+    "postgres.app", "windowserver", "loginwindow", "loginwindow.app",
+    "dock", "kernel_task", "launchd", "chronod", "siri",
+    "notification centre", "notification center",
+    "sys-auto-optimize", "orbit", "colima", "limactl", "docker",
+}
+
+
+def ram_guard_mode(cfg: Optional[Dict] = None) -> str:
+    """'off' | 'notify' | 'full'. Config PERF_PLUS_RAM_GUARD, env fallback."""
+    cfg = cfg or {}
+    raw = cfg.get("PERF_PLUS_RAM_GUARD")
+    if raw is None:
+        raw = os.environ.get("PERF_PLUS_RAM_GUARD", "1")
+    v = str(raw).strip().lower()
+    if v in ("0", "off", "false", "no"):
+        return "off"
+    if v in ("notify", "notify-only", "notify_only", "report"):
+        return "notify"
+    return "full"
+
+
+def should_ram_guard_alert(pressure: Any, free_pct: Any,
+                           swap_delta_bytes: Any = 0) -> bool:
+    try:
+        if int(pressure) >= PRESSURE_TRIGGER:
+            return True
+    except (TypeError, ValueError):
+        pass
+    try:
+        if float(free_pct) < RAM_GUARD_FREE_PCT_TRIGGER:
+            return True
+    except (TypeError, ValueError):
+        pass
+    try:
+        if int(swap_delta_bytes or 0) >= RAM_GUARD_SWAP_GROWTH_BYTES:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
+def _norm_app(name: Any) -> str:
+    s = str(name or "").strip()
+    if s.lower().endswith(".app"):
+        s = s[:-4]
+    return s.strip().lower()
+
+
+def load_ram_guard_allowlist(path: str = RAM_GUARD_ALLOWLIST_FILE,
+                             create_default: bool = True) -> List[str]:
+    """Allowlist JSON: list, or {"allowlist": [...]}. Empty list disables
+    auto-quit. Missing file -> default written (Aryan can edit)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        items = data.get("allowlist") if isinstance(data, dict) else data
+        if isinstance(items, list):
+            return [str(i) for i in items if str(i).strip()]
+        return []
+    except (OSError, ValueError):
+        pass
+    if create_default:
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "allowlist": RAM_GUARD_DEFAULT_ALLOWLIST,
+                    "note": "Apps Orbit may gracefully quit when idle "
+                            ">=15m, >500MB, RAM tight. Empty list = "
+                            "auto-quit disabled. Protected apps "
+                            "(Cursor/Xcode/Terminal/etc.) are never quit "
+                            "even if listed here.",
+                }, fh, indent=2)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    return list(RAM_GUARD_DEFAULT_ALLOWLIST)
+
+
+def _is_allowlisted(row: Dict[str, Any], allowlist: Sequence[str]) -> bool:
+    name = _norm_app(row.get("name"))
+    bundle = str(row.get("bundle_id") or "").strip().lower()
+    for entry in allowlist or []:
+        e = _norm_app(entry)
+        if e and (e == name or (bundle and e == bundle)):
+            return True
+    return False
+
+
+def _is_protected(row: Dict[str, Any]) -> bool:
+    if str(row.get("category") or "").lower() == "system":
+        return True
+    return _norm_app(row.get("name")) in RAM_GUARD_PROTECTED
+
+
+def _is_frontmost(row: Dict[str, Any], frontmost: str) -> bool:
+    front = _norm_app(frontmost)
+    name = _norm_app(row.get("name"))
+    if not front or not name:
+        return False
+    return front == name or front in name or name in front
+
+
+def select_ram_guard_quit_candidate(
+        processes: Optional[Dict[str, Any]], idle_state: Optional[Dict],
+        now: float, allowlist: Sequence[str], frontmost: str = "",
+        free_pct: Any = None, pressure: Any = None,
+        idle_sec: int = RAM_GUARD_IDLE_SEC,
+        min_mb: float = RAM_GUARD_MIN_MB) -> Optional[Dict[str, Any]]:
+    """All gates must pass; returns the single biggest candidate or None.
+    RAM must be tight (free<35% or pressure>=2) — never quit when healthy."""
+    try:
+        tight = float(free_pct) < RAM_GUARD_QUIT_FREE_PCT
+    except (TypeError, ValueError):
+        tight = False
+    try:
+        tight = tight or int(pressure) >= PRESSURE_TRIGGER
+    except (TypeError, ValueError):
+        pass
+    if not tight or not allowlist:
+        return None
+    idle_state = idle_state or {}
+    best = None
+    for row in (processes or {}).get("top_coalitions") or []:
+        if _is_protected(row) or _is_frontmost(row, frontmost):
+            continue
+        if not _is_allowlisted(row, allowlist):
+            continue
+        mb = float(row.get("phys_footprint_mb") or 0)
+        cpu = float(row.get("cpu_pct") or 0)
+        if mb <= min_mb or cpu >= RAM_GUARD_MAX_CPU_PCT:
+            continue
+        key = str(row.get("coalition_key") or row.get("name") or "")
+        entry = idle_state.get(key) or {}
+        idle_since = entry.get("idle_since")
+        if idle_since is None:
+            continue
+        if now - float(idle_since) < idle_sec:
+            continue
+        cand = {"name": str(row.get("name") or "unknown"),
+                "display_name": str(row.get("name") or "unknown"),
+                "phys_footprint_mb": round(mb, 1), "cpu_pct": cpu,
+                "coalition_key": key,
+                "idle_sec": int(now - float(idle_since))}
+        # Display name without .app suffix for quit command / logs
+        disp = cand["name"]
+        if disp.lower().endswith(".app"):
+            disp = disp[:-4]
+        cand["display_name"] = disp
+        if best is None or mb > best["phys_footprint_mb"]:
+            best = cand
+    return best
+
+
+def build_quit_argv(app_name: str) -> List[str]:
+    """Graceful quit via AppleScript. Name escaped; never kill signals."""
+    safe = str(app_name or "").replace("\\", "\\\\").replace('"', '\\"')
+    return ["/usr/bin/osascript", "-e",
+            'tell application "{}" to quit'.format(safe)]
+
+
+def _default_quit_runner(argv):
+    try:
+        res = subprocess.run(argv, capture_output=True, text=True,
+                             timeout=10.0)
+        return res.returncode
+    except Exception:
+        return 1
+
+
+def ram_guard_cycle(now: Optional[float] = None,
+                    processes: Optional[Dict[str, Any]] = None,
+                    pressure: Any = None, free_pct: Any = None,
+                    swap_used_bytes: Optional[int] = None,
+                    prev_log_line: str = "", cfg: Optional[Dict] = None,
+                    frontmost: str = "",
+                    notify_fn: Optional[Callable] = None,
+                    quit_runner: Optional[Callable] = None,
+                    state_path: str = RAM_GUARD_STATE_FILE,
+                    allowlist_path: str = RAM_GUARD_ALLOWLIST_FILE,
+                    idle_state_path: str = IDLE_APP_STATE_FILE_PP,
+                    dry_run: bool = False) -> Dict[str, Any]:
+    """One RAM-guard cycle. Fail-open by caller; pure gates here.
+    Returns actions to append to the 5-min log line."""
+    now = time.time() if now is None else now
+    cfg = cfg or {}
+    mode = ram_guard_mode(cfg)
+    if mode == "off":
+        return {"ran": False, "reason": "disabled_by_config", "actions": []}
+    quiet = int(cfg.get("QUIET_ALERTS", 0) or 0) != 0
+    state = _load_state(state_path)
+    actions: List[str] = []
+    notes: List[str] = []
+
+    # Verify previous quit (process gone next cycle?)
+    pending = state.get("pending_quit") or {}
+    if pending.get("name"):
+        names = {_norm_app(r.get("name"))
+                 for r in (processes or {}).get("top_coalitions") or []}
+        if _norm_app(pending["name"]) not in names:
+            actions.append("ram_guard_verified:{}".format(
+                _clean_name(pending["name"])))
+        else:
+            actions.append("ram_guard_still_running:{}".format(
+                _clean_name(pending["name"])))
+        state.pop("pending_quit", None)
+
+    prev_swap = parse_swap_bytes(prev_log_line or "")
+    swap_delta = 0
+    if prev_swap is not None and swap_used_bytes is not None:
+        swap_delta = int(swap_used_bytes) - prev_swap
+    alert = should_ram_guard_alert(pressure, free_pct, swap_delta)
+    culprit = culprit_payload(processes)
+
+    # Idle auto-quit candidate (full mode only)
+    candidate = None
+    if mode == "full":
+        idle_state = _load_state(idle_state_path)
+        allowlist = load_ram_guard_allowlist(
+            allowlist_path, create_default=not dry_run)
+        candidate = select_ram_guard_quit_candidate(
+            processes, idle_state, now, allowlist, frontmost=frontmost,
+            free_pct=free_pct, pressure=pressure)
+        last_quit = float(state.get("last_quit_epoch") or 0)
+        if candidate and now - last_quit < RAM_GUARD_QUIT_COOLDOWN_SEC:
+            candidate = None  # 30-min cooldown between quits
+
+    quit_done = None
+    if candidate and not dry_run:
+        runner = quit_runner or _default_quit_runner
+        rc = runner(build_quit_argv(candidate["display_name"]))
+        if rc != 0:
+            # App may prompt (unsaved changes / running processes).
+            # Log and back off; never force-kill.
+            state["last_quit_epoch"] = int(now)
+            actions.append("ram_guard_quit_failed:{}".format(
+                _clean_name(candidate["display_name"])))
+        if rc == 0:
+            quit_done = candidate
+            state["last_quit_epoch"] = int(now)
+            state["pending_quit"] = {
+                "name": candidate["display_name"], "epoch": int(now),
+                "mb": candidate["phys_footprint_mb"]}
+            actions.append("ram_guard_quit:{}:{}MB".format(
+                _clean_name(candidate["display_name"]),
+                int(round(candidate["phys_footprint_mb"]))))
+    elif candidate and dry_run:
+        actions.append("ram_guard_would_quit:{}:{}MB".format(
+            _clean_name(candidate["display_name"]),
+            int(round(candidate["phys_footprint_mb"]))))
+
+    # Sensitive alert (10-min cooldown), combined with quit in one message
+    last_alert = float(state.get("last_alert_epoch") or 0)
+    alert_due = alert and (now - last_alert >= RAM_GUARD_ALERT_COOLDOWN_SEC)
+    if alert_due:
+        try:
+            free_int = int(round(float(free_pct)))
+        except (TypeError, ValueError):
+            free_int = -1
+        actions.append("ram_guard_alert:{}%".format(free_int))
+        state["last_alert_epoch"] = int(now)
+        culprit_txt = ""
+        if culprit:
+            culprit_txt = " Top: {} ({} MB).".format(
+                culprit["display_name"],
+                int(round(culprit["phys_footprint_mb"])))
+        body = "Free RAM {}%, pressure p={}.{}".format(
+            free_int, pressure, culprit_txt)
+        if quit_done:
+            body += " {} idle tha, band kar diya ({} MB free hoga).".format(
+                quit_done["display_name"],
+                int(round(quit_done["phys_footprint_mb"])))
+        notes.append(body)
+    elif quit_done:
+        notes.append(
+            "{} idle tha ({} MB), RAM tight hai isliye band kar diya.".format(
+                quit_done["display_name"],
+                int(round(quit_done["phys_footprint_mb"]))))
+
+    if notify_fn and notes and not quiet and not dry_run:
+        for body in notes:
+            notify_fn("Orbit RAM Guard", body)
+
+    if not dry_run:
+        _save_state(state_path, state)
+    return {"ran": True, "mode": mode, "alert": alert,
+            "alert_due": bool(alert_due), "candidate": candidate,
+            "quit": quit_done, "actions": actions, "notes": notes,
+            "quiet": quiet, "dry_run": dry_run}

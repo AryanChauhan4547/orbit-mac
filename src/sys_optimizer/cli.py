@@ -2566,6 +2566,37 @@ def main(argv: Optional[List[str]] = None) -> int:
                 actions.extend(_ws.get("actions") or [])
             except Exception:
                 pass
+            # Aggressive RAM guard (fail-open): sensitive alert with
+            # culprit + graceful quit of idle allowlisted apps.
+            try:
+                def _rg_notify(title, body):
+                    try:
+                        from sys_optimizer.resources import (
+                            _send_macos_notification,
+                        )
+                        _send_macos_notification(title, body)
+                    except Exception:
+                        pass
+
+                _front = ""
+                try:
+                    from sys_optimizer.resources import (
+                        _get_frontmost_app_name,
+                    )
+                    _front = _get_frontmost_app_name()
+                except Exception:
+                    pass
+                _prev_rg = read_recent_legacy_logs(limit=1)
+                _rg = _pp_ac.ram_guard_cycle(
+                    now=tel["epoch"], processes=snap.get("processes"),
+                    pressure=tel["memory"]["vm_pressure_level"],
+                    free_pct=tel["memory"]["free_pct"],
+                    swap_used_bytes=tel["memory"].get("swap_used_bytes"),
+                    prev_log_line=(_prev_rg[0] if _prev_rg else ""),
+                    cfg=cfg, frontmost=_front, notify_fn=_rg_notify)
+                actions.extend(_rg.get("actions") or [])
+            except Exception:
+                pass
         except Exception:
             pass
 

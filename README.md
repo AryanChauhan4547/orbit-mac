@@ -187,3 +187,15 @@ Strictly additive release: nothing existing removed or changed in meaning; log f
 **Safety:** no sudo, no RAM purgers, no SIP/Gatekeeper changes, no wholesale cache wiping, no TCP sysctl tweaks, no killing Spotlight. Every auto-action has a budget, cooldown, Trash+undo manifest, and fail-open behaviour (new code can never crash the 5-minute loop).
 
 **Install:** download `Orbit-v2.2.0.dmg` from Releases, open it, run `install.sh` (or drag ORBIT.app to Applications). The DMG is unsigned (no Apple Developer notarization) — first launch: right-click → Open. Verify afterwards with `orbit --status`.
+
+## ORBIT 2.2.1 — Aggressive RAM Guard
+
+Additive update on top of Perf-Plus; existing alerts/thresholds unchanged.
+
+- **Sensitive RAM alert** — free RAM <30%, memory pressure ≥2, or swap growth ≥128 MB in one 5-minute cycle sends a macOS notification naming the top culprit app + MB (10-minute cooldown, `QUIET_ALERTS` respected), logged as `ram_guard_alert:<free>%`.
+- **Idle app auto-band (graceful quit)** — an allowlisted app idle ≥15 min, using >500 MB, not frontmost, and only while RAM is tight (free <35% or pressure ≥2) is gracefully quit (`tell application "X" to quit`, never force-kill; if it prompts/fails, logged as `ram_guard_quit_failed:<App>` and backed off). Max 1 app per cycle, 30-minute cooldown between quits, quit verified next cycle.
+- **Notify-only, NEVER auto-closed:** **Codex, ChatGPT** (notification with name+MB only), plus Cursor, Antigravity, Muse, Finder, System Settings, Activity Monitor, Postgres, WindowServer, loginwindow and all system apps.
+- **Auto-quit allowlist (default):** Xcode, Terminal, Safari, Google Chrome, Spotify, Music, TV, Podcasts, Stremio, GameOverlayUI. Edit `~/.local/share/sys-optimizer/ram_guard_allowlist.json` (empty list disables auto-quit; changes apply next cycle).
+- **Kill-switch:** config/env `PERF_PLUS_RAM_GUARD=0` disables everything, `=notify` is notification-only.
+
+**Install:** download `Orbit-v2.2.1.dmg` from Releases, open it, run `install.sh`. Unsigned DMG — first launch: right-click → Open. Verify with `orbit --status`.

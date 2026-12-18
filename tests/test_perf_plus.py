@@ -312,3 +312,207 @@ class AutonomyTests(unittest.TestCase):
                 time.time(), lines,
                 state_path=os.path.join(tmp, "st.json"), summary_dir=tmp)
             self.assertFalse(r2["ran"])
+
+
+class RamGuardTests(unittest.TestCase):
+    NOW = 1_800_000_000.0
+
+    def procs(self, rows=None):
+        return {"top_coalitions": rows if rows is not None else [
+            {"name": "Safari.app", "coalition_key": "coalition:safari:1",
+             "phys_footprint_mb": 1800.0, "cpu_pct": 0.5,
+             "category": "browser"},
+            {"name": "Cursor", "coalition_key": "coalition:cursor:2",
+             "phys_footprint_mb": 3000.0, "cpu_pct": 0.5,
+             "category": "dev"},
+        ]}
+
+    def idle(self, ago=1200):
+        return {"coalition:safari:1": {"idle_since": self.NOW - ago,
+                                       "last_notified": 0},
+                "coalition:cursor:2": {"idle_since": self.NOW - ago,
+                                       "last_notified": 0}}
+
+    def cycle(self, tmp, **kw):
+        notes, quits = [], []
+        defaults = dict(
+            now=self.NOW, processes=self.procs(), pressure=1, free_pct=25,
+            cfg={}, frontmost="Finder",
+            notify_fn=lambda t, b: notes.append((t, b)),
+            quit_runner=lambda argv: quits.append(argv) or 0,
+            state_path=os.path.join(tmp, "rg_state.json"),
+            allowlist_path=os.path.join(tmp, "allow.json"),
+            idle_state_path=os.path.join(tmp, "idle.json"))
+        defaults.update(kw)
+        with open(defaults["idle_state_path"], "w") as fh:
+            json.dump(self.idle(), fh)
+        return pp.ram_guard_cycle(**defaults), notes, quits
+
+    def test_alert_thresholds(self):
+        self.assertTrue(pp.should_ram_guard_alert(1, 29, 0))
+        self.assertTrue(pp.should_ram_guard_alert(2, 80, 0))
+        self.assertTrue(pp.should_ram_guard_alert(
+            1, 80, 128 * 1024 * 1024))
+        self.assertFalse(pp.should_ram_guard_alert(1, 44, 0))
+        self.assertFalse(pp.should_ram_guard_alert(
+            1, 44, 64 * 1024 * 1024))  # culprit threshold, not guard
+
+    def test_alert_notify_with_culprit_and_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # notify-only mode isolates alert from quit
+            r, notes, quits = self.cycle(
+                tmp, cfg={"PERF_PLUS_RAM_GUARD": "notify"})
+            self.assertIn("ram_guard_alert:25%", r["actions"])
+            self.assertEqual(len(notes), 1)
+            self.assertIn("Cursor", notes[0][1])  # top culprit named
+            self.assertEqual(quits, [])
+            r2, notes2, _ = self.cycle(
+                tmp, now=self.NOW + 300,
+                cfg={"PERF_PLUS_RAM_GUARD": "notify"})
+            self.assertNotIn("ram_guard_alert:25%", r2["actions"])
+            self.assertEqual(notes2, [])  # 10-min cooldown
+
+    def test_quit_gates_happy_path_max_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, notes, quits = self.cycle(tmp)
+            # Safari quit (allowlisted+idle); Cursor protected despite bigger
+            self.assertEqual(len(quits), 1)
+            self.assertIn("ram_guard_quit:Safari:1800MB", r["actions"])
+            self.assertEqual(
+                quits[0],
+                ["/usr/bin/osascript", "-e",
+                 'tell application "Safari" to quit'])
+            self.assertEqual(len(notes), 1)  # combined single message
+
+    def test_no_quit_when_ram_healthy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, notes, quits = self.cycle(tmp, free_pct=50, pressure=1)
+            self.assertEqual(quits, [])
+            self.assertEqual(r["actions"], [])
+
+    def test_protected_frontmost_allowlist_gates(self):
+        allow = ["Safari", "Cursor", "Finder"]
+        cand = pp.select_ram_guard_quit_candidate(
+            self.procs(), self.idle(), self.NOW, allow,
+            frontmost="Safari", free_pct=25, pressure=1)
+        self.assertIsNone(cand)  # Safari frontmost, Cursor protected
+        cand = pp.select_ram_guard_quit_candidate(
+            self.procs(), self.idle(), self.NOW, [],
+            frontmost="Finder", free_pct=25, pressure=1)
+        self.assertIsNone(cand)  # empty allowlist disables
+        cand = pp.select_ram_guard_quit_candidate(
+            self.procs(), self.idle(ago=600), self.NOW, allow,
+            frontmost="Finder", free_pct=25, pressure=1)
+        self.assertIsNone(cand)  # idle <15m
+        small = self.procs([{"name": "Spotify",
+                             "coalition_key": "coalition:safari:1",
+                             "phys_footprint_mb": 400.0, "cpu_pct": 0.5,
+                             "category": "media"}])
+        cand = pp.select_ram_guard_quit_candidate(
+            small, self.idle(), self.NOW, ["Spotify"],
+            frontmost="Finder", free_pct=25, pressure=1)
+        self.assertIsNone(cand)  # <=500MB
+        sysrow = self.procs([{"name": "Safari",
+                              "coalition_key": "coalition:safari:1",
+                              "phys_footprint_mb": 1800.0, "cpu_pct": 0.5,
+                              "category": "system"}])
+        cand = pp.select_ram_guard_quit_candidate(
+            sysrow, self.idle(), self.NOW, allow,
+            frontmost="Finder", free_pct=25, pressure=1)
+        self.assertIsNone(cand)  # system category
+
+    def test_quit_cooldown_and_kill_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, _, quits = self.cycle(tmp)
+            self.assertEqual(len(quits), 1)
+            r2, _, quits2 = self.cycle(tmp, now=self.NOW + 600)
+            self.assertEqual(quits2, [])  # 30-min quit cooldown
+            r3, notes3, quits3 = self.cycle(
+                tmp, now=self.NOW + 7200,
+                cfg={"PERF_PLUS_RAM_GUARD": "0"})
+            self.assertFalse(r3["ran"])
+            self.assertEqual(quits3, [])
+            self.assertEqual(notes3, [])
+
+    def test_quit_command_escaping_no_kill(self):
+        argv = pp.build_quit_argv('Evil"App\\x')
+        self.assertEqual(argv[0], "/usr/bin/osascript")
+        self.assertIn('tell application "Evil\\"App\\\\x" to quit', argv[2])
+        self.assertNotIn("kill", " ".join(argv).lower().replace(
+            "skill", ""))
+
+    def test_allowlist_default_created_and_empty_disables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "allow.json")
+            lst = pp.load_ram_guard_allowlist(path)
+            self.assertIn("Safari", lst)
+            self.assertTrue(os.path.exists(path))
+            with open(path, "w") as fh:
+                json.dump({"allowlist": []}, fh)
+            self.assertEqual(pp.load_ram_guard_allowlist(path), [])
+
+    def test_quiet_alerts_suppress_notify_not_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, notes, quits = self.cycle(
+                tmp, cfg={"QUIET_ALERTS": 1,
+                          "PERF_PLUS_RAM_GUARD": "notify"})
+            self.assertIn("ram_guard_alert:25%", r["actions"])
+            self.assertEqual(notes, [])
+
+    def test_pending_quit_verified_next_cycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, _, quits = self.cycle(tmp)
+            self.assertEqual(len(quits), 1)
+            gone = self.procs([self.procs()["top_coalitions"][1]])
+            r2, _, _ = self.cycle(tmp, now=self.NOW + 300, processes=gone,
+                                  free_pct=50)
+            self.assertIn("ram_guard_verified:Safari", r2["actions"])
+
+    def test_codex_chatgpt_notify_only_never_quit(self):
+        rows = [
+            {"name": "Codex", "coalition_key": "coalition:safari:1",
+             "phys_footprint_mb": 4000.0, "cpu_pct": 0.5, "category": "dev"},
+            {"name": "ChatGPT", "coalition_key": "coalition:cursor:2",
+             "phys_footprint_mb": 3000.0, "cpu_pct": 0.5,
+             "category": "dev"},
+        ]
+        cand = pp.select_ram_guard_quit_candidate(
+            self.procs(rows), self.idle(), self.NOW,
+            ["Codex", "ChatGPT"], frontmost="Finder",
+            free_pct=20, pressure=2)
+        self.assertIsNone(cand)
+        self.assertNotIn("Codex", pp.RAM_GUARD_DEFAULT_ALLOWLIST)
+        self.assertNotIn("ChatGPT", pp.RAM_GUARD_DEFAULT_ALLOWLIST)
+        # ...but culprit notification still names them
+        with tempfile.TemporaryDirectory() as tmp:
+            r, notes, quits = self.cycle(
+                tmp, processes=self.procs(rows), free_pct=20,
+                cfg={"PERF_PLUS_RAM_GUARD": "notify"})
+            self.assertIn("Codex", notes[0][1])
+            self.assertEqual(quits, [])
+
+    def test_xcode_terminal_eligible(self):
+        rows = [
+            {"name": "Xcode", "coalition_key": "coalition:safari:1",
+             "phys_footprint_mb": 2500.0, "cpu_pct": 0.5,
+             "category": "dev"},
+            {"name": "Terminal", "coalition_key": "coalition:cursor:2",
+             "phys_footprint_mb": 900.0, "cpu_pct": 0.5,
+             "category": "dev"},
+        ]
+        cand = pp.select_ram_guard_quit_candidate(
+            self.procs(rows), self.idle(), self.NOW,
+            pp.RAM_GUARD_DEFAULT_ALLOWLIST, frontmost="Finder",
+            free_pct=25, pressure=1)
+        self.assertEqual(cand["display_name"], "Xcode")  # biggest, max 1
+        self.assertIn("Xcode", pp.RAM_GUARD_DEFAULT_ALLOWLIST)
+        self.assertIn("Terminal", pp.RAM_GUARD_DEFAULT_ALLOWLIST)
+
+    def test_quit_failure_logged_no_force(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            attempted = []
+            r, notes, quits = self.cycle(
+                tmp,
+                quit_runner=lambda argv: attempted.append(argv) or 1)
+            self.assertIn("ram_guard_quit_failed:Safari", r["actions"])
+            self.assertEqual(len(attempted), 1)
