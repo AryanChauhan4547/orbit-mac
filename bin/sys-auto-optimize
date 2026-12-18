@@ -47,6 +47,7 @@ HAS_REASON=0
 HAS_ASK=0
 HAS_WHAT_IF=0
 HAS_VERIFY_PLUGINS=0
+HAS_CONFIRM=0
 HAS_PLUGIN_ID=0
 
 argv_copy=("$@")
@@ -89,7 +90,10 @@ while (( idx <= argc )); do
     --serve)
       MODE="serve"
       ;;
-    --no-open|--verify-hashes|--deep|--confirm)
+    --no-open|--verify-hashes|--deep)
+      ;;
+    --confirm)
+      HAS_CONFIRM=1
       ;;
     --dupes)
       HAS_DUPES=1
@@ -105,7 +109,7 @@ while (( idx <= argc )); do
         MODE="security"
       fi
       ;;
-    --health|--performance|--storage|--battery|--thermal|--security|--services|--developer|--history|--recommend|--network|--network-diagnose|--privacy|--applications|--app-policies|--compatibility|--docker|--postgres|--backups|--incidents|--timeline|--forecast|--profiles|--governor|--plugins|--copilot|--full-audit|--display|--peripherals|--sleep-wake|--alerts|--approvals|--effectiveness|--twin|--dry-run-optimize|--daily-selftest)
+    --health|--performance|--storage|--battery|--thermal|--security|--services|--developer|--history|--recommend|--network|--network-diagnose|--privacy|--applications|--app-policies|--compatibility|--docker|--postgres|--backups|--incidents|--timeline|--forecast|--profiles|--governor|--plugins|--copilot|--full-audit|--display|--peripherals|--sleep-wake|--alerts|--approvals|--effectiveness|--twin|--dry-run-optimize|--daily-selftest|--culprit|--dev-cache|--watchdog|--perf-audit)
       MODE="${${tok#--}//-/_}"
       ;;
     --self-heal|--network-quality|--network-optimize)
@@ -298,6 +302,7 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
       ;;
   esac
   [[ "$FORCE_CLEAN" -eq 1 && "$MODE" == "run" ]] && IS_MUTATING=1
+  [[ "$MODE" == "dev_cache" && "$HAS_CONFIRM" -eq 1 ]] && IS_MUTATING=1
 fi
 
 unset PYTHONPATH PYTHONHOME

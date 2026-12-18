@@ -61,6 +61,10 @@ Command Center, Telemetry & Forensics (100% Read-Only unless --accept-baseline /
   sysopt --network-diagnose       M4 active network/DNS/gateway/VPN diagnostics
   sysopt --dry-run-optimize       Preview ORBIT 2.1 dev-cache, DNS self-heal & notifications (read-only)
   sysopt --daily-selftest         Run 8-point live working self-test (strictly read-only)
+  sysopt --culprit                Top memory coalition by phys_footprint (read-only)
+  sysopt --dev-cache              Dev-cache dry-run manifest; --confirm = Trash+undo
+  sysopt --watchdog               Alert once if Orbit log silent >15 min (stamp only)
+  sysopt --perf-audit             Measured login/DNS/pmset/disk/heavy audit (read-only)
   sysopt --network-quality --confirm  On-demand Apple networkQuality benchmark
   sysopt --network-optimize --profile <name>  Set M4 network profile (balanced/performance/low_data/low_latency)
   sysopt --security [--verify-hashes]  Read-only sockets, LaunchAgents, posture, perms & SHA-256 drift
@@ -184,6 +188,10 @@ def parse_args(argv: List[str]) -> Dict[str, Any]:
         "--twin": "twin",
         "--dry-run-optimize": "dry_run_optimize",
         "--daily-selftest": "daily_selftest",
+        "--culprit": "culprit",
+        "--dev-cache": "dev_cache",
+        "--watchdog": "watchdog",
+        "--perf-audit": "perf_audit",
     }
 
     i = 0
@@ -414,7 +422,12 @@ def is_read_only_invocation(opts: Dict[str, Any]) -> bool:
         "sleep_wake",
         "effectiveness",
         "twin",
+        "culprit",
+        "perf_audit",
+        "watchdog",
     ):
+        return True
+    if mode == "dev_cache" and not opts["confirm"]:
         return True
     if mode == "security" and not opts["accept_baseline"]:
         return True
@@ -1842,6 +1855,47 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(gui_res["message"])
                 return 0
 
+            if mode in ("culprit", "dev_cache", "watchdog", "perf_audit"):
+                from sys_optimizer import perf_plus as _pp
+
+                if mode == "culprit":
+                    from sys_optimizer.resources import collect_processes
+
+                    _procs = collect_processes(limit=15)
+                    _payload = {"ok": True, "read_only": True,
+                                "culprit": _pp.culprit_payload(_procs),
+                                "log_field": _pp.format_culprit(_procs)}
+                elif mode == "dev_cache":
+                    _payload = _pp.scan_dev_caches()
+                elif mode == "watchdog":
+                    def _notify(title, body):
+                        try:
+                            from sys_optimizer.resources import (
+                                _send_macos_notification,
+                            )
+                            _send_macos_notification(title, body)
+                        except Exception:
+                            pass
+
+                    _payload = _pp.watchdog_check(
+                        notify_fn=_notify,
+                        dry_run=bool(opts.get("dry_run")))
+                    try:
+                        _payload["log_rotation"] = _pp.rotate_log()
+                    except Exception:
+                        pass
+                else:
+                    from sys_optimizer.resources import collect_processes
+
+                    _payload = _pp.collect_perf_audit(
+                        profile=str(cfg.get("GOVERNOR_PROFILE", "balanced")),
+                        processes=collect_processes(limit=15))
+                if opts["json"]:
+                    print(json.dumps(_payload, indent=2))
+                else:
+                    print(json.dumps(_payload, indent=2))
+                return 0
+
             snap = build_snapshot(cfg, opts, ro_conn=ro_conn, read_only=True)
             extra: Dict[str, Any] = {"dry_run": bool(opts.get("dry_run"))}
             exit_code = 0
@@ -2031,6 +2085,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     conn = None
     try:
         conn = open_writer_db()
+
+        if mode == "dev_cache":
+            from sys_optimizer import perf_plus as _pp
+
+            _manifest = _pp.scan_dev_caches()
+            _res = _pp.apply_dev_cache_manifest(_manifest, confirm=True)
+            if opts["json"]:
+                print(json.dumps(_res, indent=2))
+            else:
+                print(f"Dev-cache: moved {len(_res.get('moved') or [])} items "
+                      f"to Trash, freed {_res.get('freed_bytes', 0)} bytes, "
+                      f"undo manifest: {_res.get('undo_manifest')}")
+            return 0 if _res.get("ok") else 1
 
         if mode == "backup":
             from sys_optimizer.backup import create_backup
@@ -2428,6 +2495,80 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not st_res.get("skipped"):
                 actions.append(f"selftest:{st_res.get('overall_status')}({st_res.get('passed_count')}/{st_res.get('total_count')})")
 
+        # Perf-Plus full autonomy (fail-open): Tier-A auto-clean, governor
+        # auto-switch with hysteresis, log rotation, weekly summary.
+        try:
+            from sys_optimizer import perf_plus as _pp_ac
+
+            _disk = tel["disk"]
+            _free_pct = None
+            try:
+                _free_pct = 100.0 - float(_disk["capacity_pct"])
+            except Exception:
+                pass
+            _ac = _pp_ac.auto_clean_cycle(
+                now=tel["epoch"], cfg=cfg, disk_free_pct=_free_pct)
+            actions.extend(_ac.get("actions") or [])
+            try:
+                _pp_ac.rotate_log()
+            except Exception:
+                pass
+            # Governor recommendation -> auto-apply (hysteresis/cooldown)
+            try:
+                from sys_optimizer.governor import (
+                    get_active_profile,
+                    recommend_profile,
+                    set_profile,
+                )
+
+                _gov = get_active_profile(ro_conn=conn, live=snap)
+                _rec = recommend_profile(snap)
+                _state = _pp_ac._load_state(_pp_ac.PERF_PLUS_STATE)
+                _dec = _pp_ac.governor_auto_decision(
+                    _gov.get("active_profile") or "balanced",
+                    _rec.get("profile") or "balanced",
+                    _state, tel["epoch"],
+                    mode=_gov.get("mode") or "auto",
+                    active_updated_epoch=_gov.get("updated_epoch") or 0,
+                    cfg=cfg)
+                _pp_ac._save_state(_pp_ac.PERF_PLUS_STATE, _dec["state"])
+                if _dec.get("switch"):
+                    _sp = set_profile(
+                        conn, _dec["to"],
+                        reason="auto:{}".format(_rec.get("reason")))
+                    if _sp.get("ok"):
+                        actions.append("profile:{}->{}".format(
+                            _dec["from"], _dec["to"]))
+            except Exception:
+                pass
+            # Weekly auto-summary + pending Tier-B approvals surfacing
+            try:
+                _pending = 0
+                try:
+                    _row = conn.execute(
+                        "SELECT COUNT(*) FROM approvals "
+                        "WHERE status='pending'").fetchone()
+                    _pending = int(_row[0]) if _row else 0
+                except Exception:
+                    pass
+                def _notify(title, body):
+                    try:
+                        from sys_optimizer.resources import (
+                            _send_macos_notification,
+                        )
+                        _send_macos_notification(title, body)
+                    except Exception:
+                        pass
+
+                _ws = _pp_ac.weekly_summary_cycle(
+                    tel["epoch"], read_recent_legacy_logs(limit=2200),
+                    notify_fn=_notify, pending_approvals=_pending)
+                actions.extend(_ws.get("actions") or [])
+            except Exception:
+                pass
+        except Exception:
+            pass
+
         action_str = ",".join(actions) if actions else "noop"
         mem = tel["memory"]
         disk = tel["disk"]
@@ -2439,6 +2580,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"swap={mem['swap_used']} | disk={disk['avail_gib']}G({disk['capacity_pct']}%) | "
             f"batt={pwr['batt_log_tag']} | therm={sl['thermal']} | actions={action_str}"
         )
+        # Perf-Plus culprit naming on anomaly only (fail-open)
+        try:
+            from sys_optimizer import perf_plus as _pp_cu
+
+            _prev = read_recent_legacy_logs(limit=1)
+            log_line += _pp_cu.culprit_log_suffix(
+                snap.get("processes"), mem["vm_pressure_level"],
+                mem["free_pct"],
+                swap_used_bytes=mem.get("swap_used_bytes"),
+                prev_log_line=(_prev[0] if _prev else ""))
+        except Exception:
+            pass
         append_legacy_log(log_line)
 
         if opts["json"]:

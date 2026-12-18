@@ -1,4 +1,4 @@
-# ORBIT 2.1 — Autonomous, Zero-Sudo macOS Optimization & Telemetry
+# ORBIT 2.2 — Autonomous, Zero-Sudo macOS Optimization & Telemetry
 
 [![macOS](https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon%20%26%20Intel-000000?logo=apple)](https://www.apple.com/macos/)
 [![Python](https://img.shields.io/badge/Python-3.9%E2%80%933.14%20(stdlib%20only)-3776AB?logo=python&logoColor=white)](https://www.python.org/)
@@ -21,11 +21,11 @@ MONITOR ──▶ DIAGNOSE ──▶ DECIDE ──▶ ACT ──▶ MEASURE ─�
 From the repository root, [build the disk image](scripts/build-release.sh) and check its SHA-256 digest before distributing it.
 
 ```bash
-bash scripts/build-release.sh 2.1.0
+bash scripts/build-release.sh 2.2.0
 (cd dist && shasum -a 256 -c SHA256SUMS.txt)
 ```
 
-The build writes `ORBIT-2.1.0-macOS.dmg` and its checksum into `dist/`. After installation, run `sysopt --daily-selftest` for a read-only check. See [Contributing](CONTRIBUTING.md) for isolated tests with a temporary home directory.
+The build writes `ORBIT-2.2.0-macOS.dmg` and its checksum into `dist/`. After installation, run `sysopt --daily-selftest` for a read-only check. See [Contributing](CONTRIBUTING.md) for isolated tests with a temporary home directory.
 
 ## Honest Scope
 
@@ -92,7 +92,7 @@ ORBIT is engineered for **real, measurable, Apple-Silicon-safe reliability** —
 
 ### Option 1 — One-Click macOS App (`.dmg`)
 
-1. Download **`ORBIT-2.1.0-macOS.dmg`** from [Releases](https://github.com/AryanChauhan4547/orbit-mac/releases/latest).
+1. Download **`ORBIT-2.2.0-macOS.dmg`** from [Releases](https://github.com/AryanChauhan4547/orbit-mac/releases/latest).
 2. Open the DMG and drag **`ORBIT.app`** to **Applications** (or double-click it directly — right-click → **Open** once if Gatekeeper prompts for an unsigned open-source app).
 3. `ORBIT.app` automatically sets up `~/.local/bin/sysopt`, the 300s LaunchAgent, and opens your live **ORBIT 2.1 Web Dashboard**.
 
@@ -166,3 +166,24 @@ Uninstall cleanly (preserves `history.db` and backups by default; pass `--purge`
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for local development, isolated testing, and architecture guardrails.
 - See [SECURITY.md](SECURITY.md) for ORBIT's safety boundaries, denylist design, and vulnerability reporting.
 - Licensed under the [MIT License](LICENSE).
+
+---
+
+## ORBIT 2.2 — Perf-Plus (fully automatic, zero manual work)
+
+Strictly additive release: nothing existing removed or changed in meaning; log format preserved, new data only appended.
+
+1. **Culprit naming** — when memory pressure ≥2, free RAM <30%, or swap grows ≥64 MB, the 5-minute log line appends `culprit=Name:MB,cpu=%` (top coalition by phys_footprint). Never auto-kills. `orbit --culprit`
+2. **Dev-cache cleaner** — `orbit --dev-cache` dry-run manifest (DerivedData, Homebrew/Yarn/npm/uv caches, node_modules >30 days in clean git projects; allowlist + age + git-dirty gates + budget). `--confirm` moves to Trash with an undo manifest. Never unlinks.
+3. **Tier-A auto-clean** — regenerable junk auto-removed every 6h (2 GB budget, weekly 10 GB), Trash + undo, logged as `actions=auto_clean:<size>`. Tier B (Docker/Colima images, APFS snapshots, duplicates, old Trash) is approval-only. Tier C never: documents, Photos, project source, protected logs, git-dirty, recent, system files.
+4. **Watchdog** — independent LaunchAgent alerts once per episode if the Orbit log is silent >15 min. `orbit --watchdog`
+5. **Log rotation** — rotates >5 MB, keeps 4 gz.
+6. **Perf audit** — `orbit --perf-audit`: login items, measured DNS (switch recommended only if >20% faster, never auto-applied), pmset vs governor profile, APFS free-space floor (15%) + snapshots, heavy background processes. Report-only.
+7. **Governor auto-switch** — profile recommendation auto-applied with 2-tick hysteresis + 30-min cooldown (eco/maintenance immediate; a manual choice is respected for 24h), logged as `profile:old->new`.
+8. **Weekly auto-summary** — JSON + notification: space freed, top culprits, RAM/battery trend, pending Tier-B approvals.
+
+**Autonomy:** everything above runs in the existing 5-minute loop / gated cycles — no CLI use, no log checking, no routine approvals. The only manual touchpoints are Tier-B destructive approvals and security-baseline acceptance. Installer backs up any existing install first and installs the watchdog LaunchAgent automatically.
+
+**Safety:** no sudo, no RAM purgers, no SIP/Gatekeeper changes, no wholesale cache wiping, no TCP sysctl tweaks, no killing Spotlight. Every auto-action has a budget, cooldown, Trash+undo manifest, and fail-open behaviour (new code can never crash the 5-minute loop).
+
+**Install:** download `Orbit-v2.2.0.dmg` from Releases, open it, run `install.sh` (or drag ORBIT.app to Applications). The DMG is unsigned (no Apple Developer notarization) — first launch: right-click → Open. Verify afterwards with `orbit --status`.

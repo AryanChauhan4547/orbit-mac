@@ -7,7 +7,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${1:-2.1.0}"
+VERSION="${1:-2.2.0}"
 DIST_DIR="$REPO_ROOT/dist"
 STAGE_DIR="$DIST_DIR/dmg-stage"
 APP_DIR="$STAGE_DIR/ORBIT.app"
@@ -42,7 +42,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <key>CFBundleName</key>
   <string>ORBIT</string>
   <key>CFBundleDisplayName</key>
-  <string>ORBIT 2.1</string>
+  <string>ORBIT 2.2</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -73,11 +73,11 @@ APP_LOG="$LOG_DIR/orbit-app.log"
 # First-run (or upgrade) bootstrap: install ORBIT into ~/.local + LaunchAgent if missing
 if [[ ! -x "$HOME/.local/bin/orbit-ui" || ! -x "$HOME/.local/bin/sysopt" ]]; then
   if command -v osascript >/dev/null 2>&1; then
-    osascript -e 'display notification "Setting up ORBIT 2.1 background optimizer & web dashboard..." with title "ORBIT 2.1"' >/dev/null 2>&1 || true
+    osascript -e 'display notification "Setting up ORBIT 2.2 background optimizer & web dashboard..." with title "ORBIT 2.2"' >/dev/null 2>&1 || true
   fi
   bash "$PAYLOAD/scripts/install.sh" >> "$APP_LOG" 2>&1 || {
     if command -v osascript >/dev/null 2>&1; then
-      osascript -e 'display dialog "ORBIT setup encountered an error. Check ~/.local/share/sys-optimizer/logs/orbit-app.log" buttons {"OK"} default button 1 with title "ORBIT 2.1"' >/dev/null 2>&1 || true
+      osascript -e 'display dialog "ORBIT setup encountered an error. Check ~/.local/share/sys-optimizer/logs/orbit-app.log" buttons {"OK"} default button 1 with title "ORBIT 2.2"' >/dev/null 2>&1 || true
     fi
     exit 1
   }
@@ -99,7 +99,7 @@ chmod 755 "$APP_DIR/Contents/Resources/payload/scripts/"*.sh \
 # Add /Applications symlink & clean README note in DMG
 ln -s /Applications "$STAGE_DIR/Applications"
 cat > "$STAGE_DIR/HOW TO RUN.txt" <<'TXT'
-ORBIT 2.1 for macOS (Zero-Sudo)
+ORBIT 2.2 for macOS (Zero-Sudo)
 ===============================
 
 1. Drag ORBIT.app to Applications (or double-click ORBIT.app directly).
@@ -108,7 +108,7 @@ ORBIT 2.1 for macOS (Zero-Sudo)
 3. ORBIT will automatically:
    - Install sysopt & orbit-ui into ~/.local/bin
    - Start the 300s background LaunchAgent (com.user.sys-optimizer)
-   - Open your live ORBIT 2.1 Web Dashboard at http://127.0.0.1:47821/
+   - Open your live ORBIT 2.2 Web Dashboard at http://127.0.0.1:47821/
 
 Prefer Terminal? Run:
   curl -fsSL https://raw.githubusercontent.com/AryanChauhan4547/orbit-mac/main/scripts/quick-install.sh | bash
