@@ -20,3 +20,9 @@ Observed on Apple M3 (`RELEASE_ARM64_T8122`, macOS `27.2.1` build `26B131`, Pyth
    - `Latency Time (Read/Write)` in `ioreg -r -c IOBlockStorageDriver -a` reports `0` on Apple Fabric NVMe; ORBIT derives average read/write latency from `Total Time / Operations` (cumulative and per-sample deltas).
 8. **Statistical Correlations Do Not Imply Causation**:
    - Cross-Resource Correlation metrics in `predict.py` (`--forecast`, GUI, TUI) compute observational associations across sampled time series and explicitly note `correlation != causation`.
+
+## S+ milestone additions (2.3.0)
+- DMG unsigned/not notarized: no Apple Developer credentials available.
+- GPU counters, kernel firewall, per-app bandwidth need entitlements/sudo.
+- Mac idle CPU/RAM/battery impact unverified without shell access; 7-day
+  measured evaluation in progress.

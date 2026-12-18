@@ -269,3 +269,15 @@ update is report-only; image-visual duplicates are report-only unless
 incident files are auto-restored from Trash by Orbit itself
 (`orbit --dup-undo`, also runs in the loop; log `dup_restore:<n>files`)
 — no manual Put Back needed.
+
+## ORBIT 2.3.0 — S+ Intelligence milestone
+
+Additive intelligence layer: action lifecycle records
+(Observe→Analyze→Predict→Cross-check→Act→Measure→Verify→Rollback),
+RAM growth/leak trend with culprit severity + recommendation, runaway
+CPU detection, battery drain anomaly, storage growth prediction,
+network jitter/packet-loss diagnostics (report-only), self-healing
+(config/DB/state/circuit breaker), security confidence tiers, duplicate
+incremental index. Emergency stop: `PERF_PLUS_EMERGENCY_STOP=1` pauses
+all automatic actions. Requirement tracking: `docs/MASTER_REQUIREMENTS.md`.
+DMG unsigned (no Apple Developer credentials): right-click → Open.

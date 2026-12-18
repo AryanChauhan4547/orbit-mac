@@ -2498,9 +2498,40 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not st_res.get("skipped"):
                 actions.append(f"selftest:{st_res.get('overall_status')}({st_res.get('passed_count')}/{st_res.get('total_count')})")
 
+        # S+ intelligence (fail-open, report-only) + emergency stop gate:
+        # PERF_PLUS_EMERGENCY_STOP=1 pauses ALL automatic actions below.
+        _emergency_stop = False
+        try:
+            from sys_optimizer import intelligence as _intel
+
+            _emergency_stop = _intel.emergency_stop_active(cfg)
+            try:
+                from sys_optimizer import hardening as _hard
+
+                _hc = _hard.hardening_cycle(now=tel["epoch"], cfg=cfg)
+                actions.extend(_hc.get("actions") or [])
+                if _hc.get("safe_mode"):
+                    _emergency_stop = True
+            except Exception:
+                pass
+            if _emergency_stop:
+                actions.append("emergency_stop")
+            else:
+                _ic = _intel.intelligence_cycle(
+                    now=tel["epoch"], cfg=cfg,
+                    telemetry={"battery_pct": tel["power"].get("battery_pct"),
+                               "disk_free_gb": tel["disk"].get("avail_gib"),
+                               "disk_total_gb": (tel["disk"].get("total_bytes") or 0) / 1073741824.0},
+                    processes=snap.get("processes"))
+                actions.extend(_ic.get("actions") or [])
+        except Exception:
+            pass
+
         # Perf-Plus full autonomy (fail-open): Tier-A auto-clean, governor
         # auto-switch with hysteresis, log rotation, weekly summary.
         try:
+            if _emergency_stop:
+                raise RuntimeError("emergency_stop")
             from sys_optimizer import perf_plus as _pp_ac
 
             _disk = tel["disk"]
