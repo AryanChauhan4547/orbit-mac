@@ -199,3 +199,11 @@ Additive update on top of Perf-Plus; existing alerts/thresholds unchanged.
 - **Kill-switch:** config/env `PERF_PLUS_RAM_GUARD=0` disables everything, `=notify` is notification-only.
 
 **Install:** download `Orbit-v2.2.1.dmg` from Releases, open it, run `install.sh`. Unsigned DMG — first launch: right-click → Open. Verify with `orbit --status`.
+
+### SSD auto-clean + exact duplicate removal (2.2.1)
+
+- **Tier-A SSD auto-clean** every 6h (2 GB budget, weekly 10 GB): aged (>30d) regenerable caches only — Xcode DerivedData, Homebrew/Yarn/npm/uv/pip caches, old logs, node_modules in clean git projects. Trash + undo manifest, logged `auto_clean:<size>`. Tier B (Docker images, APFS snapshots, old Trash) approval-only. Tier C never: documents, Photos, source, git-dirty, recent, system.
+- **Exact duplicates:** all file types in all non-hidden user folders (Downloads/Desktop/Documents/Pictures/Movies/Music/others), same size + same SHA-256, min 1 MB. Keep one (Documents > Pictures > Desktop > Movies > Music > Downloads, then oldest), Trash the rest + undo. Weekly deep scan, max 2 GB / 100 files per run, log `dup_clean:<n>files:<size>`.
+- **Image visual duplicates:** dHash perceptual hash (strict, hamming <=5/64), min 100 KB, keep highest resolution then largest. Log `dup_img_clean:<n>:<size>`. If image decode is unavailable, exact-hash only.
+- Never: `~/Library`, system, `.app` bundles, `.git`/source repos, Photos Library internals, hidden folders, symlinks, Orbit's own data.
+- Kill-switch: `PERF_PLUS_DUP_CLEAN=0` disables, `=report` report-only. Weekly summary reports RAM-guard alerts/quits + SSD/duplicate GB freed for the 1-week measured performance report.

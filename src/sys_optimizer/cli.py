@@ -2597,6 +2597,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 actions.extend(_rg.get("actions") or [])
             except Exception:
                 pass
+            # Exact + image-visual duplicate cleaner (weekly, fail-open)
+            try:
+                _dup = _pp_ac.dup_clean_cycle(now=tel["epoch"], cfg=cfg)
+                actions.extend(_dup.get("actions") or [])
+            except Exception:
+                pass
         except Exception:
             pass
 

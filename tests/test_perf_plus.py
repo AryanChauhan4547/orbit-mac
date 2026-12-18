@@ -549,3 +549,141 @@ class RamGuardTests(unittest.TestCase):
                 self.procs(row), self.idle(), self.NOW, [sysname],
                 frontmost="ChatGPT", free_pct=20, pressure=2)
             self.assertIsNone(cand, sysname)
+
+
+class DuplicateCleanerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.home = os.path.join(self.tmp, "home")
+        for d in ("Downloads", "Desktop", "Documents", "Pictures",
+                  "Library", ".hidden"):
+            os.makedirs(os.path.join(self.home, d))
+        self.now = time.time()
+
+    def write(self, rel, data):
+        p = os.path.join(self.home, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as fh:
+            fh.write(data)
+        return p
+
+    def test_exact_hash_keep_one_priority(self):
+        data = b"A" * (2 * 1024 * 1024)
+        self.write("Downloads/report.pdf", data)
+        keep = self.write("Documents/report.pdf", data)
+        self.write("Desktop/other.pdf", b"B" * (2 * 1024 * 1024))
+        cands = pp.scan_duplicate_candidates(home=self.home)
+        groups = pp.find_exact_duplicates(cands)
+        self.assertEqual(len(groups), 1)
+        kept, remove = pp.plan_exact_dup_removal(groups)
+        self.assertEqual([k["path"] for k in kept], [keep])  # Documents wins
+        self.assertEqual(len(remove), 1)
+        self.assertIn("Downloads", remove[0]["path"])
+
+    def test_scope_exclusions(self):
+        data = b"C" * (2 * 1024 * 1024)
+        self.write("Library/big.bin", data)
+        self.write(".hidden/big.bin", data)
+        self.write("Documents/repo/.git/config", data)
+        self.write("Documents/repo/file.bin", data)
+        # repo dir has .git -> whole repo skipped; create marker properly
+        self.write("Documents/MyApp.app/Contents/big.bin", data)
+        self.write("Documents/small.bin", b"x" * 1000)  # <1MB non-image
+        cands = pp.scan_duplicate_candidates(home=self.home)
+        paths = [c["path"] for c in cands]
+        self.assertFalse(any("Library" in p for p in paths))
+        self.assertFalse(any(".hidden" in p for p in paths))
+        self.assertFalse(any(".app" in p for p in paths))
+        self.assertFalse(any("small.bin" in p for p in paths))
+
+    def test_cycle_trash_undo_budget_killswitch(self):
+        data = b"D" * (2 * 1024 * 1024)
+        self.write("Downloads/a.mp4", data)
+        self.write("Movies/a.mp4", data) if os.path.isdir(
+            os.path.join(self.home, "Movies")) else None
+        os.makedirs(os.path.join(self.home, "Movies"), exist_ok=True)
+        self.write("Movies/a.mp4", data)
+        trash = os.path.join(self.tmp, "Trash")
+        undo = os.path.join(self.tmp, "undo")
+        state = os.path.join(self.tmp, "state.json")
+        r = pp.dup_clean_cycle(
+            now=self.now, cfg={}, home=self.home, state_path=state,
+            trash_dir=trash, undo_dir=undo,
+            dhash_fn=lambda p: None, dims_fn=lambda p: (0, 0))
+        self.assertTrue(r["ran"])
+        self.assertEqual(len(r["moved"]), 1)
+        self.assertTrue(any(a.startswith("dup_clean:1files:")
+                            for a in r["actions"]))
+        with open(r["undo_manifest"]) as fh:
+            self.assertEqual(len(json.load(fh)["moved"]), 1)
+        # weekly cadence: immediate second run not due
+        r2 = pp.dup_clean_cycle(now=self.now + 3600, cfg={},
+                                home=self.home, state_path=state)
+        self.assertFalse(r2["ran"])
+        # kill-switch
+        r3 = pp.dup_clean_cycle(
+            now=self.now + 8 * 86400,
+            cfg={"PERF_PLUS_DUP_CLEAN": "0"}, home=self.home,
+            state_path=state)
+        self.assertFalse(r3["ran"])
+
+    def test_image_dhash_strict_and_keep_highest_res(self):
+        base = [[200 - x * 10 for x in range(9)] for _ in range(8)]
+        same = [row[:] for row in base]
+        same[0][0] = 199  # tiny change, still same dhash direction
+        different = [[x * 20 for x in range(9)] for _ in range(8)]
+        self.assertEqual(pp.hamming(pp.dhash_from_gray(base),
+                                    pp.dhash_from_gray(same)), 0)
+        self.assertGreater(pp.hamming(pp.dhash_from_gray(base),
+                                      pp.dhash_from_gray(different)), 5)
+        images = [
+            {"path": "/h/Pictures/small.jpg", "size_bytes": 200000,
+             "mtime": 1, "rank": 1, "is_image": True},
+            {"path": "/h/Pictures/big.jpg", "size_bytes": 900000,
+             "mtime": 2, "rank": 1, "is_image": True},
+            {"path": "/h/Pictures/other.jpg", "size_bytes": 500000,
+             "mtime": 3, "rank": 1, "is_image": True},
+        ]
+        grays = {"small.jpg": base, "big.jpg": same,
+                 "other.jpg": different}
+        dims = {"small.jpg": (800, 600), "big.jpg": (4000, 3000),
+                "other.jpg": (2000, 1500)}
+        keep, remove, hashed = pp.plan_image_dup_removal(
+            images,
+            dhash_fn=lambda p: pp.dhash_from_gray(
+                grays[os.path.basename(p)]),
+            dims_fn=lambda p: dims[os.path.basename(p)])
+        self.assertEqual(hashed, 3)
+        self.assertEqual([k["path"] for k in keep],
+                         ["/h/Pictures/big.jpg"])  # highest res kept
+        self.assertEqual([r["path"] for r in remove],
+                         ["/h/Pictures/small.jpg"])
+
+    def test_image_decoder_missing_fallback(self):
+        images = [{"path": "/h/Pictures/a.jpg", "size_bytes": 200000,
+                   "mtime": 1, "rank": 1, "is_image": True}]
+        keep, remove, hashed = pp.plan_image_dup_removal(
+            images, dhash_fn=lambda p: None, dims_fn=lambda p: (0, 0))
+        self.assertEqual((keep, remove, hashed), ([], [], 0))
+        # image min size 100KB in scan
+        self.write("Pictures/tiny.jpg", b"x" * 50000)
+        self.write("Pictures/ok.jpg", b"x" * 150000)
+        cands = pp.scan_duplicate_candidates(home=self.home)
+        paths = [c["path"] for c in cands]
+        self.assertFalse(any("tiny.jpg" in p for p in paths))
+        self.assertTrue(any("ok.jpg" in p for p in paths))
+
+    def test_weekly_summary_ram_and_dup_metrics(self):
+        lines = [
+            "2026-12-18 10:00:00 | free=25% | batt=80%(AC) | "
+            "actions=ram_guard_alert:25%,ram_guard_quit:Safari:1800MB",
+            "2026-12-18 11:00:00 | free=40% | batt=70%(batt) | "
+            "actions=dup_clean:3files:512MB,dup_img_clean:2:256MB,"
+            "auto_clean:1.0GB",
+        ]
+        s = pp.build_weekly_summary(lines)
+        self.assertEqual(s["ram_guard"]["alerts"], 1)
+        self.assertEqual(s["ram_guard"]["quit_mb_total"], 1800)
+        self.assertEqual(s["duplicates"]["exact_files"], 3)
+        self.assertEqual(s["duplicates"]["image_files"], 2)
+        self.assertEqual(s["space_freed_mb"], 1024.0)

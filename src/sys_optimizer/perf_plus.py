@@ -132,6 +132,9 @@ def default_cache_roots(home: str = HOME) -> List[Tuple[str, str]]:
         ("yarn_cache", os.path.join(home, ".cache", "yarn")),
         ("npm_cache", os.path.join(home, ".npm", "_cacache")),
         ("uv_cache", os.path.join(home, ".cache", "uv")),
+        ("pip_cache", os.path.join(home, ".cache", "pip")),
+        ("pip_cache", os.path.join(home, "Library", "Caches", "pip")),
+        ("old_logs_tmp", os.path.join(home, "Library", "Logs")),
     ]
 
 
@@ -615,8 +618,8 @@ def collect_perf_audit(profile: str = "balanced", runner=None,
 # Tier B: large/ambiguous -> approval queue / report only, never auto-delete.
 # Tier C: never touch (user data, source, protected logs, git-dirty, recent).
 TIER_A_CATEGORIES = {"xcode_derived_data", "homebrew_cache", "yarn_cache",
-                     "npm_cache", "uv_cache", "node_modules",
-                     "old_logs_tmp"}
+                     "npm_cache", "uv_cache", "pip_cache",
+                     "node_modules", "old_logs_tmp"}
 TIER_B_CATEGORIES = {"docker_images", "colima_images", "apfs_snapshots",
                      "duplicate_files", "trash_over_30d"}
 PROTECTED_MARKERS = ("/Photos Library", "/Pictures/", "/Documents/",
@@ -807,6 +810,12 @@ def _save_state(path, state):
 def build_weekly_summary(log_lines: Sequence[str],
                          pending_approvals: int = 0) -> Dict[str, Any]:
     freed_mb = 0.0
+    ram_alerts = 0
+    ram_quits = []
+    dup_files = 0
+    dup_mb = 0.0
+    dup_img_files = 0
+    dup_img_mb = 0.0
     culprits: Dict[str, int] = {}
     frees, batts = [], []
     auto_actions = 0
@@ -815,6 +824,20 @@ def build_weekly_summary(log_lines: Sequence[str],
         if m:
             freed_mb += float(m.group(1)) * (1024 if m.group(2) == "GB" else 1)
             auto_actions += 1
+        if "ram_guard_alert:" in ln:
+            ram_alerts += 1
+        m = re.search(r"ram_guard_quit:([^:]+):([0-9]+)MB", ln)
+        if m:
+            ram_quits.append({"name": m.group(1),
+                              "mb": int(m.group(2))})
+        m = re.search(r"dup_clean:([0-9]+)files:([0-9.]+)(GB|MB)", ln)
+        if m:
+            dup_files += int(m.group(1))
+            dup_mb += float(m.group(2)) * (1024 if m.group(3) == "GB" else 1)
+        m = re.search(r"dup_img_clean:([0-9]+):([0-9.]+)(GB|MB)", ln)
+        if m:
+            dup_img_files += int(m.group(1))
+            dup_img_mb += float(m.group(2)) * (1024 if m.group(3) == "GB" else 1)
         m = re.search(r"culprit=([^:]+):", ln)
         if m:
             culprits[m.group(1)] = culprits.get(m.group(1), 0) + 1
@@ -835,6 +858,12 @@ def build_weekly_summary(log_lines: Sequence[str],
                          "min": min(frees) if frees else None},
         "battery_pct": {"first": batts[0] if batts else None,
                         "last": batts[-1] if batts else None},
+        "ram_guard": {"alerts": ram_alerts, "apps_quit": ram_quits,
+                      "quit_mb_total": sum(q["mb"] for q in ram_quits)},
+        "duplicates": {"exact_files": dup_files,
+                       "exact_freed_mb": round(dup_mb, 1),
+                       "image_files": dup_img_files,
+                       "image_freed_mb": round(dup_img_mb, 1)},
         "pending_approvals": int(pending_approvals),
         "manual_work_for_user": ("none" if not pending_approvals else
                                  "review pending Tier-B approvals only"),
@@ -1206,3 +1235,358 @@ def ram_guard_cycle(now: Optional[float] = None,
             "alert_due": bool(alert_due), "candidate": candidate,
             "quit": quit_done, "actions": actions, "notes": notes,
             "quiet": quiet, "dry_run": dry_run}
+
+
+# ------------------------------------------------------- duplicate cleaner
+# Exact duplicates (SHA-256 same-to-same) + visually identical images
+# (dHash, strict). All file types, all non-hidden user folders. Trash +
+# undo only, never unlink. Weekly deep scan, budgeted, kill-switch.
+import hashlib as _hashlib
+
+DUP_MIN_BYTES = 1024 * 1024
+DUP_IMAGE_MIN_BYTES = 100 * 1024
+DUP_MAX_BYTES_PER_RUN = 2 * 1024 ** 3
+DUP_MAX_FILES_PER_RUN = 100
+DUP_INTERVAL_SEC = 7 * 86400
+DUP_SCAN_BUDGET_SEC = 90.0
+DUP_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp",
+                  ".gif", ".bmp", ".tiff", ".tif"}
+DUP_EXCLUDE_DIRS = {"Library", "Applications", "node_modules", ".git",
+                    ".Trash", ".local", ".cache", ".config"}
+DUP_FOLDER_PRIORITY = {"Documents": 0, "Pictures": 1, "Desktop": 2,
+                       "Movies": 3, "Music": 4, "Downloads": 5}
+DUP_DHASH_MAX_HAMMING = 5
+
+
+def _dup_folder_rank(path: str, home: str) -> int:
+    try:
+        top = os.path.relpath(path, home).split(os.sep)[0]
+    except ValueError:
+        return 9
+    return DUP_FOLDER_PRIORITY.get(top, 6)
+
+
+def _sha256_file(path: str) -> Optional[str]:
+    h = _hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def scan_duplicate_candidates(home: str = HOME,
+                              deadline: Optional[float] = None
+                              ) -> List[Dict[str, Any]]:
+    """Walk non-hidden user folders; hard exclusions always."""
+    out = []
+    try:
+        top_entries = sorted(os.listdir(home))
+    except OSError:
+        return out
+    roots = []
+    for name in top_entries:
+        if name.startswith(".") or name in DUP_EXCLUDE_DIRS:
+            continue
+        p = os.path.join(home, name)
+        if os.path.isdir(p) and not os.path.islink(p):
+            roots.append(p)
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = [
+                d for d in dirnames
+                if not d.startswith(".")
+                and d not in DUP_EXCLUDE_DIRS
+                and not d.endswith(".app")
+                and not d.endswith(".photoslibrary")
+                and not os.path.islink(os.path.join(dirpath, d))
+                and not os.path.isdir(os.path.join(dirpath, d, ".git"))]
+            if os.path.isdir(os.path.join(dirpath, ".git")):
+                dirnames[:] = []
+                continue
+            for fn in filenames:
+                if fn.startswith("."):
+                    continue
+                fp = os.path.join(dirpath, fn)
+                if os.path.islink(fp):
+                    continue
+                ext = os.path.splitext(fn)[1].lower()
+                try:
+                    st = os.lstat(fp)
+                except OSError:
+                    continue
+                min_b = (DUP_IMAGE_MIN_BYTES if ext in DUP_IMAGE_EXTS
+                         else DUP_MIN_BYTES)
+                if st.st_size < min_b:
+                    continue
+                out.append({"path": fp, "size_bytes": st.st_size,
+                            "mtime": st.st_mtime, "ext": ext,
+                            "is_image": ext in DUP_IMAGE_EXTS,
+                            "rank": _dup_folder_rank(fp, home)})
+            if deadline and time.monotonic() > deadline:
+                return out
+    return out
+
+
+def find_exact_duplicates(candidates, hash_fn=None):
+    """Group by size first (cheap), SHA-256 only size-collisions."""
+    hash_fn = hash_fn or _sha256_file
+    by_size: Dict[int, list] = {}
+    for c in candidates or []:
+        by_size.setdefault(int(c["size_bytes"]), []).append(c)
+    groups = []
+    for size, rows in by_size.items():
+        if len(rows) < 2:
+            continue
+        by_hash: Dict[str, list] = {}
+        for r in rows:
+            digest = hash_fn(r["path"])
+            if digest:
+                by_hash.setdefault(digest, []).append(r)
+        for digest, dup_rows in by_hash.items():
+            if len(dup_rows) >= 2:
+                groups.append({"sha256": digest, "size_bytes": size,
+                               "files": dup_rows})
+    return groups
+
+
+def plan_exact_dup_removal(groups):
+    """Keep one: folder priority, then oldest mtime. Trash the rest."""
+    keep, remove = [], []
+    for g in groups or []:
+        rows = sorted(g["files"],
+                      key=lambda r: (r.get("rank", 9), r.get("mtime", 0)))
+        keep.append(rows[0])
+        remove.extend(rows[1:])
+    return keep, remove
+
+
+def dhash_from_gray(gray_rows) -> Optional[int]:
+    """9x8 grayscale matrix -> 64-bit difference hash."""
+    try:
+        if len(gray_rows) != 8 or any(len(r) != 9 for r in gray_rows):
+            return None
+        bits = 0
+        for row in gray_rows:
+            for x in range(8):
+                bits = (bits << 1) | (1 if row[x] > row[x + 1] else 0)
+        return bits
+    except Exception:
+        return None
+
+
+def hamming(a: int, b: int) -> int:
+    return bin(int(a) ^ int(b)).count("1")
+
+
+def _parse_bmp_gray(data: bytes):
+    """Parse uncompressed BMP -> 9x8 grayscale (nearest sample)."""
+    try:
+        if data[:2] != b"BM":
+            return None
+        offset = struct.unpack_from("<I", data, 10)[0]
+        width = struct.unpack_from("<i", data, 18)[0]
+        height = struct.unpack_from("<i", data, 22)[0]
+        bpp = struct.unpack_from("<H", data, 28)[0]
+        if width <= 0 or height == 0 or bpp not in (24, 32):
+            return None
+        top_down = height < 0
+        height = abs(height)
+        bytes_pp = bpp // 8
+        row_size = ((width * bytes_pp + 3) // 4) * 4
+        rows = []
+        for oy in range(8):
+            sy = min(height - 1, int(oy * height / 8))
+            src_y = sy if top_down else (height - 1 - sy)
+            row = []
+            for ox in range(9):
+                sx = min(width - 1, int(ox * width / 9))
+                i = offset + src_y * row_size + sx * bytes_pp
+                b, g, r = data[i], data[i + 1], data[i + 2]
+                row.append(int(0.299 * r + 0.587 * g + 0.114 * b))
+            rows.append(row)
+        return rows
+    except Exception:
+        return None
+
+
+def image_dhash(path: str, decoder: Optional[Callable] = None
+                ) -> Optional[int]:
+    """dHash via injectable decoder, else macOS sips -> BMP. None if
+    decode unavailable (caller falls back to exact-hash only)."""
+    if decoder is not None:
+        gray = decoder(path)
+        return dhash_from_gray(gray) if gray else None
+    if not shutil.which("sips"):
+        return None
+    import tempfile
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(suffix=".bmp")
+        os.close(fd)
+        res = subprocess.run(
+            ["sips", "-s", "format", "bmp", "-z", "8", "9", path,
+             "--out", tmp], capture_output=True, timeout=15)
+        if res.returncode != 0:
+            return None
+        with open(tmp, "rb") as fh:
+            gray = _parse_bmp_gray(fh.read())
+        return dhash_from_gray(gray) if gray else None
+    except Exception:
+        return None
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def image_dimensions(path: str, runner=None):
+    run = runner or _run
+    rc, out = run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", path])
+    if rc != 0:
+        return (0, 0)
+    w = re.search(r"pixelWidth:\s*([0-9]+)", out or "")
+    h = re.search(r"pixelHeight:\s*([0-9]+)", out or "")
+    return (int(w.group(1)) if w else 0, int(h.group(1)) if h else 0)
+
+
+def plan_image_dup_removal(images, dhash_fn=None, dims_fn=None,
+                           max_hamming: int = DUP_DHASH_MAX_HAMMING):
+    """Visually same (hamming<=5/64). Keep highest res, largest, priority."""
+    dhash_fn = dhash_fn or image_dhash
+    dims_fn = dims_fn or image_dimensions
+    hashed = []
+    for img in images or []:
+        dh = dhash_fn(img["path"])
+        if dh is None:
+            continue
+        w, h = dims_fn(img["path"])
+        hashed.append(dict(img, dhash=dh, width=w, height=h,
+                           pixels=int(w) * int(h)))
+    used = set()
+    keep, remove = [], []
+    for i, a in enumerate(hashed):
+        if i in used:
+            continue
+        group = [a]
+        used.add(i)
+        for j in range(i + 1, len(hashed)):
+            if j in used:
+                continue
+            if hamming(a["dhash"], hashed[j]["dhash"]) <= max_hamming:
+                group.append(hashed[j])
+                used.add(j)
+        if len(group) < 2:
+            continue
+        group.sort(key=lambda r: (-r.get("pixels", 0),
+                                  -int(r.get("size_bytes") or 0),
+                                  r.get("rank", 9), r.get("mtime", 0)))
+        keep.append(group[0])
+        remove.extend(group[1:])
+    return keep, remove, len(hashed)
+
+
+def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
+                    home: str = HOME,
+                    state_path: str = PERF_PLUS_STATE,
+                    scan_fn: Optional[Callable] = None,
+                    hash_fn: Optional[Callable] = None,
+                    dhash_fn: Optional[Callable] = None,
+                    dims_fn: Optional[Callable] = None,
+                    trash_dir: Optional[str] = None,
+                    undo_dir: str = UNDO_DIR,
+                    dry_run: bool = False) -> Dict[str, Any]:
+    """Weekly exact + image-visual duplicate removal. Trash+undo, budgeted.
+    PERF_PLUS_DUP_CLEAN=0 disables, =report report-only."""
+    now = time.time() if now is None else now
+    cfg = cfg or {}
+    mode_cfg = str(cfg.get("PERF_PLUS_DUP_CLEAN",
+                           os.environ.get("PERF_PLUS_DUP_CLEAN", "1"))
+                   ).lower()
+    if mode_cfg in ("0", "off", "false"):
+        return {"ran": False, "reason": "disabled_by_config", "actions": []}
+    state = _load_state(state_path)
+    last = float(state.get("last_dup_clean_epoch") or 0)
+    if last and now - last < DUP_INTERVAL_SEC and not dry_run:
+        return {"ran": False, "reason": "not_due", "actions": [],
+                "next_due_epoch": int(last + DUP_INTERVAL_SEC)}
+    deadline = time.monotonic() + DUP_SCAN_BUDGET_SEC
+    candidates = (scan_fn(home=home, deadline=deadline) if scan_fn
+                  else scan_duplicate_candidates(home=home,
+                                                 deadline=deadline))
+    groups = find_exact_duplicates(candidates, hash_fn=hash_fn)
+    _keep, exact_remove = plan_exact_dup_removal(groups)
+    removed_paths = {r["path"] for r in exact_remove}
+    images = [c for c in candidates
+              if c.get("is_image") and c["path"] not in removed_paths]
+    _ikeep, img_remove, hashed_count = plan_image_dup_removal(
+        images, dhash_fn=dhash_fn, dims_fn=dims_fn)
+    # Budgets across both kinds
+    def budget(rows):
+        kept_rows, total = [], 0
+        for r in sorted(rows, key=lambda x: -int(x.get("size_bytes") or 0)):
+            size = int(r.get("size_bytes") or 0)
+            if len(kept_rows) >= DUP_MAX_FILES_PER_RUN:
+                break
+            if total + size > DUP_MAX_BYTES_PER_RUN:
+                continue
+            kept_rows.append(r)
+            total += size
+        return kept_rows, total
+    exact_remove, exact_bytes = budget(exact_remove)
+    img_remove, img_bytes = budget(img_remove)
+    report_only = dry_run or mode_cfg == "report"
+    result = {"ran": True, "report_only": report_only,
+              "candidates": len(candidates),
+              "exact_groups": len(groups),
+              "exact_remove": exact_remove, "exact_bytes": exact_bytes,
+              "image_remove": img_remove, "image_bytes": img_bytes,
+              "images_hashed": hashed_count,
+              "image_decode_available": hashed_count > 0 or not images,
+              "actions": []}
+    def fmt(n, b, prefix):
+        size = ("{:.1f}GB".format(b / 1024 ** 3) if b >= 1024 ** 3
+                else "{}MB".format(b // (1024 ** 2)))
+        return "{}:{}:{}".format(prefix, n, size) if prefix.endswith("img_clean") \
+            else "{}:{}files:{}".format(prefix, n, size)
+    if exact_remove:
+        result["actions"].append(
+            fmt(len(exact_remove), exact_bytes, "dup_clean"))
+    if img_remove:
+        result["actions"].append(
+            fmt(len(img_remove), img_bytes, "dup_img_clean"))
+    if (exact_remove or img_remove) and not report_only:
+        trash_dir = trash_dir or os.path.join(HOME, ".Trash")
+        moved, errors = [], []
+        for r in exact_remove + img_remove:
+            path = r["path"]
+            if os.path.islink(path) or not os.path.exists(path):
+                errors.append({"path": path, "error": "missing_or_symlink"})
+                continue
+            try:
+                dest = _trash_move(path, trash_dir)
+                moved.append({"from": path, "to": dest,
+                              "size_bytes": int(r.get("size_bytes") or 0),
+                              "kind": "image_visual"
+                              if r in img_remove else "exact"})
+            except OSError as exc:
+                errors.append({"path": path, "error": str(exc)})
+        os.makedirs(undo_dir, exist_ok=True)
+        undo_path = os.path.join(
+            undo_dir, "dup-undo-{}.json".format(time.strftime(
+                "%Y%m%d-%H%M%S", time.localtime(now))))
+        with open(undo_path, "w", encoding="utf-8") as fh:
+            json.dump({"epoch": int(now), "moved": moved,
+                       "restore": "Move each 'to' back to 'from'."},
+                      fh, indent=2)
+        result["moved"] = moved
+        result["errors"] = errors
+        result["undo_manifest"] = undo_path
+    if not dry_run:
+        state["last_dup_clean_epoch"] = int(now)
+        _save_state(state_path, state)
+    return result
