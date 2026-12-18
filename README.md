@@ -207,3 +207,65 @@ Additive update on top of Perf-Plus; existing alerts/thresholds unchanged.
 - **Image visual duplicates:** dHash perceptual hash (strict, hamming <=5/64), keep highest resolution then largest. Log `dup_img_clean:<n>:<size>`. If image decode is unavailable, exact-hash only.
 - Never: `~/Library`, system, `.app` bundles, `.git`/source repos, Photos Library internals, hidden folders, symlinks, Orbit's own data.
 - Kill-switch: `PERF_PLUS_DUP_CLEAN=0` disables, `=report` report-only. Weekly summary reports RAM-guard alerts/quits + SSD/duplicate GB freed for the 1-week measured performance report.
+
+## ORBIT 2.2.2 — Security Guard (all-category scan)
+
+Baseline + diff watch for things you did not install. First run creates
+the baseline and removes **nothing**. Light diff every 5-minute cycle;
+heavy scan weekly.
+
+- **Scanned (light, 5-min):** LaunchAgents/Daemons, login items,
+  listening ports, unknown outbound connections, reverse-shell /
+  curl|sh / base64-exec / crypto-miner process patterns, shell profiles
+  (.zshrc/.bash_profile/...), SSH authorized_keys, /etc/hosts, DNS
+  servers, proxy config, cron/at jobs, hidden home items, Tor/proxy
+  processes, high-CPU unknown processes, credential-path access
+  (browser Cookies/Login Data by unknown process), port-scan-like
+  connection counts, remote-login / screen-sharing / firewall / SIP /
+  Gatekeeper / XProtect status (report-only).
+- **Scanned (heavy, weekly):** every file type in Downloads/Desktop/
+  Documents/Pictures/Movies/Music, scripts & installers
+  (.sh/.py/.js/.command/.workflow/.scpt/.app/.dmg/.pkg/.zip),
+  /tmp + /var/tmp executables, Application Support unknowns, browser
+  extensions (Chrome/Safari), installed apps (new / unsigned /
+  quarantine-xattr / bundle-hash change), system extensions, TCC
+  snapshot, exfil-suspect outbound volume (nettop).
+- **Notify:** any new/changed item → macOS notification with name/path,
+  logged `sec_alert:<category>:<name>`, once per item per day.
+- **Auto-remove (quarantine) ONLY very suspicious hard signals:**
+  persistence launching from /tmp, hidden folder or Downloads;
+  unsigned tmp/hidden process with network; miner/reverse-shell/
+  curl-pipe-shell patterns; quarantined persistence; unknown process
+  reading browser credential DBs. Process terminated (SIGTERM, SIGKILL
+  only if it survives), file/plist moved to **Trash + undo manifest**,
+  never unlinked, max 5 per cycle, logged `sec_quarantine:<name>:<reason>`.
+- **Never touched:** Codex, ChatGPT (notify only), Cursor, Antigravity,
+  Muse, Safari, Xcode, Terminal, Postgres, Apple system/signed
+  binaries, user-installed apps in /Applications.
+- **Kill-switch:** `PERF_PLUS_SECURITY=0` off, `=notify` notify-only.
+- **Honest limits:** no sudo, no kernel firewall, not a full antivirus;
+  encrypted traffic content is not inspected. Keep macOS Firewall,
+  Gatekeeper and XProtect on — Orbit reports if they change, it does
+  not change those settings itself.
+
+**Install:** download `Orbit-v2.2.2.dmg` from Releases, open it, run
+`install.sh`. Unsigned DMG — first launch: right-click → Open.
+Verify with `orbit --status`.
+
+### Cross-Check Removal Gate + incident restore (2.2.2)
+
+Every removal path (duplicates, SSD Tier-A clean, security quarantine)
+now passes a cross-check gate before anything moves to Trash:
+identity re-hash, keep-copy exists+hash match (duplicates), protected
+scope re-check (project markers/Library/system/.app/Photos/hidden),
+in-use check (open by process / modified <10 min), second-scan
+re-verify, post-move verification with auto-restore on failure, and an
+audit record in the undo manifest. Skips are logged
+`crosscheck_skip:<n>` with reasons in the manifest.
+
+Duplicate hardening after the 2026-12-18 incident: first run after
+update is report-only; image-visual duplicates are report-only unless
+`PERF_PLUS_DUP_VISUAL=1` (exact-hash auto-remove unchanged). The
+incident files are auto-restored from Trash by Orbit itself
+(`orbit --dup-undo`, also runs in the loop; log `dup_restore:<n>files`)
+— no manual Put Back needed.

@@ -109,7 +109,7 @@ while (( idx <= argc )); do
         MODE="security"
       fi
       ;;
-    --health|--performance|--storage|--battery|--thermal|--security|--services|--developer|--history|--recommend|--network|--network-diagnose|--privacy|--applications|--app-policies|--compatibility|--docker|--postgres|--backups|--incidents|--timeline|--forecast|--profiles|--governor|--plugins|--copilot|--full-audit|--display|--peripherals|--sleep-wake|--alerts|--approvals|--effectiveness|--twin|--dry-run-optimize|--daily-selftest|--culprit|--dev-cache|--watchdog|--perf-audit)
+    --health|--performance|--storage|--battery|--thermal|--security|--services|--developer|--history|--recommend|--network|--network-diagnose|--privacy|--applications|--app-policies|--compatibility|--docker|--postgres|--backups|--incidents|--timeline|--forecast|--profiles|--governor|--plugins|--copilot|--full-audit|--display|--peripherals|--sleep-wake|--alerts|--approvals|--effectiveness|--twin|--dry-run-optimize|--daily-selftest|--culprit|--dev-cache|--watchdog|--perf-audit|--dup-undo)
       MODE="${${tok#--}//-/_}"
       ;;
     --self-heal|--network-quality|--network-optimize)

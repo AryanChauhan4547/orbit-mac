@@ -306,17 +306,27 @@ def apply_dev_cache_manifest(manifest, confirm: bool = False,
                 "note": "Refusing: apply needs explicit --confirm."}
     now = time.time() if now is None else now
     trash_dir = trash_dir or os.path.join(HOME, ".Trash")
-    moved, errors, freed = [], [], 0
+    moved, errors, freed, skips = [], [], 0, []
     for it in manifest.get("items") or []:
         path = it.get("path") or ""
-        if os.path.islink(path) or not os.path.exists(path):
-            errors.append({"path": path, "error": "missing_or_symlink"})
+        gate = crosscheck_removal(path, now=now, scope="cache")
+        if not gate["ok"]:
+            skips.append({"path": path, "reason": gate["skip_reason"],
+                          "checks": gate["checks"]})
             continue
         try:
             dest = _trash_move(path, trash_dir)
+            post = crosscheck_postcheck(dest, path)
+            if not post["ok"]:
+                errors.append({"path": path,
+                               "error": "postcheck_failed_restored:{}"
+                               .format(post["restored"])})
+                continue
             moved.append({"from": path, "to": dest,
                           "size_bytes": int(it.get("size_bytes") or 0),
-                          "category": it.get("category")})
+                          "category": it.get("category"),
+                          "crosscheck": gate["checks"],
+                          "postcheck": post})
             freed += int(it.get("size_bytes") or 0)
         except OSError as exc:
             errors.append({"path": path, "error": str(exc)})
@@ -326,9 +336,11 @@ def apply_dev_cache_manifest(manifest, confirm: bool = False,
             "%Y%m%d-%H%M%S", time.localtime(now))))
     with open(undo_path, "w", encoding="utf-8") as fh:
         json.dump({"epoch": int(now), "moved": moved,
+                   "crosscheck_skips": skips,
                    "restore": "Move each 'to' back to 'from'."}, fh, indent=2)
     return {"ok": not errors, "applied": True, "moved": moved,
             "errors": errors, "freed_bytes": freed,
+            "crosscheck_skips": skips,
             "undo_manifest": undo_path}
 
 
@@ -816,6 +828,11 @@ def build_weekly_summary(log_lines: Sequence[str],
     dup_mb = 0.0
     dup_img_files = 0
     dup_img_mb = 0.0
+    sec_alerts = 0
+    sec_quarantines = []
+    sec_by_cat: Dict[str, int] = {}
+    crosscheck_skips = 0
+    dup_restored = 0
     culprits: Dict[str, int] = {}
     frees, batts = [], []
     auto_actions = 0
@@ -838,6 +855,20 @@ def build_weekly_summary(log_lines: Sequence[str],
         if m:
             dup_img_files += int(m.group(1))
             dup_img_mb += float(m.group(2)) * (1024 if m.group(3) == "GB" else 1)
+        m = re.search(r"sec_alert:([^:]+):", ln)
+        if m:
+            sec_alerts += 1
+            sec_by_cat[m.group(1)] = sec_by_cat.get(m.group(1), 0) + 1
+        m = re.search(r"sec_quarantine:([^:]+):([^,\s]+)", ln)
+        if m:
+            sec_quarantines.append({"name": m.group(1),
+                                    "reason": m.group(2)})
+        m = re.search(r"crosscheck_skip:([0-9]+)", ln)
+        if m:
+            crosscheck_skips += int(m.group(1))
+        m = re.search(r"dup_restore:([0-9]+)files", ln)
+        if m:
+            dup_restored += int(m.group(1))
         m = re.search(r"culprit=([^:]+):", ln)
         if m:
             culprits[m.group(1)] = culprits.get(m.group(1), 0) + 1
@@ -864,6 +895,12 @@ def build_weekly_summary(log_lines: Sequence[str],
                        "exact_freed_mb": round(dup_mb, 1),
                        "image_files": dup_img_files,
                        "image_freed_mb": round(dup_img_mb, 1)},
+        "security": {"alerts": sec_alerts,
+                     "alerts_by_category": sec_by_cat,
+                     "quarantined": sec_quarantines,
+                     "quarantine_count": len(sec_quarantines)},
+        "crosscheck": {"skips": crosscheck_skips,
+                       "dup_restored_files": dup_restored},
         "pending_approvals": int(pending_approvals),
         "manual_work_for_user": ("none" if not pending_approvals else
                                  "review pending Tier-B approvals only"),
@@ -1379,7 +1416,9 @@ def plan_exact_dup_removal(groups):
         rows = sorted(g["files"],
                       key=lambda r: (r.get("rank", 9), r.get("mtime", 0)))
         keep.append(rows[0])
-        remove.extend(rows[1:])
+        for r in rows[1:]:
+            remove.append(dict(r, keep_path=rows[0]["path"],
+                               sha256=g.get("sha256")))
     return keep, remove
 
 
@@ -1558,7 +1597,8 @@ def plan_image_dup_removal(images, dhash_fn=None, dims_fn=None,
                                   -int(r.get("size_bytes") or 0),
                                   r.get("rank", 9), r.get("mtime", 0)))
         keep.append(group[0])
-        remove.extend(group[1:])
+        for r in group[1:]:
+            remove.append(dict(r, keep_path=group[0]["path"]))
     return keep, remove, len(hashed)
 
 
@@ -1612,12 +1652,24 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
         return kept_rows, total
     exact_remove, exact_bytes = budget(exact_remove)
     img_remove, img_bytes = budget(img_remove)
-    report_only = dry_run or mode_cfg == "report"
+    # Hardening after 2026-12-18 incident: first run after update is
+    # report-only (sightings recorded); image-visual duplicates are
+    # report-only unless PERF_PLUS_DUP_VISUAL=1.
+    visual_auto = str(cfg.get(
+        "PERF_PLUS_DUP_VISUAL",
+        os.environ.get("PERF_PLUS_DUP_VISUAL", "0"))).lower() in (
+            "1", "true", "yes")
+    first_run = not state.get("dup_crosscheck_v1")
+    report_only = dry_run or mode_cfg == "report" or first_run
+    img_report = list(img_remove)
+    if not visual_auto and not report_only:
+        img_remove, img_bytes = [], 0
     result = {"ran": True, "report_only": report_only,
               "candidates": len(candidates),
               "exact_groups": len(groups),
               "exact_remove": exact_remove, "exact_bytes": exact_bytes,
-              "image_remove": img_remove, "image_bytes": img_bytes,
+              "image_remove": img_report, "image_bytes": img_bytes,
+              "visual_auto": visual_auto, "first_run_report_only": first_run,
               "images_hashed": hashed_count,
               "image_decode_available": hashed_count > 0 or not images,
               "actions": []}
@@ -1634,26 +1686,50 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
             fmt(len(img_remove), img_bytes, "dup_img_clean"))
     if (exact_remove or img_remove) and not report_only:
         trash_dir = trash_dir or os.path.join(HOME, ".Trash")
-        moved, errors = [], []
+        moved, errors, skips = [], [], []
+        scheduled = [r["path"] for r in exact_remove + img_remove]
         for r in exact_remove + img_remove:
             path = r["path"]
-            if os.path.islink(path) or not os.path.exists(path):
-                errors.append({"path": path, "error": "missing_or_symlink"})
+            gate = crosscheck_removal(
+                path, expected_size=r.get("size_bytes"),
+                expected_hash=r.get("sha256"),
+                keep_path=r.get("keep_path"),
+                scheduled_paths=scheduled, now=now, home=home,
+                scope="dup", hash_fn=hash_fn)
+            if not gate["ok"]:
+                skips.append({"path": path,
+                              "reason": gate["skip_reason"],
+                              "checks": gate["checks"]})
                 continue
             try:
                 dest = _trash_move(path, trash_dir)
+                post = crosscheck_postcheck(dest, path, r.get("keep_path"))
+                if not post["ok"]:
+                    errors.append({"path": path,
+                                   "error": "postcheck_failed_restored:{}"
+                                   .format(post["restored"])})
+                    continue
                 moved.append({"from": path, "to": dest,
                               "size_bytes": int(r.get("size_bytes") or 0),
                               "kind": "image_visual"
-                              if r in img_remove else "exact"})
+                              if r in img_remove else "exact",
+                              "keep_path": r.get("keep_path"),
+                              "crosscheck": gate["checks"],
+                              "postcheck": post})
             except OSError as exc:
                 errors.append({"path": path, "error": str(exc)})
+        result["crosscheck_skips"] = skips
+        if skips:
+            result["actions"].append(
+                "crosscheck_skip:{}".format(len(skips)))
         os.makedirs(undo_dir, exist_ok=True)
         undo_path = os.path.join(
             undo_dir, "dup-undo-{}.json".format(time.strftime(
                 "%Y%m%d-%H%M%S", time.localtime(now))))
         with open(undo_path, "w", encoding="utf-8") as fh:
             json.dump({"epoch": int(now), "moved": moved,
+                       "crosscheck_skips": result.get("crosscheck_skips",
+                                                      []),
                        "restore": "Move each 'to' back to 'from'."},
                       fh, indent=2)
         result["moved"] = moved
@@ -1661,5 +1737,987 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
         result["undo_manifest"] = undo_path
     if not dry_run:
         state["last_dup_clean_epoch"] = int(now)
+        state["dup_crosscheck_v1"] = int(now)
+        state["dup_sightings"] = sorted(
+            {r["path"] for r in exact_remove + img_report})
         _save_state(state_path, state)
     return result
+
+
+# ---------------------------------------------------------- security guard
+# Security guard (2026-12-18, Aryan approved): baseline+diff watch for
+# things Aryan did not install, notify on new/suspicious, quarantine
+# (Trash+undo, never unlink) only on hard signals, network watch for
+# unknown listeners/outbound. Strictly additive; existing security audit
+# module untouched. Honest limit: no sudo/pf, not a full antivirus.
+# NEVER touches Codex/ChatGPT/Cursor/Antigravity/Muse/Safari/Xcode/
+# Terminal/Postgres, Apple system/signed binaries, or user-installed apps.
+SEC_BASELINE_FILE = os.path.join(
+    SHARE_DIR, "sys-optimizer", "security_baseline.json")
+SEC_ALERT_COOLDOWN_SEC = 86400
+SEC_MAX_QUARANTINE_PER_CYCLE = 5
+SEC_PROTECTED_NAMES = {
+    "codex", "chatgpt", "cursor", "antigravity", "Muse", "safari",
+    "xcode", "terminal", "postgres", "postgres.app", "finder", "dock",
+    "windowserver", "kernel_task", "launchd", "loginwindow", "siri",
+    "control centre", "control center", "coreaudiod", "xprotectservice",
+    "distnoted", "cfprefsd", "assistantd", "notification centre",
+    "notification center", "sys-auto-optimize", "orbit", "orbit-ui",
+    "activity monitor", "system settings", "colima", "limactl", "docker",
+    "mds", "mdworker", "spotlight", "syspolicyd", "trustd", "securityd",
+    "opendirectoryd", "configd", "airportd", "bluetoothd", "usbd",
+}
+SEC_KNOWN_NETWORK_NAMES = set(SEC_PROTECTED_NAMES) | {
+    "music", "tv", "podcasts", "stremio", "google chrome", "chrome",
+    "spotify", "node", "python", "python3", "git", "ssh", "curl",
+    "softwareupdated", "nsurlsessiond", "apsd", "cloudd", "bird",
+}
+SEC_BAD_PATTERNS = [
+    (re.compile(r"curl[^\n|]*\|\s*(sh|bash|zsh)\b"), "curl_pipe_shell"),
+    (re.compile(r"wget[^\n|]*\|\s*(sh|bash|zsh)\b"), "wget_pipe_shell"),
+    (re.compile(r"\bnc\b[^\n]*\s-e\s"), "netcat_exec"),
+    (re.compile(r"bash\s+-i[^\n]*/dev/tcp/"), "reverse_shell"),
+    (re.compile(r"/dev/tcp/[0-9]"), "reverse_shell"),
+    (re.compile(r"\b(xmrig|minerd|cpuminer|cryptonight)\b", re.I),
+     "crypto_miner"),
+    (re.compile(r"base64\s+(-d|--decode)[^\n]*\|\s*(sh|bash)"),
+     "base64_pipe_shell"),
+]
+
+
+def _sec_run(argv, timeout=6.0):
+    """(rc, stdout+stderr) — codesign/spctl write to stderr."""
+    try:
+        res = subprocess.run(argv, capture_output=True, text=True,
+                             timeout=timeout)
+        return res.returncode, (res.stdout or "") + (res.stderr or "")
+    except Exception:
+        return 1, ""
+
+
+def security_guard_mode(cfg: Optional[Dict] = None) -> str:
+    """'off' | 'notify' | 'full'. PERF_PLUS_SECURITY=0/notify."""
+    cfg = cfg or {}
+    raw = cfg.get("PERF_PLUS_SECURITY")
+    if raw is None:
+        raw = os.environ.get("PERF_PLUS_SECURITY", "1")
+    v = str(raw).strip().lower()
+    if v in ("0", "off", "false", "no"):
+        return "off"
+    if v in ("notify", "notify-only", "notify_only", "report"):
+        return "notify"
+    return "full"
+
+
+def _sec_path(p: Any) -> str:
+    return os.path.expanduser(str(p or "")).strip()
+
+
+def _sec_is_tmp(path: str) -> bool:
+    return path.startswith(("/tmp/", "/private/tmp/", "/var/tmp/",
+                            "/private/var/tmp/")) or path in (
+                                "/tmp", "/private/tmp")
+
+
+def _sec_is_hidden(path: str, home: str = HOME) -> bool:
+    rel = path[len(home):] if path.startswith(home + "/") else path
+    parts = [x for x in rel.split("/") if x]
+    # Orbit's own ~/.local is not "hidden suspicious"
+    if parts[:2] == [".local", "share"] or parts[:2] == [".local", "lib"] \
+            or parts[:2] == [".local", "bin"]:
+        return False
+    return any(x.startswith(".") and x not in (".", "..") for x in parts)
+
+
+def _sec_is_downloads(path: str, home: str = HOME) -> bool:
+    return path.startswith(os.path.join(home, "Downloads") + "/")
+
+
+def _sec_is_apple_system(path: str) -> bool:
+    return path.startswith(("/System/", "/usr/libexec/", "/usr/sbin/",
+                            "/usr/bin/", "/bin/", "/sbin/",
+                            "/Library/Apple/"))
+
+
+def _sec_is_user_app(path: str, home: str = HOME) -> bool:
+    return (path.startswith("/Applications/")
+            or path.startswith(os.path.join(home, "Applications") + "/")) \
+        and ".app/" in path + "/"
+
+
+def sec_is_protected(item: Dict[str, Any], home: str = HOME) -> bool:
+    name = _norm_app(item.get("name") or
+                     os.path.basename(_sec_path(item.get("path"))))
+    prog = _sec_path(item.get("program") or item.get("path"))
+    base = _norm_app(os.path.basename(prog))
+    if name in SEC_PROTECTED_NAMES or base in SEC_PROTECTED_NAMES:
+        return True
+    if any(k in name for k in ("codex", "chatgpt", "antigravity")):
+        return True
+    if "sys_optimizer" in prog or "sys-optimizer" in prog:
+        return True
+    if _sec_is_apple_system(prog) or _sec_is_user_app(prog, home):
+        return True
+    if item.get("apple_signed"):
+        return True
+    return False
+
+
+def _sec_name_protected(item: Dict[str, Any]) -> bool:
+    name = _norm_app(item.get("name") or
+                     os.path.basename(_sec_path(item.get("path"))))
+    if name in SEC_PROTECTED_NAMES:
+        return True
+    return any(k in name for k in ("codex", "chatgpt", "antigravity"))
+
+
+def sec_hard_signal(item: Dict[str, Any],
+                    home: str = HOME) -> Optional[str]:
+    """Reason string if very suspicious, else None. Protected => None.
+    Bad-command patterns are checked even for system shells (sh -c
+    'curl|sh' is the attack, not the shell binary); name-protected apps
+    (Codex/ChatGPT/...) are never flagged."""
+    if _sec_name_protected(item):
+        return None
+    kind = str(item.get("kind") or "")
+    prog = _sec_path(item.get("program") or item.get("path"))
+    args = str(item.get("args") or "")
+    blob = " ".join([prog, args, str(item.get("plist_text") or "")])
+    for rx, reason in SEC_BAD_PATTERNS:
+        if rx.search(blob):
+            return reason
+    if sec_is_protected(item, home):
+        return None
+    risky_loc = (_sec_is_tmp(prog) or _sec_is_hidden(prog, home)
+                 or _sec_is_downloads(prog, home))
+    if kind in ("launch_agent", "launch_daemon", "login_item") and risky_loc:
+        return "persistence_from_risky_location"
+    if kind in ("process", "outbound", "listening") and risky_loc \
+            and (_sec_is_tmp(prog) or _sec_is_hidden(prog, home)) \
+            and item.get("signed") is False \
+            and (item.get("outbound") or kind == "outbound"):
+        return "unsigned_tmp_process_network"
+    if item.get("quarantine") and item.get("executable") and \
+            kind in ("launch_agent", "launch_daemon", "login_item"):
+        return "quarantined_persistence"
+    if kind == "credential_access" and \
+            _norm_app(item.get("name")) not in SEC_KNOWN_NETWORK_NAMES:
+        return "credential_theft_path_access"
+    return None
+
+
+def _sec_item_key(item: Dict[str, Any]) -> str:
+    return "|".join([str(item.get("kind") or ""),
+                     _norm_app(item.get("name")),
+                     _sec_path(item.get("program") or item.get("path")),
+                     str(item.get("port") or ""),
+                     str(item.get("value") or item.get("hash") or "")])
+
+
+def _sec_parse_lsof(text: str) -> List[Dict[str, Any]]:
+    items = []
+    for ln in (text or "").splitlines()[1:]:
+        parts = ln.split()
+        if len(parts) < 9:
+            continue
+        cmd, pid, name = parts[0], parts[1], parts[-2] if \
+            parts[-1].startswith("(") else parts[-1]
+        state = parts[-1].strip("()")
+        try:
+            pid_i = int(pid)
+        except ValueError:
+            continue
+        if state == "LISTEN":
+            port = name.rsplit(":", 1)[-1]
+            items.append({"kind": "listening", "name": cmd, "pid": pid_i,
+                          "port": port, "path": "", "listening": True})
+        elif state == "ESTABLISHED" and "->" in name:
+            remote = name.split("->", 1)[1]
+            if remote.startswith(("127.", "[::1]", "192.168.", "10.",
+                                  "172.16.", "172.17.", "172.18.",
+                                  "172.19.", "172.2", "172.30.", "172.31.")):
+                continue
+            items.append({"kind": "outbound", "name": cmd, "pid": pid_i,
+                          "remote": remote, "path": "", "outbound": True})
+    # de-dup by key
+    seen, out = set(), []
+    for it in items:
+        k = _sec_item_key(it) + str(it.get("remote") or "")
+        if k not in seen:
+            seen.add(k)
+            out.append(it)
+    return out
+
+
+def _collect_security_snapshot_base(home: str = HOME,
+                                    runner: Optional[Callable] = None
+                                    ) -> List[Dict[str, Any]]:
+    """Real Mac snapshot; every probe fail-open. Injectable in tests."""
+    run = runner or _sec_run
+    items: List[Dict[str, Any]] = []
+    # Persistence plists
+    for kind, folder in (
+            ("launch_agent", os.path.join(home, "Library", "LaunchAgents")),
+            ("launch_agent", "/Library/LaunchAgents"),
+            ("launch_daemon", "/Library/LaunchDaemons")):
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for fn in names:
+            if not fn.endswith(".plist"):
+                continue
+            path = os.path.join(folder, fn)
+            prog, blob = "", ""
+            try:
+                import plistlib
+                with open(path, "rb") as fh:
+                    data = plistlib.load(fh)
+                args = data.get("ProgramArguments") or []
+                prog = str(data.get("Program") or
+                           (args[0] if args else ""))
+                blob = " ".join(str(a) for a in args)
+            except Exception:
+                pass
+            items.append({"kind": kind, "name": fn[:-6], "path": path,
+                          "program": prog, "args": blob})
+    # Login items (names only, fail-open)
+    try:
+        rc, out = run(["osascript", "-e",
+                          'tell application "System Events" to get name '
+                          'of every login item'], timeout=6.0)
+        if rc == 0:
+            for nm in [x.strip() for x in out.split(",") if x.strip()]:
+                items.append({"kind": "login_item", "name": nm,
+                              "path": "", "program": ""})
+    except Exception:
+        pass
+    # Network: listeners + established outbound
+    try:
+        rc, out = run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN,ESTABLISHED"],
+                         timeout=10.0)
+        if rc == 0:
+            items.extend(_sec_parse_lsof(out))
+    except Exception:
+        pass
+    # Enrich network/process items with executable path + args (ps)
+    try:
+        rc, out = run(["ps", "-axo", "pid=,command="], timeout=8.0)
+        procs = {}
+        if rc == 0:
+            for ln in out.splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                pid_s, _, cmd = ln.partition(" ")
+                try:
+                    procs[int(pid_s)] = cmd.strip()
+                except ValueError:
+                    continue
+        for it in items:
+            cmd = procs.get(it.get("pid") or -1, "")
+            if cmd:
+                it["args"] = cmd
+                first = cmd.split()[0]
+                if first.startswith("/"):
+                    it["program"] = first
+                    it["path"] = first
+        # Standalone bad-pattern / tmp processes even without network
+        for pid, cmd in procs.items():
+            first = cmd.split()[0] if cmd.split() else ""
+            probe = {"kind": "process", "name": os.path.basename(first),
+                     "pid": pid, "program": first, "path": first,
+                     "args": cmd}
+            if sec_hard_signal(probe, home) and \
+                    not any(i.get("pid") == pid for i in items):
+                items.append(probe)
+    except Exception:
+        pass
+    # Signature + quarantine only for risky-location candidates (cheap)
+    for it in items:
+        prog = _sec_path(it.get("program") or it.get("path"))
+        if prog and (_sec_is_tmp(prog) or _sec_is_hidden(prog, home)
+                     or _sec_is_downloads(prog, home)):
+            try:
+                rc, out = run(["codesign", "-dv", prog], timeout=5.0)
+                it["signed"] = (rc == 0)
+                it["apple_signed"] = "Authority=Apple" in (out or "")
+            except Exception:
+                pass
+            try:
+                rc, out = run(["xattr", "-p", "com.apple.quarantine",
+                                  prog], timeout=3.0)
+                it["quarantine"] = (rc == 0 and bool((out or "").strip()))
+            except Exception:
+                pass
+            it["executable"] = os.access(prog, os.X_OK)
+    # New executables: Downloads + /tmp (top levels, bounded)
+    for folder, depth in ((os.path.join(home, "Downloads"), 2),
+                          ("/tmp", 1), ("/private/tmp", 1)):
+        try:
+            for root, dirs, files in os.walk(folder):
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                if root[len(folder):].count(os.sep) >= depth:
+                    dirs[:] = []
+                for fn in files[:200]:
+                    p = os.path.join(root, fn)
+                    try:
+                        if os.path.isfile(p) and not os.path.islink(p) \
+                                and os.access(p, os.X_OK):
+                            items.append({"kind": "exec_file", "name": fn,
+                                          "path": p, "program": p,
+                                          "executable": True})
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    # Application Support folders (unknown-folder watch)
+    appsup = os.path.join(home, "Library", "Application Support")
+    try:
+        for fn in sorted(os.listdir(appsup))[:300]:
+            items.append({"kind": "appsupport", "name": fn,
+                          "path": os.path.join(appsup, fn), "program": ""})
+    except OSError:
+        pass
+    return items
+
+
+def _default_kill(pid: int, sig: int) -> bool:
+    import signal as _signal
+    try:
+        os.kill(int(pid), sig)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def security_guard_cycle(now: Optional[float] = None,
+                         cfg: Optional[Dict] = None,
+                         snapshot: Optional[List[Dict[str, Any]]] = None,
+                         baseline_path: str = SEC_BASELINE_FILE,
+                         notify_fn: Optional[Callable] = None,
+                         trash_dir: Optional[str] = None,
+                         undo_dir: str = UNDO_DIR,
+                         kill_fn: Optional[Callable] = None,
+                         alive_fn: Optional[Callable] = None,
+                         home: str = HOME) -> Dict[str, Any]:
+    """Baseline+diff security watch. First run: baseline only, removes
+    NOTHING. Hard-signal items quarantined (Trash+undo) in full mode,
+    max 5/cycle. Protected/Apple/user apps never touched."""
+    import signal as _signal
+    now = time.time() if now is None else now
+    mode = security_guard_mode(cfg)
+    if mode == "off":
+        return {"ran": False, "reason": "disabled_by_config", "actions": []}
+    baseline = _load_state(baseline_path)
+    heavy = (not baseline.get("created_epoch")
+             or now - float(baseline.get("last_heavy_epoch") or 0)
+             >= SEC_HEAVY_INTERVAL_SEC)
+    items = snapshot if snapshot is not None else \
+        collect_security_snapshot(home=home, heavy=heavy)
+    if not baseline.get("created_epoch"):
+        _save_state(baseline_path, {
+            "created_epoch": int(now), "last_heavy_epoch": int(now),
+            "items": sorted({_sec_item_key(i) for i in items}),
+            "alerted": {}})
+        return {"ran": True, "baseline_created": True,
+                "items": len(items), "alerts": [], "quarantined": [],
+                "actions": ["sec_baseline:{}".format(len(items))]}
+    known = set(baseline.get("items") or [])
+    alerted = dict(baseline.get("alerted") or {})
+    alerts, quarantined, actions, moved = [], [], [], []
+    kill = kill_fn or _default_kill
+    for it in items:
+        key = _sec_item_key(it)
+        if key in known:
+            continue
+        name = _clean_name(it.get("name") or
+                           os.path.basename(_sec_path(it.get("path"))))
+        reason = sec_hard_signal(it, home)
+        # Unknown network activity by non-known app = alert-worthy
+        net_unknown = it.get("kind") in ("listening", "outbound") and \
+            _norm_app(it.get("name")) not in SEC_KNOWN_NETWORK_NAMES and \
+            not sec_is_protected(it, home)
+        if reason and mode == "full" and \
+                len(quarantined) < SEC_MAX_QUARANTINE_PER_CYCLE:
+            terminated = False
+            pid = it.get("pid")
+            if pid:
+                terminated = bool(kill(int(pid), _signal.SIGTERM))
+                alive = alive_fn(int(pid)) if alive_fn else False
+                if terminated and alive:
+                    kill(int(pid), _signal.SIGKILL)
+            for target in dict.fromkeys(
+                    [_sec_path(it.get("path")),
+                     _sec_path(it.get("program"))]):
+                if target and os.path.exists(target) \
+                        and not os.path.islink(target) \
+                        and not _sec_is_apple_system(target) \
+                        and not _sec_is_user_app(target, home):
+                    gate = crosscheck_removal(
+                        target, now=now, home=home, scope="security")
+                    if not gate["ok"]:
+                        moved.append({"from": target, "to": None,
+                                      "reason": reason, "name": name,
+                                      "crosscheck_skip":
+                                          gate["skip_reason"],
+                                      "checks": gate["checks"]})
+                        continue
+                    try:
+                        dest = _trash_move(
+                            target, trash_dir or os.path.join(HOME, ".Trash"))
+                        post = crosscheck_postcheck(dest, target)
+                        moved.append({"from": target, "to": dest,
+                                      "reason": reason, "name": name,
+                                      "crosscheck": gate["checks"],
+                                      "postcheck": post})
+                    except OSError:
+                        pass
+            quarantined.append({"name": name, "reason": reason,
+                                "path": _sec_path(it.get("path")),
+                                "terminated": terminated})
+            actions.append("sec_quarantine:{}:{}".format(name, reason))
+            if notify_fn:
+                notify_fn("Orbit Security",
+                          "Bahut suspicious cheez remove ki: {} ({}) "
+                          "path={} reason={}. Trash me hai, undo ho "
+                          "sakta hai.".format(
+                              name, it.get("kind"),
+                              _sec_path(it.get("path")) or
+                              _sec_path(it.get("program")), reason))
+            continue  # not added to baseline: re-check until gone
+        # Alert path: any new/changed category item alerts, except
+        # known-app network activity (baseline noise).
+        if reason or net_unknown or it.get("kind") not in (
+                "listening", "outbound"):
+            last = float(alerted.get(key) or 0)
+            if now - last >= SEC_ALERT_COOLDOWN_SEC:
+                alerted[key] = int(now)
+                alerts.append({"name": name, "kind": it.get("kind"),
+                               "reason": reason or "new_item",
+                               "path": _sec_path(it.get("path"))})
+                actions.append("sec_alert:{}:{}".format(
+                    it.get("kind"), name))
+                if notify_fn:
+                    notify_fn("Orbit Security",
+                              "Suspicious/new cheez mili jo tumne shayad "
+                              "nahi dali: {} ({}) path={}{}.".format(
+                                  name, it.get("kind"),
+                                  _sec_path(it.get("path")) or
+                                  _sec_path(it.get("program")),
+                                  " reason=" + reason if reason else ""))
+        if not reason:
+            known.add(key)
+    undo_path = None
+    if moved:
+        try:
+            os.makedirs(undo_dir, exist_ok=True)
+            undo_path = os.path.join(
+                undo_dir, "sec-undo-{}.json".format(time.strftime(
+                    "%Y%m%d-%H%M%S", time.localtime(now))))
+            with open(undo_path, "w", encoding="utf-8") as fh:
+                json.dump({"epoch": int(now), "moved": moved,
+                           "restore": "Move each 'to' back to 'from'."},
+                          fh, indent=2)
+        except OSError:
+            undo_path = None
+    baseline["items"] = sorted(known)
+    baseline["alerted"] = alerted
+    if heavy:
+        baseline["last_heavy_epoch"] = int(now)
+    _save_state(baseline_path, baseline)
+    return {"ran": True, "baseline_created": False, "items": len(items),
+            "alerts": alerts, "quarantined": quarantined,
+            "moved": moved, "undo_manifest": undo_path,
+            "actions": actions}
+
+
+# ------------------------------------------- security guard: all categories
+# Comprehensive scan (2026-12-18, Aryan: "har ek type ki cheez scan karo").
+# Light diff every 5-min cycle; heavy scan (apps signing/hash, user-file
+# walk, browser extensions) weekly + first baseline. Baseline+diff,
+# notify new/unknown, quarantine ONLY hard signals (see sec_hard_signal).
+SEC_HEAVY_INTERVAL_SEC = 7 * 86400
+SEC_SCRIPT_EXTS = {".sh", ".py", ".js", ".command", ".workflow", ".scpt",
+                   ".app", ".dmg", ".pkg", ".zip", ".zsh", ".bash", ".rb",
+                   ".pl", ".php", ".jar", ".bin", ".run"}
+SEC_CREDENTIAL_MARKERS = ("Cookies", "Login Data", "logins.json",
+                          "key4.db", "Web Data", "Local State")
+SEC_USER_FOLDERS = ("Downloads", "Desktop", "Documents", "Pictures",
+                    "Movies", "Music")
+
+
+def _sec_file_hash(path: str) -> str:
+    try:
+        return _sha256_file(path) or ""
+    except Exception:
+        return ""
+
+
+def _sec_cmd_item(run, kind, name, argv, timeout=6.0):
+    try:
+        rc, out = run(argv, timeout=timeout)
+        val = " ".join((out or "").split())[:300]
+        if val:
+            return {"kind": kind, "name": name, "path": "", "program": "",
+                    "value": val}
+    except Exception:
+        pass
+    return None
+
+
+def collect_security_snapshot(home: str = HOME,
+                              runner: Optional[Callable] = None,
+                              heavy: bool = False
+                              ) -> List[Dict[str, Any]]:
+    """All-category snapshot. Light every cycle, heavy weekly."""
+    run = runner or _sec_run
+    items = _collect_security_snapshot_base(home=home, runner=run)
+
+    def add(it):
+        if it:
+            items.append(it)
+
+    # --- light: shell profiles, ssh keys, hosts (hash = change watch)
+    for fn in (".zshrc", ".zprofile", ".bash_profile", ".bashrc",
+               ".profile"):
+        p = os.path.join(home, fn)
+        if os.path.isfile(p):
+            add({"kind": "shell_profile", "name": fn, "path": p,
+                 "program": "", "hash": _sec_file_hash(p)})
+    ak = os.path.join(home, ".ssh", "authorized_keys")
+    if os.path.isfile(ak):
+        try:
+            with open(ak, encoding="utf-8", errors="ignore") as fh:
+                nkeys = sum(1 for ln in fh if ln.strip()
+                            and not ln.startswith("#"))
+        except OSError:
+            nkeys = -1
+        add({"kind": "ssh_authorized_keys", "name": "authorized_keys",
+             "path": ak, "program": "", "hash": _sec_file_hash(ak),
+             "value": str(nkeys)})
+    if os.path.isfile("/etc/hosts"):
+        add({"kind": "etc_hosts", "name": "hosts", "path": "/etc/hosts",
+             "program": "", "hash": _sec_file_hash("/etc/hosts")})
+    # --- light: DNS / proxy / remote access / firewall / SIP / Gatekeeper
+    add(_sec_cmd_item(run, "dns_servers", "dns", ["scutil", "--dns"]))
+    add(_sec_cmd_item(run, "proxy_config", "proxy", ["scutil", "--proxy"]))
+    add(_sec_cmd_item(run, "remote_login", "ssh",
+                      ["systemsetup", "-getremotelogin"]))
+    add(_sec_cmd_item(run, "screen_sharing", "screensharing",
+                      ["launchctl", "list", "com.apple.screensharing"]))
+    add(_sec_cmd_item(run, "firewall_status", "firewall",
+                      ["/usr/libexec/ApplicationFirewall/socketfilterfw",
+                       "--getglobalstate"]))
+    add(_sec_cmd_item(run, "sip_status", "sip", ["csrutil", "status"]))
+    add(_sec_cmd_item(run, "gatekeeper_status", "gatekeeper",
+                      ["spctl", "--status"]))
+    add(_sec_cmd_item(run, "xprotect_version", "xprotect",
+                      ["defaults", "read",
+                       "/Library/Apple/System/Library/CoreServices/"
+                       "XProtect.bundle/Contents/Info",
+                       "CFBundleShortVersionString"]))
+    # --- light: cron / at
+    add(_sec_cmd_item(run, "cron_jobs", "crontab", ["crontab", "-l"]))
+    for folder in ("/usr/lib/cron/tabs", "/var/at/jobs",
+                   "/private/var/at/jobs"):
+        try:
+            for fn in sorted(os.listdir(folder))[:50]:
+                add({"kind": "cron_jobs", "name": fn,
+                     "path": os.path.join(folder, fn), "program": ""})
+        except OSError:
+            continue
+    # --- light: hidden top-level in home
+    try:
+        for fn in sorted(os.listdir(home))[:200]:
+            if fn.startswith(".") and fn not in (".Trash",):
+                add({"kind": "hidden_home", "name": fn,
+                     "path": os.path.join(home, fn), "program": ""})
+    except OSError:
+        pass
+    # --- light: process-based attack signals (ps already in base for
+    # patterns; here CPU + tor/proxy + credential-path access + exfil)
+    try:
+        rc, out = run(["ps", "-axo", "pid=,pcpu=,comm="], timeout=8.0)
+        if rc == 0:
+            for ln in out.splitlines():
+                parts = ln.strip().split(None, 2)
+                if len(parts) < 3:
+                    continue
+                pid_s, cpu_s, comm = parts
+                name = os.path.basename(comm)
+                low = _norm_app(name)
+                if low in ("tor", "obfs4proxy", "snowflake-client"):
+                    add({"kind": "tor_proxy_process", "name": name,
+                         "pid": int(pid_s), "program": comm, "path": comm})
+                try:
+                    cpu = float(cpu_s)
+                except ValueError:
+                    cpu = 0
+                if cpu >= 80 and low not in SEC_KNOWN_NETWORK_NAMES \
+                        and not _sec_is_apple_system(comm):
+                    add({"kind": "high_cpu_unknown", "name": name,
+                         "pid": int(pid_s), "program": comm, "path": comm,
+                         "value": str(int(cpu // 20 * 20))})
+    except Exception:
+        pass
+    try:
+        rc, out = run(["lsof", "-nP"], timeout=12.0)
+        if rc == 0:
+            for ln in out.splitlines()[1:]:
+                if any(m in ln for m in SEC_CREDENTIAL_MARKERS):
+                    parts = ln.split()
+                    if len(parts) >= 2:
+                        cmd = parts[0]
+                        if _norm_app(cmd) in ("safari", "google chrome",
+                                              "chrome", "firefox",
+                                              "webkit", "com.apple"):
+                            continue
+                        add({"kind": "credential_access", "name": cmd,
+                             "pid": int(parts[1]) if parts[1].isdigit()
+                             else None,
+                             "path": parts[-1], "program": ""})
+    except Exception:
+        pass
+    # port-scan-like: many distinct outbound remotes from one pid
+    by_pid: Dict[Any, set] = {}
+    for it in items:
+        if it.get("kind") == "outbound" and it.get("pid"):
+            by_pid.setdefault(it["pid"], set()).add(it.get("remote"))
+    for pid, remotes in by_pid.items():
+        if len(remotes) >= 50:
+            nm = next((i.get("name") for i in items
+                       if i.get("pid") == pid), "unknown")
+            add({"kind": "port_scan_like", "name": nm, "pid": pid,
+                 "path": "", "program": "",
+                 "value": str(len(remotes) // 50 * 50)})
+    if not heavy:
+        return items
+
+    # ================= heavy (weekly + first baseline) =================
+    # User folders: every file type, bounded; scripts/installers flagged
+    count = 0
+    for folder_name in SEC_USER_FOLDERS:
+        folder = os.path.join(home, folder_name)
+        try:
+            for root, dirs, files in os.walk(folder):
+                dirs[:] = [d for d in dirs
+                           if not d.startswith(".")
+                           and d not in DUP_EXCLUDE_DIRS
+                           and not _is_project_dir(os.path.join(root, d))]
+                if root[len(folder):].count(os.sep) >= 3:
+                    dirs[:] = []
+                for fn in files:
+                    if count >= 3000:
+                        break
+                    count += 1
+                    p = os.path.join(root, fn)
+                    ext = os.path.splitext(fn)[1].lower()
+                    kind = "script_file" if ext in SEC_SCRIPT_EXTS \
+                        else "user_file"
+                    add({"kind": kind, "name": fn, "path": p,
+                         "program": p if kind == "script_file" else ""})
+        except OSError:
+            continue
+    # /var/tmp executables/scripts
+    for folder in ("/var/tmp", "/private/var/tmp"):
+        try:
+            for fn in sorted(os.listdir(folder))[:200]:
+                p = os.path.join(folder, fn)
+                if os.path.isfile(p) and (os.access(p, os.X_OK)
+                                          or os.path.splitext(fn)[1].lower()
+                                          in SEC_SCRIPT_EXTS):
+                    add({"kind": "exec_file", "name": fn, "path": p,
+                         "program": p, "executable": True})
+        except OSError:
+            continue
+    # Apps: new / unsigned / quarantine / bundle-hash change
+    for folder in ("/Applications", os.path.join(home, "Applications")):
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for fn in names[:200]:
+            if not fn.endswith(".app"):
+                continue
+            app = os.path.join(folder, fn)
+            add({"kind": "app_installed", "name": fn[:-4], "path": app,
+                 "program": ""})
+            try:
+                rc, out = run(["codesign", "-dv", app], timeout=6.0)
+                blob = out or ""
+                if rc != 0 or "adhoc" in blob.lower():
+                    add({"kind": "app_unsigned", "name": fn[:-4],
+                         "path": app, "program": "", "signed": False})
+                elif "Authority=Apple" in blob:
+                    pass  # Apple app: installed item is enough
+            except Exception:
+                pass
+            try:
+                rc, out = run(["xattr", "-p", "com.apple.quarantine",
+                                  app], timeout=3.0)
+                if rc == 0 and (out or "").strip():
+                    add({"kind": "app_quarantine", "name": fn[:-4],
+                         "path": app, "program": "", "quarantine": True})
+            except Exception:
+                pass
+            macos_dir = os.path.join(app, "Contents", "MacOS")
+            try:
+                bins = sorted(os.listdir(macos_dir))
+                if bins:
+                    bp = os.path.join(macos_dir, bins[0])
+                    add({"kind": "app_bundle_hash", "name": fn[:-4],
+                         "path": bp, "program": "",
+                         "hash": _sec_file_hash(bp)})
+            except OSError:
+                continue
+    # Browser extensions (Chrome + Safari containers)
+    ext_roots = [
+        os.path.join(home, "Library", "Application Support",
+                     "Google", "Chrome", "Default", "Extensions"),
+        os.path.join(home, "Library", "Containers",
+                     "com.apple.Safari", "Data", "Library", "Safari",
+                     "Extensions"),
+        os.path.join(home, "Library", "Safari", "Extensions"),
+    ]
+    for root in ext_roots:
+        try:
+            for fn in sorted(os.listdir(root))[:200]:
+                add({"kind": "browser_extension", "name": fn,
+                     "path": os.path.join(root, fn), "program": ""})
+        except OSError:
+            continue
+    # Kernel/system extensions + TCC snapshot (report only)
+    add(_sec_cmd_item(run, "system_extensions", "sysext",
+                      ["systemextensionsctl", "list"], timeout=8.0))
+    tcc = os.path.join(home, "Library", "Application Support",
+                       "com.apple.TCC", "TCC.db")
+    if os.path.isfile(tcc):
+        add({"kind": "tcc_snapshot", "name": "TCC.db", "path": tcc,
+             "program": "", "hash": _sec_file_hash(tcc)})
+    # Exfil signal: unknown process with high outbound bytes (nettop)
+    try:
+        rc, out = run(["nettop", "-P", "-L", "1", "-J", "bytes_out",
+                          "-x"], timeout=10.0)
+        if rc == 0:
+            for ln in out.splitlines()[1:]:
+                parts = ln.rsplit(",", 2)
+                if len(parts) < 2:
+                    continue
+                try:
+                    bout = int(parts[-1].strip() or 0)
+                except ValueError:
+                    continue
+                proc = parts[0].split(".")[0]
+                if bout >= 50 * 1024 * 1024 and \
+                        _norm_app(proc) not in SEC_KNOWN_NETWORK_NAMES:
+                    add({"kind": "exfil_suspect", "name": proc, "path": "",
+                         "program": "",
+                         "value": str(bout // (50 * 1024 * 1024))})
+    except Exception:
+        pass
+    return items
+
+
+# ------------------------------------------- cross-check removal gate
+# Cross-Check Removal Gate (2026-12-18, Aryan: "remove to kare but
+# cross check ke saath"). ALL removal paths pass through here:
+# duplicates, SSD Tier-A clean, security quarantine.
+CROSSCHECK_RECENT_SEC = 600
+DUP_INCIDENT_MANIFESTS = ("dup-undo-20261218-192853.json",
+                          "dup-undo-20261218-193407.json")
+
+
+def _file_open_by_process(path: str, runner=None) -> Optional[bool]:
+    """True/False, None if lsof unavailable (check noted, not blocking)."""
+    run = runner or _sec_run
+    try:
+        rc, out = run(["lsof", "-nP", "--", path], timeout=5.0)
+        if rc == 0 and len((out or "").splitlines()) > 1:
+            return True
+        if rc in (0, 1):
+            return False
+    except Exception:
+        pass
+    return None
+
+
+def _protected_parent_hit(path: str, home: str = HOME) -> Optional[str]:
+    p = os.path.abspath(path)
+    parts = p.split(os.sep)
+    if ".app" in p or "Photos Library" in p or ".photoslibrary" in p:
+        return "app_or_photos_bundle"
+    if p.startswith(("/System/", "/usr/", "/bin/", "/sbin/",
+                     "/Library/Apple/")):
+        return "system_path"
+    rel = p[len(home):] if p.startswith(home + "/") else ""
+    rel_parts = [x for x in rel.split("/") if x]
+    if rel_parts and rel_parts[0] == "Library":
+        return "library_path"
+    if any(x.startswith(".") and x not in (".", "..")
+           for x in rel_parts[:-1]):
+        return "hidden_parent"
+    cur = os.path.dirname(p)
+    while cur and cur != "/" and len(cur) >= len(home):
+        if _is_project_dir(cur):
+            return "project_parent"
+        if cur == home:
+            break
+        cur = os.path.dirname(cur)
+    return None
+
+
+def crosscheck_removal(path: str, expected_size=None, expected_hash=None,
+                       keep_path: Optional[str] = None,
+                       scheduled_paths=(), now: Optional[float] = None,
+                       home: str = HOME, scope: str = "dup",
+                       hash_fn: Optional[Callable] = None,
+                       open_fn: Optional[Callable] = None
+                       ) -> Dict[str, Any]:
+    """All checks must pass. Returns audit record either way."""
+    now = time.time() if now is None else now
+    hash_fn = hash_fn or _sha256_file
+    checks: Dict[str, Any] = {}
+    def fail(reason):
+        checks[reason] = False
+        return {"ok": False, "skip_reason": reason, "checks": checks,
+                "path": path, "keep_path": keep_path}
+    # 3. Protected cross-check (re-run at removal time)
+    if scope == "dup":
+        hit = _protected_parent_hit(path, home)
+        if hit:
+            return fail("protected:" + hit)
+    elif scope == "security":
+        if _sec_is_apple_system(path) or _sec_is_user_app(path, home):
+            return fail("protected:apple_or_user_app")
+    checks["protected"] = True
+    # 1. Identity cross-check
+    if os.path.islink(path) or not os.path.exists(path):
+        return fail("missing_or_symlink")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return fail("stat_failed")
+    if expected_size is not None and os.path.isfile(path) \
+            and st.st_size != int(expected_size):
+        return fail("identity_size_changed")
+    digest = None
+    if os.path.isfile(path):
+        digest = hash_fn(path)
+        if expected_hash and digest != expected_hash:
+            return fail("identity_hash_changed")
+    checks["identity"] = True
+    checks["sha256"] = digest
+    # 2. Keep-copy cross-check (duplicates)
+    if keep_path:
+        if keep_path in set(scheduled_paths or ()):
+            return fail("keep_copy_scheduled")
+        if not os.path.isfile(keep_path) \
+                or not os.access(keep_path, os.R_OK):
+            return fail("keep_copy_missing")
+        keep_digest = hash_fn(keep_path)
+        checks["keep_sha256"] = keep_digest
+        if expected_hash and keep_digest != expected_hash:
+            return fail("keep_copy_hash_mismatch")
+        if digest and keep_digest and scope == "dup" \
+                and expected_hash and digest != keep_digest:
+            return fail("keep_copy_hash_mismatch")
+        checks["keep_copy"] = True
+    # 4. In-use cross-check
+    if now - st.st_mtime < CROSSCHECK_RECENT_SEC and scope == "dup":
+        return fail("recently_modified")
+    is_open = open_fn(path) if open_fn else _file_open_by_process(path)
+    checks["open_check"] = ("unavailable" if is_open is None
+                            else not is_open)
+    if is_open:
+        return fail("open_by_process")
+    checks["in_use"] = True
+    # 5. Second-scan confirm = immediate re-verify pass
+    if os.path.isfile(path) and digest:
+        if hash_fn(path) != digest:
+            return fail("second_scan_mismatch")
+    checks["second_scan"] = True
+    return {"ok": True, "skip_reason": None, "checks": checks,
+            "path": path, "keep_path": keep_path, "sha256": digest}
+
+
+def crosscheck_postcheck(trash_dest: str, original: str,
+                         keep_path: Optional[str] = None) -> Dict[str, Any]:
+    """6. Staging post-check; auto-restore on failure."""
+    trash_ok = os.path.exists(trash_dest)
+    keep_ok = (keep_path is None) or os.path.exists(keep_path)
+    if trash_ok and keep_ok:
+        return {"ok": True, "restored": False}
+    restored = False
+    if trash_ok and not os.path.exists(original):
+        try:
+            os.makedirs(os.path.dirname(original) or ".", exist_ok=True)
+            shutil.move(trash_dest, original)
+            restored = os.path.exists(original)
+        except OSError:
+            restored = False
+    return {"ok": False, "restored": restored,
+            "trash_exists": trash_ok, "keep_exists": keep_ok}
+
+
+def restore_dup_manifest(manifest_path: str,
+                         notify_fn: Optional[Callable] = None
+                         ) -> Dict[str, Any]:
+    """Restore Trash files to original paths (only if original missing).
+    Marks manifest restored; runs once."""
+    try:
+        with open(manifest_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {"ok": False, "reason": "manifest_unreadable",
+                "restored": [], "skipped": []}
+    if data.get("restored_epoch"):
+        return {"ok": True, "reason": "already_restored",
+                "restored": [], "skipped": []}
+    restored, skipped = [], []
+    for entry in data.get("moved") or []:
+        src, dst = entry.get("to"), entry.get("from")
+        if not src or not dst:
+            skipped.append({"from": dst, "reason": "bad_entry"})
+            continue
+        if os.path.exists(dst):
+            skipped.append({"from": dst, "reason": "original_exists"})
+            continue
+        if not os.path.exists(src):
+            skipped.append({"from": dst, "reason": "trash_missing"})
+            continue
+        try:
+            os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+            shutil.move(src, dst)
+            restored.append({"from": dst, "to": src})
+        except OSError as exc:
+            skipped.append({"from": dst, "reason": str(exc)})
+    data["restored_epoch"] = int(time.time())
+    data["restore_result"] = {"restored": restored, "skipped": skipped}
+    try:
+        with open(manifest_path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+    except OSError:
+        pass
+    if restored and notify_fn:
+        notify_fn("Orbit",
+                  "Duplicate scan wali {} files wapas rakh di.".format(
+                      len(restored)))
+    return {"ok": True, "restored": restored, "skipped": skipped,
+            "actions": (["dup_restore:{}files".format(len(restored))]
+                        if restored else [])}
+
+
+def dup_restore_cycle(undo_dir: str = UNDO_DIR,
+                      notify_fn: Optional[Callable] = None
+                      ) -> Dict[str, Any]:
+    """Auto-restore the 2026-12-18 incident manifests, once each.
+    Aryan ko manual Put Back nahi karna padega."""
+    actions, results = [], []
+    for name in DUP_INCIDENT_MANIFESTS:
+        path = os.path.join(undo_dir, name)
+        if os.path.isfile(path):
+            r = restore_dup_manifest(path, notify_fn=notify_fn)
+            results.append({"manifest": name, "result": r})
+            actions.extend(r.get("actions") or [])
+    return {"ran": True, "results": results, "actions": actions}

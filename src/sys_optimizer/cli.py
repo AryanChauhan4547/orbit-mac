@@ -192,6 +192,7 @@ def parse_args(argv: List[str]) -> Dict[str, Any]:
         "--dev-cache": "dev_cache",
         "--watchdog": "watchdog",
         "--perf-audit": "perf_audit",
+        "--dup-undo": "dup_undo",
     }
 
     i = 0
@@ -1855,7 +1856,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(gui_res["message"])
                 return 0
 
-            if mode in ("culprit", "dev_cache", "watchdog", "perf_audit"):
+            if mode in ("culprit", "dev_cache", "watchdog", "perf_audit", "dup_undo"):
                 from sys_optimizer import perf_plus as _pp
 
                 if mode == "culprit":
@@ -1867,6 +1868,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 "log_field": _pp.format_culprit(_procs)}
                 elif mode == "dev_cache":
                     _payload = _pp.scan_dev_caches()
+                elif mode == "dup_undo":
+                    _payload = _pp.dup_restore_cycle()
                 elif mode == "watchdog":
                     def _notify(title, body):
                         try:
@@ -2601,6 +2604,25 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 _dup = _pp_ac.dup_clean_cycle(now=tel["epoch"], cfg=cfg)
                 actions.extend(_dup.get("actions") or [])
+            except Exception:
+                pass
+            # Security guard (fail-open): baseline+diff suspicious watch,
+            # notify new/unknown, quarantine only hard signals.
+            try:
+                def _sec_notify(title, body):
+                    try:
+                        from sys_optimizer.resources import (
+                            _send_macos_notification,
+                        )
+                        _send_macos_notification(title, body)
+                    except Exception:
+                        pass
+
+                _sec = _pp_ac.security_guard_cycle(
+                    now=tel["epoch"], cfg=cfg, notify_fn=_sec_notify)
+                actions.extend(_sec.get("actions") or [])
+                _rst = _pp_ac.dup_restore_cycle(notify_fn=_sec_notify)
+                actions.extend(_rst.get("actions") or [])
             except Exception:
                 pass
         except Exception:
