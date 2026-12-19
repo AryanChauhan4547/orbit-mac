@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from sys_optimizer import SCHEMA_VERSION, VERSION
 from sys_optimizer.core import (
+    DASHBOARD_HTML,
     HOME,
     LOCK_FILE,
     SHARE_DIR,
@@ -334,13 +335,75 @@ def _write_cycle_lifecycle(now: float, actions: List[str],
         return False
 
 
+def _refresh_dashboard_cycle(
+    conn: Any,
+    cfg: Dict[str, Any],
+    snap: Dict[str, Any],
+    paused: Optional[Dict[str, Any]] = None,
+    now_epoch: Optional[float] = None,
+    heavy_deferred: bool = False,
+    path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Bounded dashboard.html regeneration for the normal cycle.
+
+    Previously only an explicit --gui wrote dashboard.html, so it went
+    stale indefinitely. Now: throttled (default 15 min), atomic,
+    fail-open, never opens a browser. When due and not paused /
+    heavy-deferred, a full gui-mode snapshot is collected so all 18
+    sections stay populated; otherwise the cycle snapshot is used and
+    the page is labelled partial (missing sections render
+    unavailable, never invented). Emergency stop skips the write
+    entirely; safe mode still refreshes, labelled PAUSED, because
+    this is a non-destructive reporting write.
+    """
+    try:
+        from sys_optimizer import dashboard as _dash
+
+        now = float(now_epoch if now_epoch is not None
+                    else (snap.get("telemetry") or {}).get("epoch")
+                    or time.time())
+        target = path or DASHBOARD_HTML
+        decision = _dash.dashboard_refresh_due(
+            cfg=cfg, path=target, now_epoch=now, paused=paused)
+        if not decision["due"]:
+            return {"ok": not str(decision["reason"]).startswith(
+                        ("stat_failed", "safety_unverified")),
+                    "written": False, "skipped": True,
+                    "reason": decision["reason"], "path": target,
+                    "interval_sec": decision["interval_sec"]}
+        use_snap = snap
+        partial_reason: Optional[str] = None
+        if paused and paused.get("paused"):
+            partial_reason = "safe_mode_cycle_snapshot"
+        elif heavy_deferred:
+            partial_reason = "heavy_scans_deferred"
+        else:
+            try:
+                use_snap = build_snapshot(
+                    cfg, {"mode": "gui", "clean": False, "deep": False},
+                    ro_conn=conn, read_only=True)
+            except Exception:
+                use_snap = snap
+                partial_reason = "full_snapshot_failed"
+        return _dash.refresh_dashboard_if_due(
+            use_snap, cfg=cfg, now_epoch=now, path=target,
+            paused=paused, force=True,
+            history_fn=lambda: _fetch_history_payload(conn, limit=96),
+            source="auto_cycle", partial_reason=partial_reason)
+    except Exception as exc:  # fail-open: never break the cycle
+        return {"ok": False, "written": False, "skipped": True,
+                "reason": "refresh_failed:{}".format(type(exc).__name__),
+                "path": path or DASHBOARD_HTML}
+
+
 def print_help() -> None:
     print(
         """sys-auto-optimize (sysopt / orbit v3) — macOS Apple Silicon Intelligence & Self-Healing Platform
 
 Usage:
   sysopt                          Run background telemetry, Colima guard, orphan sweep,
-                                  pressure alerts, SQLite snapshot, and gated 6h cleanup
+                                  pressure alerts, SQLite snapshot, gated 6h cleanup, and
+                                  throttled (15 min) dashboard.html regeneration
   sysopt --status                 Read-only summary with Health Score, coalitions & logs
   sysopt --json                   Read-only JSON output (composable with any diagnostic flag)
   sysopt --logs [--lines N]       Read-only last N lines of optimizer log (default 30)
@@ -3078,6 +3141,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 pass
         except Exception:
             pass
+
+        # Dashboard regeneration (throttled, atomic, fail-open;
+        # emergency stop skips, safe mode refreshes labelled PAUSED).
+        _dash_res = _refresh_dashboard_cycle(
+            conn, cfg, snap, paused=_pause, now_epoch=tel["epoch"],
+            heavy_deferred=bool(_heavy_defer.get("defer")))
+        if _dash_res.get("written"):
+            actions.append("dashboard_refreshed")
+        elif not _dash_res.get("ok"):
+            actions.append("dashboard_refresh_failed")
 
         # Lifecycle record for this cycle (incl. paused cycles).
         _write_cycle_lifecycle(

@@ -7,7 +7,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${1:-2.5.4}"
+VERSION="${1:-2.5.5}"
 DIST_DIR="$REPO_ROOT/dist"
 STAGE_DIR="$DIST_DIR/dmg-stage"
 APP_DIR="$STAGE_DIR/ORBIT.app"

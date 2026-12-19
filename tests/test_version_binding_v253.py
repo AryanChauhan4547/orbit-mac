@@ -35,7 +35,7 @@ class VersionBindingTests(unittest.TestCase):
     def test_valid_signed_payload_passes(self):
         r = run_install(self.home)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("VERIFY OK: version=2.5.4", r.stdout)
+        self.assertIn("VERIFY OK: version=2.5.5", r.stdout)
 
     def test_env_mislabel_aborts(self):
         r = run_install(self.home, {"ORBIT_VERSION": "9.9.9"})

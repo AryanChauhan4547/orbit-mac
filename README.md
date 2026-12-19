@@ -1,4 +1,4 @@
-# ORBIT 2.5.4 — Autonomous, Zero-Sudo macOS Optimization & Telemetry
+# ORBIT 2.5.5 — Autonomous, Zero-Sudo macOS Optimization & Telemetry
 
 [![macOS](https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon%20%26%20Intel-000000?logo=apple)](https://www.apple.com/macos/)
 [![Python](https://img.shields.io/badge/Python-3.9%E2%80%933.14%20(stdlib%20only)-3776AB?logo=python&logoColor=white)](https://www.python.org/)

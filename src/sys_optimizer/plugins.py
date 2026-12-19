@@ -1,17 +1,33 @@
-"""Sandboxed READ_ONLY plugin discovery, manifest/ownership validation, and isolated execution."""
+"""READ_ONLY plugin discovery, manifest validation, and OS-confined execution.
+
+Confinement model (script plugins): a script plugin is arbitrary code, so
+"READ_ONLY" is enforced by the OS, not by trusting the manifest. On macOS the
+plugin runs under ``/usr/bin/sandbox-exec`` with a deny-by-default SBPL
+profile: no network, no fork/exec of other programs, file reads limited to
+system/Python paths plus (optionally) its own plugin directory, and file
+writes limited to a fresh private temp directory (optionally none at all).
+Inside that, a bootstrap sets rlimits (CPU/file-size/fd/core) and a Python
+audit hook as defense-in-depth. If sandbox-exec is unavailable the script
+plugin is refused (fail closed) rather than run unconfined; declarative
+allowlisted probes still run. Declared manifest ``capabilities`` must be a
+subset of the grantable set below -- requesting e.g. ``network`` or
+``write_home`` rejects the plugin instead of being silently ignored.
+"""
 
 import hashlib
 import json
 import os
 import re
 import selectors
+import shutil
 import signal
 import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sys_optimizer import core as _core
 from sys_optimizer.core import HOME, OPT_DIR, run_cmd
@@ -21,6 +37,62 @@ PLUGINS_DIR = getattr(_core, "PLUGINS_DIR", os.path.join(OPT_DIR, "plugins"))
 _PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _MAX_STDOUT_BYTES = 65536
 _SCRIPT_TIMEOUT_SEC = 3.0
+_MAX_MANIFEST_BYTES = 65536
+_MAX_SCRIPT_BYTES = 1024 * 1024
+_MAX_PLUGINS = 64
+
+# The only capabilities a manifest may declare. Anything else (network,
+# write_home, subprocess, ...) is ungrantable and rejects the plugin.
+_GRANTABLE_CAPABILITIES = frozenset({"read_plugin_dir", "write_temp"})
+_DEFAULT_CAPABILITIES = frozenset({"read_plugin_dir", "write_temp"})
+
+_SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+_IS_DARWIN = sys.platform == "darwin"
+
+# Runs inside the confined interpreter before the plugin: hard rlimits the
+# plugin cannot raise, plus an audit hook denying writes outside the temp
+# dir, network connects, and spawning other programs. The SBPL profile is
+# the real boundary (ctypes could bypass Python-level hooks); this layer
+# catches ordinary stdlib misuse even if a profile rule is too broad.
+_BOOTSTRAP = r"""
+import os, resource, runpy, sys
+_script, _plugin_dir, _tmp_dir, _allow_write_temp, _allow_plugin_read = sys.argv[1:6]
+for _res, _soft, _hard in (
+    (resource.RLIMIT_CPU, 3, 4),
+    (resource.RLIMIT_FSIZE, 1048576, 1048576),
+    (resource.RLIMIT_NOFILE, 64, 64),
+    (resource.RLIMIT_CORE, 0, 0),
+):
+    try:
+        resource.setrlimit(_res, (_soft, _hard))
+    except (ValueError, OSError):
+        pass
+try:
+    resource.setrlimit(resource.RLIMIT_AS, (1073741824, 1073741824))
+except (ValueError, OSError, AttributeError):
+    pass
+os.umask(0o077)
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+def _hook(event, args):
+    if event == "open":
+        _path, _mode, _flags = (list(args) + [None, None, 0])[:3]
+        _writing = bool(_flags and (_flags & _WRITE_FLAGS)) or (
+            isinstance(_mode, str) and any(c in _mode for c in "wax+"))
+        if _writing:
+            _p = os.path.realpath(str(_path)) if _path else ""
+            if _allow_write_temp != "1" or not (
+                    _p == _tmp_dir or _p.startswith(_tmp_dir + os.sep)
+                    or _p in ("/dev/null",)):
+                raise PermissionError("plugin write outside temp dir denied: %r" % (_path,))
+    elif event in ("socket.connect", "socket.bind", "subprocess.Popen",
+                   "os.system", "os.exec", "os.posix_spawn"):
+        raise PermissionError("plugin capability denied: " + event)
+sys.addaudithook(_hook)
+sys.argv = [_script]
+if _allow_plugin_read == "1" and _plugin_dir not in sys.path:
+    sys.path.insert(0, _plugin_dir)
+runpy.run_path(_script, run_name="__main__")
+"""
 
 _ALLOWED_READONLY_CMDS = {
     "uname": None,
@@ -134,6 +206,7 @@ def _validate_plugin_dir(pdir: str, dirname: str, verify: bool) -> Dict[str, Any
         "manifest": None,
         "script_path": None,
         "sha256": None,
+        "capabilities": sorted(_DEFAULT_CAPABILITIES),
     }
 
     if not _PLUGIN_ID_RE.match(dirname):
@@ -157,6 +230,10 @@ def _validate_plugin_dir(pdir: str, dirname: str, verify: bool) -> Dict[str, Any
         entry["errors"].append(f"Cannot open manifest.json safely: {exc}")
         return entry
     try:
+        if os.fstat(mfd).st_size > _MAX_MANIFEST_BYTES:
+            os.close(mfd)
+            entry["errors"].append(f"manifest.json exceeds {_MAX_MANIFEST_BYTES} bytes")
+            return entry
         with os.fdopen(mfd, "r", encoding="utf-8") as f:
             manifest = json.load(f)
     except Exception as exc:
@@ -184,6 +261,21 @@ def _validate_plugin_dir(pdir: str, dirname: str, verify: bool) -> Dict[str, Any
     if not manifest.get("name") or not manifest.get("version"):
         entry["errors"].append("manifest.json requires 'name' and 'version'")
         return entry
+
+    caps = manifest.get("capabilities")
+    if caps is not None:
+        if not isinstance(caps, list) or not all(isinstance(c, str) for c in caps):
+            entry["errors"].append("manifest 'capabilities' must be a list of strings")
+            return entry
+        ungrantable = sorted(set(caps) - _GRANTABLE_CAPABILITIES)
+        if ungrantable:
+            entry["errors"].append(
+                "Ungrantable capabilities requested (fail closed): "
+                + ", ".join(ungrantable)
+                + f" (grantable: {', '.join(sorted(_GRANTABLE_CAPABILITIES))})"
+            )
+            return entry
+        entry["capabilities"] = sorted(set(caps))
 
     if kind == "declarative":
         probes = manifest.get("probes")
@@ -226,6 +318,9 @@ def _validate_plugin_dir(pdir: str, dirname: str, verify: bool) -> Dict[str, Any
             st_s, actual_sha = _sha256_fd(sfd)
         finally:
             os.close(sfd)
+        if int(st_s.st_size) > _MAX_SCRIPT_BYTES:
+            entry["errors"].append(f"Script entrypoint exceeds {_MAX_SCRIPT_BYTES} bytes")
+            return entry
         entry["script_path"] = cand_real
         entry["sha256"] = actual_sha
         entry["st_ino"] = int(st_s.st_ino)
@@ -296,9 +391,9 @@ def list_plugins(
             "plugins": [],
         }
 
-    for ent in entries:
-        if ent.name.startswith("."):
-            continue
+    visible = [e for e in entries if not e.name.startswith(".")]
+    truncated = len(visible) > _MAX_PLUGINS
+    for ent in visible[:_MAX_PLUGINS]:
         plugins.append(_validate_plugin_dir(ent.path, ent.name, verify=verify))
 
     return {
@@ -309,19 +404,40 @@ def list_plugins(
         "dir_safe": True,
         "valid_count": sum(1 for p in plugins if p["valid"]),
         "rejected_count": sum(1 for p in plugins if not p["valid"]),
+        "truncated": truncated,
         "plugins": plugins,
     }
 
 
 def _is_stat_path_blocked(real_p: str) -> bool:
-    """Return True if real_p is inside TCC-restricted or SSH directories."""
+    """Return True if real_p is inside TCC-restricted or credential directories."""
     blocked_roots = [
         os.path.realpath(os.path.join(HOME, "Library", d))
-        for d in ("Mail", "Messages", "Safari", "Cookies", "HomeKit")
+        for d in ("Mail", "Messages", "Safari", "Cookies", "HomeKit",
+                  "Keychains", "Application Support")
     ]
     blocked_roots.append(os.path.realpath("/Library/Application Support/com.apple.TCC"))
-    blocked_roots.append(os.path.realpath(os.path.join(HOME, ".ssh")))
+    blocked_roots.extend(
+        os.path.realpath(os.path.join(HOME, d))
+        for d in (".ssh", ".aws", ".gnupg", ".kube", ".docker")
+    )
     return any(real_p == b or real_p.startswith(b + os.sep) for b in blocked_roots)
+
+
+_PINNED_BIN_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+
+
+def _resolve_pinned_exe(exe: str) -> Optional[str]:
+    """Resolve an allowlisted probe binary only in system dirs.
+
+    run_cmd's deterministic PATH puts ~/.local/bin first, so a bare name
+    could be shadowed by a user-writable binary; pin to system locations.
+    """
+    for d in _PINNED_BIN_DIRS:
+        cand = os.path.join(d, exe)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
 
 
 def _run_declarative_probes(probes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -335,8 +451,8 @@ def _run_declarative_probes(probes: List[Dict[str, Any]]) -> List[Dict[str, Any]
         if ptype == "stat_path":
             raw_p = os.path.expanduser(str(probe.get("path") or ""))
             real_p = os.path.realpath(raw_p) if raw_p else ""
-            if not raw_p or _is_stat_path_blocked(real_p):
-                results.append({"type": ptype, "ok": False, "error": "Path missing or TCC-restricted"})
+            if not raw_p or not os.path.isabs(raw_p) or _is_stat_path_blocked(real_p):
+                results.append({"type": ptype, "ok": False, "error": "Path missing, relative, or TCC/credential-restricted"})
                 continue
             try:
                 st = os.lstat(raw_p)
@@ -362,7 +478,11 @@ def _run_declarative_probes(probes: List[Dict[str, Any]]) -> List[Dict[str, Any]
                 results.append({"type": ptype, "ok": False, "error": cmd_err})
                 continue
             exe = os.path.basename(cmd[0])
-            rc, out, err = run_cmd([exe] + cmd[1:], timeout=_SCRIPT_TIMEOUT_SEC)
+            pinned = _resolve_pinned_exe(exe)
+            if pinned is None:
+                results.append({"type": ptype, "ok": False, "error": f"'{exe}' not found in system bin dirs"})
+                continue
+            rc, out, err = run_cmd([pinned] + cmd[1:], timeout=_SCRIPT_TIMEOUT_SEC)
             clipped = (out or "")[:_MAX_STDOUT_BYTES]
             results.append(
                 {
@@ -412,27 +532,156 @@ def _reverify_script_before_exec(p: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _run_isolated_script(script_path: str, cwd: str) -> Dict[str, Any]:
-    """Execute script plugin via `env -i python3 -B -s -I` with 3.0s timeout, pgid kill, and 64 KiB stdout cap."""
+def _sbpl_quote(path: str) -> str:
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _ancestors(path: str) -> List[str]:
+    out = []
+    cur = os.path.dirname(path)
+    while cur and cur != os.sep:
+        out.append(cur)
+        cur = os.path.dirname(cur)
+    out.append(os.sep)
+    return out
+
+
+def _build_sandbox_profile(
+    script_path: str,
+    plugin_dir: str,
+    tmp_dir: str,
+    capabilities: Sequence[str],
+    python_exe: Optional[str] = None,
+) -> str:
+    """Deny-by-default SBPL: no network/fork, writes only to tmp (if granted),
+    reads only system/Python paths plus the plugin dir (if granted)."""
+    caps = set(capabilities)
+    exe = os.path.realpath(python_exe or sys.executable)
+    read_subpaths = ["/usr", "/System", "/Library/Apple", "/private/etc", tmp_dir]
+    for prefix in {os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)}:
+        # Never widen reads to "/" or the whole home directory for an
+        # unusually-located interpreter; the plugin then fails confined.
+        if prefix not in (os.sep, os.path.realpath(HOME)) and prefix not in read_subpaths:
+            read_subpaths.append(prefix)
+    if "read_plugin_dir" in caps:
+        read_subpaths.append(plugin_dir)
+    read_literals = ["/dev/null", "/dev/urandom", "/dev/random"]
+    if "read_plugin_dir" not in caps:
+        read_literals.append(script_path)
+    metadata = sorted(
+        {a for p in (script_path, plugin_dir, tmp_dir, exe) for a in _ancestors(p)}
+    )
+    lines = [
+        "(version 1)",
+        "(deny default)",
+        f"(allow process-exec (literal {_sbpl_quote(exe)}))",
+        "(allow sysctl-read)",
+        "(allow file-read* "
+        + " ".join(f"(subpath {_sbpl_quote(p)})" for p in read_subpaths)
+        + " "
+        + " ".join(f"(literal {_sbpl_quote(p)})" for p in read_literals)
+        + ")",
+        "(allow file-read-metadata "
+        + " ".join(f"(literal {_sbpl_quote(p)})" for p in metadata)
+        + ")",
+        '(allow file-ioctl (literal "/dev/null") (literal "/dev/urandom"))',
+    ]
+    if "write_temp" in caps:
+        lines.append(
+            f"(allow file-write* (subpath {_sbpl_quote(tmp_dir)}) "
+            '(literal "/dev/null"))'
+        )
+    else:
+        lines.append('(allow file-write* (literal "/dev/null"))')
+    lines.extend(["(deny network*)", "(deny process-fork)"])
+    return "\n".join(lines)
+
+
+def _sandbox_available() -> bool:
+    return _IS_DARWIN and os.path.isfile(_SANDBOX_EXEC) and os.access(_SANDBOX_EXEC, os.X_OK)
+
+
+def _run_isolated_script(
+    script_path: str,
+    plugin_dir: str,
+    capabilities: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Execute a script plugin OS-confined, or refuse (fail closed).
+
+    Without sandbox-exec there is no stdlib mechanism that confines a
+    same-UID Python process's file/network access, so the plugin is not
+    run at all rather than run with a READ_ONLY label only.
+    """
+    caps = sorted(capabilities) if capabilities is not None else sorted(_DEFAULT_CAPABILITIES)
+    if not _sandbox_available():
+        return {
+            "ok": False,
+            "status": "sandbox_unavailable",
+            "rc": None,
+            "duration_ms": 0.0,
+            "truncated": False,
+            "sandbox": None,
+            "capabilities": caps,
+            "data": None,
+            "stderr": "",
+            "error": (
+                "sandbox-exec unavailable; script plugin refused rather "
+                "than executed unconfined (fail closed)"
+            ),
+        }
     t0 = time.monotonic()
+    plugin_dir = os.path.realpath(plugin_dir)
+    tmp_dir = os.path.realpath(tempfile.mkdtemp(prefix="orbit-plugin-"))
+    os.chmod(tmp_dir, 0o700)
+    profile = _build_sandbox_profile(script_path, plugin_dir, tmp_dir, caps)
     cmd = [
-        "/usr/bin/env",
-        "-i",
-        "PATH=/usr/bin:/bin",
+        _SANDBOX_EXEC,
+        "-p",
+        profile,
         sys.executable,
         "-B",
         "-s",
         "-I",
+        "-c",
+        _BOOTSTRAP,
         script_path,
+        plugin_dir,
+        tmp_dir,
+        "1" if "write_temp" in caps else "0",
+        "1" if "read_plugin_dir" in caps else "0",
     ]
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        close_fds=True,
-        start_new_session=True,
-    )
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "LANG": "en_US.UTF-8",
+        "TMPDIR": tmp_dir,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+    }
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=tmp_dir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {
+            "ok": False,
+            "status": "sandbox_unavailable",
+            "rc": None,
+            "duration_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            "truncated": False,
+            "sandbox": None,
+            "capabilities": caps,
+            "data": None,
+            "stderr": "",
+            "error": f"Could not start confined plugin (fail closed): {exc}",
+        }
     out_buf = bytearray()
     err_buf = bytearray()
     truncated = False
@@ -451,11 +700,14 @@ def _run_isolated_script(script_path: str, cwd: str) -> Dict[str, Any]:
                 timed_out = True
                 _kill_proc_group(proc)
                 break
-            events = sel.select(timeout=rem)
+            events = sel.select(timeout=min(rem, 0.25))
             if not events:
-                timed_out = True
-                _kill_proc_group(proc)
-                break
+                if proc.poll() is not None:
+                    # Plugin exited but a descendant holds the pipes open;
+                    # reap the whole group instead of waiting out the deadline.
+                    _kill_proc_group(proc)
+                    break
+                continue
             for key, _ in events:
                 chunk = os.read(key.fd, 8192)
                 if not chunk:
@@ -489,6 +741,8 @@ def _run_isolated_script(script_path: str, cwd: str) -> Dict[str, Any]:
                 pipe.close()
             except Exception:
                 pass
+        _kill_proc_group(proc)  # no descendant outlives the plugin run
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
     out_text = out_buf.decode("utf-8", errors="replace").strip()
@@ -520,6 +774,8 @@ def _run_isolated_script(script_path: str, cwd: str) -> Dict[str, Any]:
         "rc": rc,
         "duration_ms": dur_ms,
         "truncated": truncated,
+        "sandbox": "sandbox-exec",
+        "capabilities": caps,
         "data": parsed_json if parsed_json is not None else out_text,
         "stderr": err_text,
     }
@@ -616,7 +872,11 @@ def run_plugins(
                         }
                     )
                     continue
-                exec_res = _run_isolated_script(p["script_path"], cwd=os.path.realpath(p["path"]))
+                exec_res = _run_isolated_script(
+                    p["script_path"],
+                    plugin_dir=os.path.realpath(p["path"]),
+                    capabilities=p.get("capabilities"),
+                )
                 results.append(
                     {
                         "id": p["id"],

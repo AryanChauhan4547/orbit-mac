@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.5.5 (2026-12-19) round-2 gap closure
+- Dashboard regeneration wired into normal cycle (throttled 900s, atomic, stale/PAUSED labels, emergency stop skips write); screenshots synthetic VM
+- Plugin sandbox real OS confinement: sandbox-exec deny-by-default (network/fork/write), capability manifest, fail-closed if unavailable; SBPL untested on real Mac yet
+- Approvals auto-expire stale pending >7d (never executes)
+- Installer precompiles bytecode for -B launcher
+- Tests: 453 pass / 0 fail / 0 skip VM; rating stays 82/100
+
+## Round 2 notes (2026-12-19)
+- 18 VM-synthetic hardware-exercise tests (sentinel/gate/quarantine/rollback/dedup sequences, temp dirs; not Mac hardware evidence); 419 pass isolated
+- Benchmarks: Dec 19 live Mac evidence recorded; VM import RSS/time warm vs cold no-pycache; -B/no-precompile installed-like run-cycle ~32.0MB vs ~20.2MB warm (open partial)
+- Docs audit: module counts corrected (28 .py / 26 feature), SCHEMA_VERSION 4, stale status lines updated; master counts re-generated 44 = Implemented 21, Tested 15, In Progress 5, Blocked 3
+
 ## v2.5.4 (2026-12-18) gap closure: UI honesty, efficiency, autonomy, security
 - UI fake/stale metrics removed (unavailable labels), buttons wired or disabled-with-reason, orbit-ui Host/Origin check
 - Efficiency measured: run-cycle RSS 21.55->20.59MB, modules 164->142, fewer subprocesses

@@ -1,6 +1,6 @@
 # ORBIT Feature & CLI Reference
 
-## Module Capabilities (24 Modules)
+## Module Capabilities (26 feature modules; 28 .py files incl. __init__/__main__)
 1. `core.py` — Config loading (`sys-optimizer.conf` / `sys-optimizer.runtime`), protected path constants, atomic writes, SQLite v3 WAL & `immutable=1` readers, `ro_query`, `kv_cache`, bounded retention.
 2. `telemetry.py` — Mach `ctypes` host/per-core CPU ticks and `proc_pid_rusage` (`RUSAGE_INFO_V4`), `sysctl`, `vm_stat`, APFS `df -P -k ~`, `pmset -g sysload/batt`, non-blocking `ioreg IOBlockStorageDriver` disk I/O deltas.
 3. `resources.py` — `lsappinfo` + `ps` process coalition grouping, Mach `phys_footprint` ranking, logical write & billed energy attribution, runaway CPU detection, `ppid=1` orphan sweep, cooldown-guarded memory alerts.
@@ -23,6 +23,10 @@
 20. `copilot.py` — Deterministic local-first Q&A with evidence citations (`mode="local_deterministic"`, `external_calls=0`).
 21. `dashboard.py` — Dark ANSI TUI, 18-section self-contained offline HTML GUI, and read-only `127.0.0.1:0` HTTP server.
 22. `cli.py` + `sys-auto-optimize` — Unified CLI router, lazy loading, and parity pre-parser.
+23. `perf_plus.py` — RAM/SSD/duplicate/security guards, cross-check removal gate, Trash+undo (see Perf-Plus Additions below).
+24. `intelligence.py` — Lifecycle records, leak/runaway/drain detection (notify-only), confidence tiers, emergency stop.
+25. `hardening.py` — Transaction journal recovery, quarantine vault, notification dedup, safe mode, signed-manifest verification.
+26. `similarity.py` — Audio/video/document similarity, report-only, never auto-delete.
 
 ## 18 Command Center GUI Sections (`dashboard.html` & `--serve`)
 1. `overview` · 2. `resources` · 3. `processes` · 4. `storage` · 5. `battery_thermal` · 6. `display_peripherals` · 7. `sleep_wake` · 8. `network` · 9. `security` · 10. `privacy` · 11. `applications` · 12. `developer` (with `/api/section/docker` and `/api/section/postgres` aliases) · 13. `backups` · 14. `incidents` · 15. `timeline` · 16. `forecast_twin` · 17. `governor_autopilot` · 18. `alerts_approvals_plugins_copilot`.

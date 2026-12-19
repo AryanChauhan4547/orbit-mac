@@ -14,13 +14,13 @@ ORBIT (`sysopt` / `orbit`) is a local-first, stdlib-only Python (`3.9.6`) + Zsh 
   - Executes bare `sys-auto-optimize` every 300 seconds; avoids generating `dashboard.html` or running plugins on background ticks.
 
 ## Package Layout (`~/.local/lib/sys_optimizer/`)
-24 Python modules (`VERSION = "3.0.0"`, `SCHEMA_VERSION = 3`):
+28 Python files (`VERSION = "3.0.0"`, `SCHEMA_VERSION = 4`):
 - **Core & Entry**: `__init__.py`, `__main__.py`, `core.py`, `cli.py`, `dashboard.py`
 - **Telemetry & Resources**: `telemetry.py`, `resources.py`, `storage.py`, `power.py`
 - **Security, Dev & Backups**: `security.py`, `dev_env.py`, `backup.py`
-- **ORBIT Intelligence & Operations**: `network.py`, `apps_compat.py`, `hardware_env.py`, `incidents.py`, `timeline.py`, `predict.py`, `twin.py`, `governor.py`, `approvals.py`, `self_heal.py`, `plugins.py`, `copilot.py`
+- **ORBIT Intelligence & Operations**: `network.py`, `apps_compat.py`, `hardware_env.py`, `incidents.py`, `timeline.py`, `predict.py`, `twin.py`, `governor.py`, `approvals.py`, `self_heal.py`, `plugins.py`, `copilot.py`, `perf_plus.py`, `intelligence.py`, `hardening.py`, `similarity.py`
 
-## SQLite WAL Schema v3 (`~/.local/share/sys-optimizer/history.db`)
+## SQLite WAL Schema v4 (`~/.local/share/sys-optimizer/history.db`; v3 tables below, `migrate_db_to_v4` in core.py)
 Opened in `WAL` mode with `PRAGMA wal_checkpoint(TRUNCATE)` on writer close, and `file:...?mode=ro&immutable=1` (`open_readonly_db`) for read-only commands.
 
 - **v2 Tables**: `schema_meta`, `telemetry_samples`, `process_samples`, `mach_cpu_baseline`, `kv_cache`, `security_baselines`, `cleanup_events`, `backups`

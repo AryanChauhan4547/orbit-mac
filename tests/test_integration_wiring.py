@@ -84,6 +84,12 @@ class LoopHarness(unittest.TestCase):
             mock.patch.object(cli, "record_cleanup_event"),
             mock.patch.object(cli, "_NOTIFY_DEDUP_STATE",
                               os.path.join(tmp, "dedup.json")),
+            # Dashboard regeneration writes only inside the temp dir.
+            mock.patch.object(cli, "DASHBOARD_HTML",
+                              os.path.join(tmp, "dashboard.html")),
+            mock.patch.object(cli, "_fetch_history_payload",
+                              return_value={"telemetry": [],
+                                            "cleanup_events": []}),
             # governor / admission: admit everything
             mock.patch.object(governor, "evaluate_governor_step", return_value={
                 "state": "NORMAL", "signals": {"available": True},

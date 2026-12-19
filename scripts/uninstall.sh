@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ORBIT uninstaller. Removes ONLY Orbit-managed files and LaunchAgents;
 # user data is preserved unless --purge is given explicitly.
-ORBIT_VERSION="${ORBIT_VERSION:-2.5.4}"
+ORBIT_VERSION="${ORBIT_VERSION:-2.5.5}"
 
 PURGE=0
 NO_LAUNCHD=0

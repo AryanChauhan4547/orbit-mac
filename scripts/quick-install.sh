@@ -2,12 +2,12 @@
 set -euo pipefail
 
 # One-line remote installer for ORBIT (signed release only):
-#   curl -fsSL https://raw.githubusercontent.com/AryanChauhan4547/orbit-mac/v2.5.4/scripts/quick-install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/AryanChauhan4547/orbit-mac/v2.5.5/scripts/quick-install.sh | bash
 # Pins a signed release tag (never floating main) and installs only
 # after install.sh verifies the Ed25519-signed payload manifest
 # (per-file SHA-256) inside the checkout. Fail-closed.
 
-ORBIT_VERSION="${ORBIT_VERSION:-2.5.4}"
+ORBIT_VERSION="${ORBIT_VERSION:-2.5.5}"
 REPO_URL="${ORBIT_REPO_URL:-https://github.com/AryanChauhan4547/orbit-mac.git}"
 SRC_DIR="${ORBIT_SRC_DIR:-$HOME/.local/share/orbit-mac-src}"
 

@@ -12,6 +12,12 @@ from sys_optimizer.core import HOME, PROTECTED_PATHS
 VALID_RISK_CLASSES = ("A", "B", "C")
 VALID_STATUSES = ("pending", "approved", "rejected", "executed", "expired")
 
+# A pending proposal describes the system state when it was queued; approving
+# it weeks later would act on stale context. Pending approvals older than
+# this are auto-expired (never executed) -- the one autonomous transition
+# here, and it only ever removes the ability to act.
+PENDING_APPROVAL_TTL_SEC = 7 * 86400
+
 _TCC_SENSITIVE_FRAGMENTS = (
     os.path.join(HOME, "Library", "Mail"),
     os.path.join(HOME, "Library", "Messages"),
@@ -197,6 +203,44 @@ def list_approvals(
     return out
 
 
+def expire_stale_approvals(
+    rw_conn: sqlite3.Connection,
+    max_age_sec: int = PENDING_APPROVAL_TTL_SEC,
+    now: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Auto-expire pending approvals older than max_age_sec (verified, bounded).
+
+    Only 'pending' rows transition, only to 'expired'; nothing is executed
+    or deleted, and a timeline entry records the sweep. Safe to call on any
+    existing write path.
+    """
+    ts_now = int(time.time()) if now is None else int(now)
+    cutoff = ts_now - max(0, int(max_age_sec))
+    try:
+        cur = rw_conn.execute(
+            """
+            UPDATE approvals
+            SET status = 'expired', updated_epoch = ?,
+                decision_note = 'auto-expired: pending beyond TTL (stale context)'
+            WHERE status = 'pending' AND updated_epoch < ?
+            """,
+            (ts_now, cutoff),
+        )
+        expired = int(cur.rowcount or 0)
+    except sqlite3.OperationalError as exc:
+        return {"ok": False, "expired": 0, "error": f"approvals table unavailable: {exc}"}
+    if expired:
+        _append_timeline_safe(
+            rw_conn,
+            "approvals_auto_expired",
+            "info",
+            f"Auto-expired {expired} stale pending approval(s) beyond {int(max_age_sec)}s TTL",
+            {"expired": expired, "cutoff_epoch": cutoff},
+            epoch=ts_now,
+        )
+    return {"ok": True, "expired": expired, "cutoff_epoch": cutoff}
+
+
 def queue_approval(
     rw_conn: sqlite3.Connection,
     risk_class: str,
@@ -219,6 +263,7 @@ def queue_approval(
         }
 
     now = int(time.time())
+    expire_stale_approvals(rw_conn, now=now)
     params_s = json.dumps(params or {}, separators=(",", ":"))
     try:
         existing = rw_conn.execute(
@@ -287,7 +332,7 @@ def decide_approval(
     try:
         row = rw_conn.execute(
             """
-            SELECT id, risk_class, rule_id, title, command, params_json, status
+            SELECT id, risk_class, rule_id, title, command, params_json, status, updated_epoch
             FROM approvals WHERE id = ?
             """,
             (aid,),
@@ -300,6 +345,27 @@ def decide_approval(
                 "id": aid,
                 "status": row["status"],
                 "error": f"Approval #{aid} cannot transition from '{row['status']}' (must be 'pending')",
+            }
+
+        if int(row["updated_epoch"]) < now - PENDING_APPROVAL_TTL_SEC:
+            rw_conn.execute(
+                "UPDATE approvals SET status = 'expired', updated_epoch = ?, decision_note = ? WHERE id = ?",
+                (now, "auto-expired at decision time: pending beyond TTL (stale context)", aid),
+            )
+            _append_timeline_safe(
+                rw_conn,
+                "approval_expired",
+                "info",
+                f"Approval #{aid} auto-expired at decision time: {row['title']}",
+                {"approval_id": aid},
+                epoch=now,
+            )
+            return {
+                "ok": False,
+                "expired": True,
+                "id": aid,
+                "status": "expired",
+                "error": f"Approval #{aid} expired (pending beyond {PENDING_APPROVAL_TTL_SEC}s TTL); re-queue against current state",
             }
 
         if approve:

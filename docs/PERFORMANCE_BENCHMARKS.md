@@ -36,3 +36,54 @@ Storage prediction <=7 days to full runs Tier-A auto-clean early
 budget, Trash+undo unchanged). Sleep/wake now receives the real
 previous-cycle epoch (was always None/unavailable); drain samples
 only recorded on battery, judged on the last 6h.
+
+## v2.5.4 live Mac evidence + round-2 VM benchmarks (2026-12-19)
+
+Live Mac (from GAP_CLOSURE_ROUND2_REPORT.md, state files updated
+2026-12-19 09:45 IST): Orbit cycles completing on Dec 19 (history.db
+3,584,000 B, lifecycle.jsonl 26,444 B); battery samples 53% (Dec 18
+evening) -> 37% (Dec 19 09:45 IST) under active use with charging
+episodes in samples -- NOT an idle-drain verdict; storage samples
+~118.7 -> 119.9 (units as recorded), prediction +1.579 GB/day,
+~215 days to full (labelled estimate); top RAM Safari ~2.29 GB,
+ChatGPT ~1.82 GB, Muse ~1.70 GB, protected apps untouched;
+dashboard.html still stale (2026-12-10) at that check. Mac idle
+CPU/RAM/battery verdict still unverified (no Mac shell); 7-day
+evaluation to ~2026-12-25, version-separated (v2.5.4 live Dec 19).
+
+VM synthetic import benchmarks (2026-12-19, Linux x86_64 VM,
+Python 3.12.3, committed v2.5.4 tree via `git archive`, median of 7
+fresh `python3 -B -s` processes per set, RSS = ru_maxrss; VM wall
+times contended/indicative, module counts and RSS stable across
+repeat trials). Run-cycle set = cli + dev_env, power, predict,
+resources, security, storage, telemetry, governor, self_heal,
+perf_plus, intelligence, hardening (enumerated here so the number is
+reproducible; the earlier 142-module figure used an unenumerated set,
+so 139 vs 142 is a set-definition difference, not an improvement or
+regression claim):
+
+| Import set | Modules | RSS warm pycache | Import warm | RSS cold no-pycache | Import cold |
+|---|---|---|---|---|---|
+| bare python | 68 | 12.3 MB | -- | 12.4 MB | -- |
+| cli | 107 | 14.4 MB | ~22 ms | 23.3 MB | ~123 ms |
+| perf_plus+intelligence+hardening | 100 | 16.9 MB | ~29 ms | 26.3 MB | ~136 ms |
+| cli+perf_plus+intelligence+hardening | 114 | 18.7 MB | ~32 ms | 29.2 MB | ~216 ms |
+| run-cycle set (above) | 139 | 20.2 MB | ~46 ms (wall ~86 ms) | 32.0 MB | ~375 ms (wall ~425 ms) |
+
+Comparison with earlier numbers, no fabricated improvement %: cli
+14.4 MB warm matches the v2.5.0 14.3 MB claim; run-cycle 20.2 MB warm
+is consistent with the v2.5.4 20.59 MB figure. NEW FINDING: the
+launcher always runs `python3 -B -s` (bin/sys-auto-optimize) and the
+installer copies only `*.py` with no precompile step, so an installed
+tree without a pre-existing `__pycache__` recompiles source on every
+cycle -- the cold column (run-cycle ~32.0 MB RSS, ~375 ms import on
+this VM) is the installed-like cost, and warm-cache numbers understate
+it. Mac arm64/Python 3.9.6 figures will differ; installer precompile
+(or equivalent) is an open partial, not yet implemented.
+
+VM synthetic cycle timings (same VM, in-process medians, temp dirs):
+intelligence_cycle at max state (2016 storage samples, 48,209 B state)
+~4.7 ms (docs earlier ~9-12 ms; different load, not an improvement
+claim); crosscheck_removal on a 1 MiB duplicate pair ~3.8 ms;
+quarantine+restore of 1 MiB ~2.8 ms. Synthetic only -- not Mac
+hardware, battery, thermal, or LaunchAgent evidence.

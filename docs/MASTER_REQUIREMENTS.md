@@ -28,12 +28,12 @@ Status counts v2.5.4 (generated from rows): main 32 = Implemented 16, Tested 10,
 | 11 Never disable SIP/Gatekeeper/XProtect/Firewall; not full AV | Implemented | documented limits, report-only status checks |
 | 12 Network latency/jitter/loss/DNS diagnostics | Implemented | parse_ping_output + DNS measure; report/safe only |
 | 12 Per-app bandwidth/bottleneck attribution | In Progress | hint only; no NE entitlement |
-| 13 Ultra-lightweight targets CPU<0.1% RAM<25MB zero bg net | In Progress | v2.5 cli import RSS 21.1->14.3MB VM measured; Mac idle unverified no shell |
+| 13 Ultra-lightweight targets CPU<0.1% RAM<25MB zero bg net | In Progress | v2.5 cli import RSS 21.1->14.3MB VM measured; Dec 19: run-cycle 20.2MB warm-cache but ~32.0MB cold/no-pycache installed-like (-B launcher, no installer precompile -- open partial); Mac idle unverified no shell |
 | 14 Self-healing watchdog/config/DB/state/circuit breaker | Implemented | intelligence self-heal checks + watchdog |
 | 15 Premium UI dashboard/TUI/web, real data labels | Implemented | adaptive card, history graphs, protection/security/duplicates/undo/modules, dark/light, de-fabricated metrics, button audit; Mac screenshot unverified |
 | 16 Emergency stop + per-module kill switches + dry/report modes | Implemented | PERF_PLUS_EMERGENCY_STOP + module switches |
 | 17 Baseline + 7-day measured evaluation | In Progress | baseline 2026-12-18; report due ~2026-12-25 goal |
-| 18 Comprehensive tests synthetic + regression + false-positive | Tested | 401 pass / 0 fail / 0 skip VM; fail-closed + signed-installer critical suite; macOS CI queue fixes (concurrency, macOS CI only) |
+| 18 Comprehensive tests synthetic + regression + false-positive | Tested | 401 pass v2.5.4 + 18 round-2 synthetic hardware-exercise = 419 pass / 0 fail / 0 skip isolated VM (temp dirs, NOT Mac hardware); fail-closed + signed-installer critical suite; macOS CI queue fixes (concurrency, macOS CI only) |
 | 19 CI + DMG + sha256; sign/notarize | Blocked | CI macOS exists; signing blocked: no Apple Developer credentials |
 | 21 Progress tracking docs | Implemented | this docs set |
 

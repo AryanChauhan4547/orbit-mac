@@ -42,3 +42,16 @@ Observed on Apple M3 (`RELEASE_ARM64_T8122`, macOS `27.2.1` build `26B131`, Pyth
   Wi-Fi association or proxy settings is not authorised/supported
   non-root: recommendation/approval only. Per-app bandwidth still
   needs NetworkExtension entitlement (hint only).
+
+## Round-2 additions (2026-12-19)
+- Installed-cycle import cost: launcher always uses `python3 -B -s`
+  and the installer does not precompile, so without a pre-existing
+  `__pycache__` every cycle recompiles source (VM synthetic run-cycle
+  RSS ~32.0 MB cold vs ~20.2 MB warm-cache). Installer precompile is
+  an open partial; Mac figures unverified (no shell).
+- Synthetic hardware-exercise tests (round 2) run on the Linux VM in
+  temp dirs only; they do not prove Mac battery/thermal/GPU/
+  LaunchAgent/Trash/notification behaviour. Hardware partials and
+  the 7-day evaluation (~2026-12-25) remain open.
+- dashboard.html was still stale (2026-12-10) at the Dec 19 morning
+  live check; regeneration gap tracked separately.

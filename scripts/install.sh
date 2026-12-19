@@ -9,7 +9,7 @@ set -euo pipefail
 #   3. ORBIT_VERSION env, if the caller sets it.
 # An env override can therefore never mislabel a release or bypass
 # anti-downgrade/replay protection.
-EXPECTED_VERSION="2.5.4"
+EXPECTED_VERSION="2.5.5"
 ORBIT_VERSION_REQUESTED="${ORBIT_VERSION:-}"
 ORBIT_VERSION="$EXPECTED_VERSION"
 
@@ -548,6 +548,9 @@ if ! verify_installed; then
   exit 1
 fi
 echo "Installed files hash-verified against source."
+# Precompile bytecode so the -B launcher reads .pyc instead of recompiling
+# every cycle (measured cold-import cost); failure is non-fatal.
+"$PY_BIN" -m compileall -q "$LOCAL_LIB" "$UI_SHARE/server.py" 2>/dev/null || true
 printf '%s\n' "$ORBIT_VERSION" > "$OPT_SHARE/installed-version.txt"
 
 # Install config with strict 0600 permissions ONLY if not already present

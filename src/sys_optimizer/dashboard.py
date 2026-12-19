@@ -2449,10 +2449,40 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   renderAll();
   runWhatIf();
   if (!window.location.protocol.startsWith("http")) {
+    // Freshness is computed from the embedded generation/snapshot
+    // epoch, never assumed: an old dashboard.html must say so.
     const lp0 = document.getElementById("live-pill");
+    const meta = DATA.dashboard_meta || {};
+    const dataEpoch = meta.snapshot_epoch != null ? meta.snapshot_epoch
+      : meta.generated_epoch;
     const ts0 = (DATA.snapshot.telemetry || {}).timestamp || DATA.snapshot.timestamp;
-    lp0.textContent = "Offline snapshot" + (ts0 ? " • " + ts0 : " • timestamp unavailable");
-    lp0.className = "pill warn";
+    const pausedTxt = meta.paused_reason
+      ? " • PAUSED (" + meta.paused_reason + ")" : "";
+    const partialTxt = meta.partial_reason
+      ? " • partial sections (" + meta.partial_reason + ")" : "";
+    if (dataEpoch == null || !isFinite(Number(dataEpoch))) {
+      lp0.textContent = "Offline snapshot • timestamp unavailable — freshness unknown" + pausedTxt + partialTxt;
+      lp0.className = "pill bad";
+    } else {
+      const ageSec = Math.floor(Date.now() / 1000) - Number(dataEpoch);
+      const ageTxt = ageSec < 0 ? "clock skew: timestamp in future"
+        : ageSec < 90 ? "just now"
+        : ageSec < 5400 ? Math.round(ageSec / 60) + " min old"
+        : ageSec < 172800 ? (ageSec / 3600).toFixed(1) + " h old"
+        : (ageSec / 86400).toFixed(1) + " days old";
+      const staleAfter = Number(meta.stale_after_sec) || 1800;
+      const isStale = ageSec > staleAfter;
+      lp0.textContent = (isStale ? "Stale snapshot" : "Offline snapshot")
+        + " • " + ageTxt + (ts0 ? " • " + ts0 : "")
+        + (isStale ? " — regeneration may be paused or off" : "")
+        + pausedTxt + partialTxt;
+      lp0.className = "pill " + (isStale || meta.paused_reason ? "bad" : "warn");
+    }
+    lp0.title = "Generated: " + (meta.generated_at || "unavailable")
+      + " • Source: " + (meta.source || "unavailable")
+      + " • Refresh interval: "
+      + (meta.refresh_interval_sec != null
+         ? meta.refresh_interval_sec + "s" : "unavailable");
   }
 
   // Only poll relative endpoints when running over HTTP via `sysopt --serve` (never file://)
@@ -2490,14 +2520,160 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 
+# ------------------------------------------------- dashboard regeneration
+# dashboard.html used to be written only by an explicit --gui run, so
+# the normal 5-minute cycle left it stale indefinitely (observed:
+# 10 Dec file on the Mac). The cycle now regenerates it on a bounded
+# throttle. This is a non-destructive reporting write (atomic replace
+# of Orbit's own dashboard.html only): emergency stop still pauses it
+# like every automatic action, while safe mode keeps it running --
+# labelled PAUSED in the page -- so the user can see why actions are
+# paused instead of staring at a stale file. Any failure is fail-safe:
+# the previous dashboard.html is left untouched and the cycle goes on.
+DASHBOARD_REFRESH_INTERVAL_SEC = 900  # 15 min: every 3rd 5-min cycle
+DASHBOARD_REFRESH_MIN_SEC = 60
+DASHBOARD_REFRESH_MAX_SEC = 86400
+DASHBOARD_MAX_BYTES = 5 * 1024 * 1024
+_DASHBOARD_MIN_PLAUSIBLE_BYTES = 1024
+
+
+def _dashboard_interval_sec(cfg: Optional[Dict[str, Any]]) -> int:
+    """Bounded refresh interval; invalid config falls back to default."""
+    raw = (cfg or {}).get("ORBIT_DASHBOARD_REFRESH_INTERVAL_SEC")
+    try:
+        val = int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return DASHBOARD_REFRESH_INTERVAL_SEC
+    return max(DASHBOARD_REFRESH_MIN_SEC,
+               min(DASHBOARD_REFRESH_MAX_SEC, val))
+
+
+def _dashboard_enabled(cfg: Optional[Dict[str, Any]]) -> Optional[bool]:
+    """True/False, or None for an unrecognised value (fail closed)."""
+    raw = (cfg or {}).get("ORBIT_DASHBOARD_REFRESH_ENABLED", 1)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    text = str(raw).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return None
+
+
+def _paused_reason(paused: Any) -> Optional[str]:
+    if isinstance(paused, dict) and paused.get("paused"):
+        return str(paused.get("reason") or "paused")
+    if paused is True:
+        return "paused"
+    return None
+
+
+def _is_emergency_paused(paused: Any) -> bool:
+    if isinstance(paused, dict):
+        return bool(paused.get("emergency_stop")) or str(
+            paused.get("reason") or "").startswith("emergency")
+    return False
+
+
+def dashboard_refresh_due(
+    cfg: Optional[Dict[str, Any]] = None,
+    path: Optional[str] = None,
+    now_epoch: Optional[float] = None,
+    paused: Any = None,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Decide whether dashboard.html regeneration is due (no writes).
+
+    Due when the file is missing, implausibly small (truncated /
+    placeholder), future-dated beyond clock-skew tolerance, or older
+    than the bounded interval. Emergency stop and an unrecognised
+    enable flag are never due; safe mode stays due (reporting only).
+    """
+    target = path or DASHBOARD_HTML
+    now = float(now_epoch if now_epoch is not None else time.time())
+    interval = _dashboard_interval_sec(cfg)
+    base: Dict[str, Any] = {"due": False, "path": target,
+                            "interval_sec": interval, "age_sec": None,
+                            "paused_reason": _paused_reason(paused)}
+    enabled = _dashboard_enabled(cfg)
+    if enabled is None:
+        return {**base, "reason": "safety_unverified:bad_refresh_flag"}
+    if not enabled:
+        return {**base, "reason": "disabled_by_config"}
+    if _is_emergency_paused(paused):
+        return {**base, "reason": "emergency_stop"}
+    if force:
+        return {**base, "due": True, "reason": "forced"}
+    try:
+        st = os.stat(target)
+    except FileNotFoundError:
+        return {**base, "due": True, "reason": "missing"}
+    except OSError as exc:
+        return {**base, "reason": "stat_failed:{}".format(
+            type(exc).__name__)}
+    age = now - float(st.st_mtime)
+    base["age_sec"] = round(age, 1)
+    if st.st_size < _DASHBOARD_MIN_PLAUSIBLE_BYTES:
+        return {**base, "due": True, "reason": "truncated_or_placeholder"}
+    if age < -300:
+        return {**base, "due": True, "reason": "future_dated"}
+    if age >= interval:
+        return {**base, "due": True, "reason": "stale"}
+    return {**base, "reason": "throttled"}
+
+
+def _dashboard_meta(snapshot: Dict[str, Any],
+                    generated_epoch: Optional[float],
+                    interval_sec: int,
+                    source: str,
+                    paused_reason: Optional[str],
+                    partial_reason: Optional[str]) -> Dict[str, Any]:
+    gen = float(generated_epoch if generated_epoch is not None
+                else time.time())
+    snap_epoch = snapshot.get("epoch")
+    if snap_epoch is None:
+        snap_epoch = (snapshot.get("telemetry") or {}).get("epoch")
+    try:
+        snap_epoch = float(snap_epoch) if snap_epoch is not None else None
+    except (TypeError, ValueError):
+        snap_epoch = None
+    return {
+        "generated_epoch": gen,
+        "generated_at": time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(gen)),
+        "snapshot_epoch": snap_epoch,
+        "refresh_interval_sec": interval_sec,
+        # Two missed refreshes => the page itself must call itself
+        # stale even if nobody regenerates it again.
+        "stale_after_sec": max(2 * interval_sec, 1800),
+        "source": source,
+        "paused_reason": paused_reason,
+        "partial_reason": partial_reason,
+        "kind": "observed",
+    }
+
+
 def generate_dashboard_html(
-    snapshot: Dict[str, Any], history_data: Optional[Dict[str, Any]] = None
+    snapshot: Dict[str, Any],
+    history_data: Optional[Dict[str, Any]] = None,
+    generated_epoch: Optional[float] = None,
+    refresh_interval_sec: Optional[int] = None,
+    source: str = "manual_or_serve",
+    paused_reason: Optional[str] = None,
+    partial_reason: Optional[str] = None,
 ) -> str:
     """Build self-contained offline 18-section dark-mode HTML dashboard (zero CDNs, zero file:// fetch)."""
     hist = history_data or {"telemetry": [], "cleanup_events": []}
+    interval = refresh_interval_sec or DASHBOARD_REFRESH_INTERVAL_SEC
     payload = {
         "snapshot": snapshot,
         "history": hist,
+        "dashboard_meta": _dashboard_meta(
+            snapshot, generated_epoch, interval, source,
+            paused_reason, partial_reason),
         # Adaptive sections from real snapshot/history/state only;
         # anything without backing data is labelled unavailable.
         "adaptive": build_adaptive_ui_data(
@@ -2518,24 +2694,34 @@ def write_gui_dashboard(
     history_data: Dict[str, Any],
     dry_run: bool = False,
     open_browser: bool = True,
+    path: Optional[str] = None,
+    generated_epoch: Optional[float] = None,
+    refresh_interval_sec: Optional[int] = None,
+    source: str = "manual_gui",
+    paused_reason: Optional[str] = None,
+    partial_reason: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Atomically write offline dashboard.html and optionally open it via macOS `open`."""
+    target = path or DASHBOARD_HTML
     if dry_run:
         return {
             "ok": True,
             "dry_run": True,
-            "path": DASHBOARD_HTML,
+            "path": target,
             "opened": False,
-            "message": f"[dry-run] Would generate {DASHBOARD_HTML}"
+            "message": f"[dry-run] Would generate {target}"
             + (" and open in browser" if open_browser else ""),
         }
-    content = generate_dashboard_html(snapshot, history_data)
-    atomic_write_text(DASHBOARD_HTML, content, mode=0o644)
+    content = generate_dashboard_html(
+        snapshot, history_data, generated_epoch=generated_epoch,
+        refresh_interval_sec=refresh_interval_sec, source=source,
+        paused_reason=paused_reason, partial_reason=partial_reason)
+    atomic_write_text(target, content, mode=0o644)
     opened = False
     if open_browser:
         try:
             subprocess.Popen(
-                ["open", DASHBOARD_HTML],
+                ["open", target],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -2545,11 +2731,82 @@ def write_gui_dashboard(
     return {
         "ok": True,
         "dry_run": False,
-        "path": DASHBOARD_HTML,
+        "path": target,
         "bytes": len(content.encode("utf-8")),
         "opened": opened,
     }
 
+
+def refresh_dashboard_if_due(
+    snapshot: Optional[Dict[str, Any]],
+    history_data: Optional[Dict[str, Any]] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    now_epoch: Optional[float] = None,
+    path: Optional[str] = None,
+    paused: Any = None,
+    force: bool = False,
+    history_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+    source: str = "auto_cycle",
+    partial_reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Throttled, atomic, fail-safe dashboard.html regeneration.
+
+    Never raises and never opens a browser. A missing/empty snapshot
+    never overwrites a good dashboard with unavailable-everything, an
+    oversized render is refused, and history is fetched (via
+    history_fn) only when a write is actually due.
+    """
+    now = float(now_epoch if now_epoch is not None else time.time())
+    try:
+        decision = dashboard_refresh_due(
+            cfg=cfg, path=path, now_epoch=now, paused=paused,
+            force=force)
+        result: Dict[str, Any] = {
+            # Stat failures / unverified safety config are errors the
+            # cycle should log, not silent skips like throttling.
+            "ok": not str(decision["reason"]).startswith(
+                ("stat_failed", "safety_unverified")),
+            "written": False, "skipped": not decision["due"],
+            "reason": decision["reason"], "path": decision["path"],
+            "interval_sec": decision["interval_sec"],
+            "age_sec": decision["age_sec"],
+            "paused_reason": decision["paused_reason"],
+            "generated_epoch": None, "bytes": None,
+        }
+        if not decision["due"]:
+            return result
+        if not isinstance(snapshot, dict) or not snapshot.get("telemetry"):
+            return {**result, "ok": False, "skipped": True,
+                    "reason": "snapshot_unavailable"}
+        hist = history_data
+        if hist is None and history_fn is not None:
+            try:
+                hist = history_fn()
+            except Exception:
+                hist = None
+        if not isinstance(hist, dict):
+            hist = {"telemetry": [], "cleanup_events": [],
+                    "db_present": False}
+        content = generate_dashboard_html(
+            snapshot, hist, generated_epoch=now,
+            refresh_interval_sec=decision["interval_sec"],
+            source=source, paused_reason=decision["paused_reason"],
+            partial_reason=partial_reason)
+        size = len(content.encode("utf-8"))
+        if size > DASHBOARD_MAX_BYTES:
+            return {**result, "ok": False, "skipped": True,
+                    "reason": "oversized_render", "bytes": size}
+        atomic_write_text(decision["path"], content, mode=0o644)
+        return {**result, "written": True, "skipped": False,
+                "generated_epoch": now, "bytes": size}
+    except Exception as exc:  # fail-safe: keep the previous file
+        return {"ok": False, "written": False, "skipped": True,
+                "reason": "refresh_failed:{}".format(type(exc).__name__),
+                "path": path or DASHBOARD_HTML,
+                "interval_sec": _dashboard_interval_sec(cfg),
+                "age_sec": None,
+                "paused_reason": _paused_reason(paused),
+                "generated_epoch": None, "bytes": None}
 
 _ALLOWED_SECTION_SLUGS = frozenset(
     {
