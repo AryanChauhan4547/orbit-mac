@@ -4198,59 +4198,150 @@ def crosscheck_postcheck(trash_dest: str, original: str,
             "identity_ok": identity_ok, "content_ok": content_ok}
 
 
+def _rename_dup_restore_exclusive(src: str, dst: str) -> None:
+    """Restore on the same volume without replacing a destination entry.
+
+    Python's POSIX os.rename and shutil.move may replace a file that appears
+    between checking and moving. Never fall back to either of them here.
+    """
+    import ctypes
+    import errno
+    import sys
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        if sys.platform == "darwin":
+            rename = libc.renamex_np
+            rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            args = (os.fsencode(src), os.fsencode(dst), 0x00000004)  # RENAME_EXCL
+        elif sys.platform.startswith("linux"):
+            rename = libc.renameat2
+            rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                               ctypes.c_char_p, ctypes.c_uint]
+            args = (-100, os.fsencode(src), -100, os.fsencode(dst), 1)
+            # Linux AT_FDCWD and RENAME_NOREPLACE.
+        else:
+            raise AttributeError("exclusive rename not available")
+    except AttributeError as exc:
+        raise OSError(errno.ENOTSUP, "Exclusive restore is not supported", dst) from exc
+    rename.restype = ctypes.c_int
+    if rename(*args) != 0:
+        error = ctypes.get_errno() or errno.EIO
+        raise OSError(error, os.strerror(error), dst)
+
+
 def restore_dup_manifest(manifest_path: str,
                          notify_fn: Optional[Callable] = None
                          ) -> Dict[str, Any]:
-    """Restore Trash files to original paths (only if original missing).
-    Marks manifest restored; runs once."""
+    """Restore staged items without replacement; retain transient failures for retry."""
+    manifest_path = os.path.abspath(manifest_path)
+    empty = {"restored": [], "skipped": [], "actions": []}
     try:
+        if not stat.S_ISREG(os.lstat(manifest_path).st_mode):
+            raise ValueError("manifest is not a regular file")
         with open(manifest_path, encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, ValueError):
-        return {"ok": False, "reason": "manifest_unreadable",
-                "restored": [], "skipped": []}
+        return {"ok": False, "reason": "manifest_unreadable", **empty}
+    if not isinstance(data, dict):
+        return {"ok": False, "reason": "manifest_invalid", **empty}
     if data.get("restored_epoch"):
-        return {"ok": True, "reason": "already_restored",
-                "restored": [], "skipped": []}
-    restored, skipped = [], []
-    for entry in data.get("moved") or []:
-        src, dst = entry.get("to"), entry.get("from")
-        if not src or not dst:
-            skipped.append({"from": dst, "reason": "bad_entry"})
+        return {"ok": True, "reason": "already_restored", **empty}
+    entries = data.get("moved", [])
+    if not isinstance(entries, list):
+        return {"ok": False, "reason": "manifest_invalid", **empty}
+    pending = data.get("restore_pending", list(range(len(entries))))
+    if (not isinstance(pending, list) or
+            any(type(idx) is not int or not 0 <= idx < len(entries) for idx in pending)
+            or len(set(pending)) != len(pending)):
+        return {"ok": False, "reason": "manifest_invalid", **empty}
+
+    # Establish that the journal can be written before touching staged data.
+    data["restore_pending"] = pending
+    try:
+        _write_cache_undo(manifest_path, data)
+    except OSError:
+        return {"ok": False, "reason": "manifest_update_failed",
+                "phase": "before_restore", "pending": len(pending), **empty}
+
+    history = data.get("restore_result")
+    history = history if isinstance(history, dict) else {}
+    prior_restored = history.get("restored")
+    prior_skipped = history.get("skipped")
+    restored, skipped, retry_entries, retryable = [], [], [], []
+
+    def queue_retry(idx: int, dst: str, error: OSError) -> None:
+        retry_entries.append(idx)
+        retryable.append({"from": dst, "reason": "move_failed", "error": str(error)})
+
+    for idx in pending:
+        entry = entries[idx]
+        src = entry.get("to") if isinstance(entry, dict) else None
+        dst = entry.get("from") if isinstance(entry, dict) else None
+        if not all(isinstance(path, str) and path and chr(0) not in path
+                   for path in (src, dst)):
+            skipped.append({"from": dst if isinstance(dst, str) else None,
+                            "reason": "bad_entry"})
             continue
-        if os.path.exists(dst):
+        if os.path.lexists(dst):
             skipped.append({"from": dst, "reason": "original_exists"})
             continue
-        if not os.path.exists(src):
+        try:
+            staged = os.lstat(src)
+        except FileNotFoundError:
             skipped.append({"from": dst, "reason": "trash_missing"})
+            continue
+        except OSError as exc:
+            queue_retry(idx, dst, exc)
+            continue
+        if not (stat.S_ISREG(staged.st_mode) or stat.S_ISDIR(staged.st_mode)):
+            skipped.append({"from": dst, "reason": "unsupported_staged_type"})
             continue
         try:
             os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-            shutil.move(src, dst)
-            restored.append({"from": dst, "to": src})
+            try:
+                _rename_dup_restore_exclusive(src, dst)
+            except FileExistsError:
+                skipped.append({"from": dst, "reason": "original_exists"})
+                continue
+            moved = os.lstat(dst)
+            if (staged.st_dev, staged.st_ino) != (moved.st_dev, moved.st_ino):
+                raise OSError("Restored item's identity could not be verified")
         except OSError as exc:
-            skipped.append({"from": dst, "reason": str(exc)})
-    data["restored_epoch"] = int(time.time())
-    data["restore_result"] = {"restored": restored, "skipped": skipped}
+            queue_retry(idx, dst, exc)
+            continue
+        restored.append({"from": dst, "to": src})
+
+    data["restore_pending"] = retry_entries
+    data["restore_result"] = {
+        "restored": (prior_restored if isinstance(prior_restored, list) else []) + restored,
+        "skipped": (prior_skipped if isinstance(prior_skipped, list) else []) + skipped,
+        "retryable": retryable,
+    }
+    if not retry_entries:
+        data["restored_epoch"] = int(time.time())
+    result = {"restored": restored, "skipped": skipped + retryable,
+              "pending": len(retry_entries),
+              "actions": ["dup_restore:{}files".format(len(restored))] if restored else []}
     try:
-        with open(manifest_path, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2)
+        _write_cache_undo(manifest_path, data)
     except OSError:
-        pass
+        return {"ok": False, "reason": "manifest_update_failed",
+                **result, "phase": "after_restore", "pending": len(pending)}
     if restored and notify_fn:
         notify_fn("Orbit",
                   "Duplicate scan wali {} files wapas rakh di.".format(
                       len(restored)))
-    return {"ok": True, "restored": restored, "skipped": skipped,
-            "actions": (["dup_restore:{}files".format(len(restored))]
-                        if restored else [])}
+    return {"ok": not retry_entries,
+            "reason": ("partial_restore" if retry_entries else
+                       "complete_with_skips" if skipped else "restored"),
+            **result}
 
 
 def dup_restore_cycle(undo_dir: str = UNDO_DIR,
                       notify_fn: Optional[Callable] = None
                       ) -> Dict[str, Any]:
-    """Auto-restore the 2026-12-18 incident manifests, once each.
-    Aryan ko manual Put Back nahi karna padega."""
+    """Restore incident manifests, retrying only their unfinished entries."""
     actions, results = [], []
     for name in DUP_INCIDENT_MANIFESTS:
         path = os.path.join(undo_dir, name)
