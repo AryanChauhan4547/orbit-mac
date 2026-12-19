@@ -2,12 +2,14 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from sys_optimizer import perf_plus as pp
 
 
