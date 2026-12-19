@@ -194,7 +194,7 @@ def render_tui(snapshot: Dict[str, Any], width: Optional[int] = None) -> str:
         dr = net.get("default_route") or {}
         fl = net.get("flows") or {}
         lines.append(
-            f"  Network   : iface={net.get('primary_interface', 'n/a')} gw={dr.get('gateway', 'n/a')} | DNS={','.join((net.get('dns') or {}).get('primary_nameservers', [])[:2]) or 'n/a'} | ext_flows={fl.get('external_flow_count', 0)} | errs={net.get('total_interface_errors', 0)}"
+            f"  Network   : iface={(net.get('primary_interface') or 'n/a')} gw={dr.get('gateway', 'n/a')} | DNS={','.join((net.get('dns') or {}).get('primary_nameservers', [])[:2]) or 'n/a'} | ext_flows={fl.get('external_flow_count') if fl.get('external_flow_count') is not None else 'unavailable'} | errs={net.get('total_interface_errors') if net.get('total_interface_errors') is not None else 'unavailable'}"
         )
     lines.append(
         f"  Security  : SIP={'ON' if post['sip_enabled'] else 'OFF'} GK={'ON' if post['gatekeeper_enabled'] else 'OFF'} FW={'ON' if post['firewall_enabled'] else 'OFF'} FV={'ON' if post['filevault_enabled'] else 'OFF'} | Listeners={sec['network']['total_listeners']} (wildcard={sec['network']['wildcard_count']}) | Drift={sec['integrity']['drift_count']}"
@@ -406,19 +406,22 @@ def build_history_graphs(history: Optional[Dict[str, Any]],
         if u is not None and s is not None:
             cpu_busy.append([float(r["epoch"]), round(u + s, 2)])
 
-    def rate(rows, key):
-        """Bytes/sec from cumulative counters; counter resets skipped."""
-        out, prev = [], None
-        for r in sorted(rows, key=lambda x: float(x["epoch"])):
-            v = _num(r.get(key))
-            if v is None:
+    from sys_optimizer.network import COUNTER_SOURCE, counter_delta, observed_counter
+    def rate(rows):
+        rx_points, tx_points, prev = [], [], None
+        for r in sorted((r for r in rows if observed_counter(r.get("epoch")) is not None),
+                        key=lambda r: r["epoch"]):
+            if r.get("quality_source") != COUNTER_SOURCE:
+                prev = None
                 continue
-            ep = float(r["epoch"])
-            if prev is not None and ep > prev[0] and v >= prev[1]:
-                out.append([ep, round((v - prev[1]) / (ep - prev[0]), 1)])
-            prev = (ep, v)
-        return out
+            d = counter_delta(r["epoch"], r.get("iface"), r, prev)
+            if d["available"]:
+                rx_points.append([r["epoch"], d["rx_bytes_per_second"]])
+                tx_points.append([r["epoch"], d["tx_bytes_per_second"]])
+            prev = r
+        return rx_points, tx_points
 
+    rx_rates, tx_rates = rate(net_rows)
     gib = 1.0 / float(1024 ** 3)
     return {
         "ram_free_pct": _series(ram_free, "%", max_points=max_points),
@@ -442,10 +445,10 @@ def build_history_graphs(history: Optional[Dict[str, Any]],
         "network_gateway_ms": _series(col(net_rows, "gateway_rtt_ms"),
                                       "ms", max_points=max_points),
         "network_rx_bytes_per_sec": _series(
-            rate(net_rows, "rx_bytes"), "B/s", kind="estimated",
+            rx_rates, "B/s", kind="estimated",
             max_points=max_points),
         "network_tx_bytes_per_sec": _series(
-            rate(net_rows, "tx_bytes"), "B/s", kind="estimated",
+            tx_rates, "B/s", kind="estimated",
             max_points=max_points),
     }
 
@@ -1904,7 +1907,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       kv("SSID / Security", `${wifi.ssid || "—"} / ${wifi.security || "—"}`) +
       kv("DNS Nameservers", (dns.primary_nameservers || []).join(", ") || "—") +
       kv("Proxy Active", String(prx.proxy_active ?? false)) +
-      kv("External Flows / Capture", `${(net.flows || {}).external_flow_count ?? 0} / ${net.packet_capture || "disabled"}`);
+      kv("External Flows / Capture", `${showV((net.flows || {}).external_flow_count)} / ${net.packet_capture || "disabled"}`);
     document.getElementById("net-ifaces-body").innerHTML = (net.interfaces || []).map(i => `
       <tr>
         <td class="mono">${esc(i.iface)}</td>
@@ -1913,7 +1916,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         <td>${i.private_mac_active ? "<span class='pill info'>Private</span>" : "HW"}</td>
         <td class="mono">${esc(i.rx_human)}</td>
         <td class="mono">${esc(i.tx_human)}</td>
-        <td class="mono">${(i.rx_errors || 0) + (i.tx_errors || 0)}</td>
+        <td class="mono">${i.rx_errors == null || i.tx_errors == null ? UNAVAIL : i.rx_errors + i.tx_errors}</td>
       </tr>
     `).join("");
     renderNetFlows();
@@ -2156,7 +2159,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       <tr>
         <td class="mono">${esc(f.proto)}</td><td class="mono">${esc(f.local_addr)}</td>
         <td class="mono">${esc(f.foreign_addr)}</td><td><span class="pill ${f.external ? "info" : ""}">${esc(f.state)}</span></td>
-        <td>${esc(f.process)} (${f.pid})</td><td class="mono">${fmtBytes(f.rx_bytes)}</td><td class="mono">${fmtBytes(f.tx_bytes)}</td>
+        <td>${esc(f.process)} (${showV(f.pid)})</td><td class="mono">${fmtBytes(f.rx_bytes)}</td><td class="mono">${fmtBytes(f.tx_bytes)}</td>
       </tr>
     `).join("") || "<tr><td colspan='7' class='kpi-sub'>No matching flows</td></tr>";
   }

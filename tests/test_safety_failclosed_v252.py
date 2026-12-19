@@ -96,6 +96,7 @@ class TestJournalFailClosed(FailClosedBase):
         self.assertGreater(rec["unresolved"], 0)
         self.assertTrue(os.path.exists(journal))
 
+    @mock.patch.object(hardening, "macos_compatibility", lambda: {"supported": True, "version": "fixture"})
     def test_unresolved_entry_keeps_journal(self):
         journal = os.path.join(self.td, "journal.json")
         hardening.journal_begin("", "test", [
@@ -107,6 +108,7 @@ class TestJournalFailClosed(FailClosedBase):
         self.assertEqual(rec["unresolved"], 1)
         self.assertTrue(os.path.exists(journal))
 
+    @mock.patch.object(hardening, "macos_compatibility", lambda: {"supported": True, "version": "fixture"})
     def test_resolved_journal_removed_and_restores(self):
         journal = os.path.join(self.td, "journal.json")
         moved = os.path.join(self.td, "trash.txt")
@@ -184,7 +186,7 @@ class TestSubsystemOwnGate(FailClosedBase):
                 cfg={}, state_path=os.path.join(self.td, "s.json"),
                 allowlist_path=os.path.join(self.td, "a.json"),
                 idle_state_path=os.path.join(self.td, "i.json"))
-        self.assertFalse(any("ram_guard_quit:" in a
+        self.assertFalse(any(a.startswith(("ram_guard_quit:", "ram_guard_quit_requested:"))
                              for a in res.get("actions") or []))
 
     def test_security_blocked_never_quarantines(self):

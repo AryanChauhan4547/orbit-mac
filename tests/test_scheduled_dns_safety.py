@@ -34,7 +34,8 @@ class ScheduledDnsSafetyTests(unittest.TestCase):
         tel["cpu"] = {"load_1m": 1.0, "load_5m": 1.0, "load_15m": 1.0}
         snap.update(cpu_usage={}, battery_detail={}, security={"posture": {}},
                     health_score={"total": 90, "grade": "A"},
-                    network={"primary_interface": "en0", "interfaces": [], "flows": {},
+                    network={"primary_interface": "en0", "interfaces": [{"iface": "en0", "rx_bytes": 100, "tx_bytes": 40}],
+                             "flows": {"tcp_available": True, "total_established": 0},
                              "default_route": {"gateway": "192.0.2.1"}})
         live_persist = cli._persist_snapshot
         emergency_file, safe_file = str(home / "emergency"), str(home / "safe.json")

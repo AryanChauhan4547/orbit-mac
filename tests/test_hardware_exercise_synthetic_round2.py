@@ -36,9 +36,9 @@ class SyntheticBase(unittest.TestCase):
         real = core.destructive_blocked_reason
         patcher = mock.patch.object(
             core, "destructive_blocked_reason",
-            lambda cfg=None, env=None: real(
+            lambda cfg=None, env=None, **kw: real(
                 cfg, env={} if env is None else env,
-                sentinel_path=self.sentinel, safe_mode_path=self.safe))
+                sentinel_path=self.sentinel, safe_mode_path=self.safe, **kw))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -278,6 +278,7 @@ class QuarantineExercise(SyntheticBase):
 
 
 class RollbackExercise(SyntheticBase):
+    @mock.patch.object(hardening, "macos_compatibility", lambda: {"supported": True, "version": "fixture"})
     def test_journal_partial_recovery_then_completion(self):
         journal = os.path.join(self.td, "journal.json")
         orig1 = os.path.join(self.td, "sub", "one.txt")

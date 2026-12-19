@@ -11,6 +11,56 @@ from typing import Any, Dict, List, Optional, Tuple
 from sys_optimizer.core import format_bytes, get_cached, run_cmd, set_cached
 
 _NO_CAPTURE_POLICY = "disabled (zero packet capture policy)"
+# Earlier rows could silently turn missing netstat output into zero. Keep
+# them intact for historical/contextual data, not as measured rate baselines.
+COUNTER_SOURCE = "passive_v4_measured_counters"
+PARTIAL_PROBE_KEY = "orbit_network_partial_observation_v1"
+MAX_COUNTER_INTERVAL_SEC = 2 * 300  # allow one missed scheduled 5-minute observation
+
+
+def observed_counter(value: Any) -> Optional[int]:
+    """SQLite-compatible, actually observed nonnegative integer; zero is valid."""
+    return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+
+
+def _counter_token(token: str) -> Optional[int]:
+    if not token.isascii() or not token.isdecimal():
+        return None
+    digits = token.lstrip("0") or "0"
+    return observed_counter(int(digits)) if len(digits) <= 19 else None
+
+
+def counter_delta(now: int, iface: Optional[str], current: Dict[str, Any],
+                  prev: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Mean interface bytes/s over two measured observations, not link speed."""
+    result = {"available": False, "iface": iface}
+    if not iface:
+        return dict(result, reason="default_route_unavailable")
+    rx, tx = observed_counter(current.get("rx_bytes")), observed_counter(current.get("tx_bytes"))
+    if rx is None or tx is None:
+        return dict(result, reason="current_counters_unavailable")
+    if not prev:
+        return dict(result, reason="no_prior_sample")
+    prx, ptx = observed_counter(prev.get("rx_bytes")), observed_counter(prev.get("tx_bytes"))
+    then = observed_counter(prev.get("epoch"))
+    if (prev.get("quality_source") != COUNTER_SOURCE or prev.get("iface") != iface or
+            prx is None or ptx is None or then is None):
+        return dict(result, reason="prior_unverified")
+    if observed_counter(now) is None or now <= then:
+        return dict(result, reason="invalid_interval")
+    if now - then > MAX_COUNTER_INTERVAL_SEC:
+        return dict(result, reason="prior_stale")
+    if rx < prx or tx < ptx:
+        return dict(result, reason="counter_reset")
+    dt = now - then
+    # Preserve small positive activity (e.g. one byte over ten minutes);
+    # rounding at the measurement boundary would misrepresent it as idle.
+    rxrate, txrate = (rx-prx)/dt, (tx-ptx)/dt
+    return {"available": True, "iface": iface, "elapsed_seconds": dt,
+            "rx_delta_bytes": rx-prx, "tx_delta_bytes": tx-ptx, "rate_unit": "bytes/second",
+            "rx_bytes_per_second": rxrate, "tx_bytes_per_second": txrate,
+            "rx_rate_bps": rxrate, "tx_rate_bps": txrate}
+
 
 
 def _ro_query(conn: Optional[sqlite3.Connection], sql: str, params: Tuple[Any, ...] = ()) -> List[sqlite3.Row]:
@@ -28,12 +78,20 @@ def _parse_netstat_ibn() -> Dict[str, Dict[str, Any]]:
     if rc != 0 or not out:
         return {}
     stats: Dict[str, Dict[str, Any]] = {}
+    header_seen = False
     for ln in out.splitlines():
         s = ln.strip()
-        if not s or s.startswith("Name "):
+        if not s:
             continue
         tokens = s.split()
-        if len(tokens) < 10:
+        if tokens[0] == "Name":
+            header_seen = (tokens[:4] == ["Name", "Mtu", "Network", "Address"]
+                           and tokens[4:] == ["Ipkts", "Ierrs", "Ibytes", "Opkts", "Oerrs", "Obytes", "Coll"])
+            continue
+        # A link row may omit its address; a truncated/extended row may
+        # not shift packet/error/byte columns into one another.
+        if (not header_seen or len(tokens) not in (10, 11)
+                or (len(tokens) == 10 and ":" in tokens[3])):
             continue
         network = tokens[2]
         if not network.startswith("<Link#"):
@@ -46,7 +104,7 @@ def _parse_netstat_ibn() -> Dict[str, Dict[str, Any]]:
             # Trailing 7 cols are always: Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll
             tail = tokens[-7:]
             ipkts, ierrs, ibytes, opkts, oerrs, obytes, coll = [
-                int(x) if x.lstrip("-").isdigit() else 0 for x in tail
+                _counter_token(x) for x in tail
             ]
         except (ValueError, IndexError):
             continue
@@ -459,93 +517,96 @@ def _is_local_addr(addr: str) -> bool:
 def _collect_flows() -> Dict[str, Any]:
     """Summarize TCP/UDP socket states, per-process byte counters, and external flows."""
     tcp_states: Dict[str, int] = {}
-    udp_count = 0
-    udp_bound = 0
+    udp_count = udp_bound = 0
     flows: List[Dict[str, Any]] = []
-    by_proc: Dict[str, Dict[str, Any]] = {}
+    by_proc: Dict[Tuple[str, Optional[int]], Dict[str, Any]] = {}
+    seen: Dict[str, bool] = {}
+    known_states = {"CLOSED", "LISTEN", "SYN_SENT", "SYN_RCVD", "SYN_RECEIVED",
+                    "ESTABLISHED", "CLOSE_WAIT", "FIN_WAIT_1", "FIN_WAIT_2",
+                    "FIN_WAIT1", "FIN_WAIT2", "CLOSING", "LAST_ACK", "TIME_WAIT"}
 
-    for proto_flag in ("tcp", "udp"):
-        rc, out, _ = run_cmd(["netstat", "-anv", "-p", proto_flag], timeout=3.0)
-        if rc != 0 or not out:
+    for family in ("tcp", "udp"):
+        rc, out, _ = run_cmd(["netstat", "-anv", "-p", family], timeout=3.0)
+        seen[family] = False
+        if rc != 0 or not out.strip():
             continue
+        header = []
+        bad = False
         for ln in out.splitlines():
             s = ln.strip()
-            if not s or s.startswith("Active ") or s.startswith("Proto "):
+            if not s or s.startswith("Active "):
                 continue
-            tokens = s.split()
-            if len(tokens) < 18:
+            if s.startswith("Proto "):
+                # Some Darwin releases omit per-socket byte columns. The
+                # socket count can still be known without inventing bytes.
+                h = re.sub(r"(Local|Foreign)\s+Address", r"\1Address", s, flags=re.I)
+                candidate = [re.sub(r"[^a-z0-9]", "", col.lower()) for col in h.split()]
+                if candidate[:5] != ["proto", "recvq", "sendq", "localaddress", "foreignaddress"]:
+                    bad = True
+                else:
+                    header = candidate
                 continue
-            proto = tokens[0]
-            local_addr = tokens[3]
-            foreign_addr = tokens[4]
-            mid = tokens[5:-8]
-            if len(mid) < 5:
+            cols = s.split()
+            if (not header or len(cols) < 5 or not re.fullmatch(family+r"(?:4|6|46)?", cols[0])
+                    or any(_counter_token(v) is None for v in cols[1:3])
+                    or any("." not in v or (v.rsplit(".", 1)[-1] != "*" and
+                           _counter_token(v.rsplit(".", 1)[-1]) is None) for v in cols[3:5])):
+                bad = True
                 continue
-
-            if not mid[0].isdigit():
-                state = mid[0]
-                rx_b = int(mid[1]) if mid[1].isdigit() else 0
-                tx_b = int(mid[2]) if mid[2].isdigit() else 0
-                proc_pid = " ".join(mid[5:]) if len(mid) > 5 else ""
-            else:
-                state = "UDP"
-                rx_b = int(mid[0]) if mid[0].isdigit() else 0
-                tx_b = int(mid[1]) if mid[1].isdigit() else 0
-                proc_pid = " ".join(mid[4:]) if len(mid) > 4 else ""
-
-            if proto_flag == "tcp":
+            state = cols[5] if family == "tcp" and len(cols) > 5 else "UDP"
+            if family == "tcp" and state not in known_states:
+                bad = True
+                continue
+            if family == "tcp":
                 tcp_states[state] = tcp_states.get(state, 0) + 1
             else:
                 udp_count += 1
-                if local_addr not in ("*.*", "*"):
-                    udp_bound += 1
+                udp_bound += int(cols[3] not in ("*.*", "*"))
 
-            if ":" in proc_pid:
-                pname, pid_str = proc_pid.rsplit(":", 1)
-                pid = int(pid_str) if pid_str.isdigit() else 0
-                pname = pname.strip()
-            else:
-                pname, pid = proc_pid.strip(), 0
-
-            key = f"{pname}:{pid}" if pname else f"pid:{pid}"
-            entry = by_proc.setdefault(
-                key,
-                {"process": pname or "unknown", "pid": pid, "sockets": 0, "rx_bytes": 0, "tx_bytes": 0, "external_flows": 0},
-            )
+            # UDP omits the TCP state field while some versions print the
+            # same header. Read byte columns by label, never assume offsets.
+            names = header
+            if family == "udp" and len(names) > 5 and names[5] == "state":
+                names = names[:5] + names[6:]
+            def byte_value(labels):
+                idx = next((i for i, name in enumerate(names) if name in labels), None)
+                return _counter_token(cols[idx]) if idx is not None and idx < len(cols) else None
+            rx = byte_value(("rxbytes", "rcvbytes"))
+            tx = byte_value(("txbytes", "sndbytes"))
+            local, foreign = cols[3:5]
+            # Current Darwin shows name:pid; older output only exposes PID.
+            owner = next((v for v in cols[6:] if re.fullmatch(r".+:\d+", v)), "")
+            pname, _, pid_str = owner.rpartition(":")
+            pid = _counter_token(pid_str) if pid_str else None
+            if pid is None:
+                i = next((i for i, n in enumerate(names) if n == "pid"), None)
+                pid = _counter_token(cols[i]) if i is not None and i < len(cols) else None
+            external = not _is_local_addr(foreign)
+            key = (pname, pid)
+            entry = by_proc.setdefault(key, {"process": pname or "unknown", "pid": pid,
+                        "sockets": 0, "rx_bytes": 0, "tx_bytes": 0, "external_flows": 0})
             entry["sockets"] += 1
-            entry["rx_bytes"] += rx_b
-            entry["tx_bytes"] += tx_b
+            entry["external_flows"] += int(external)
+            for k, n in (("rx_bytes", rx), ("tx_bytes", tx)):
+                entry[k] = (entry[k]+n if n is not None and entry[k] is not None else None)
+            if state != "LISTEN" and (external or (rx or 0) + (tx or 0) > 0):
+                flows.append({"proto": cols[0], "local_addr": local, "foreign_addr": foreign,
+                              "state": state, "rx_bytes": rx, "tx_bytes": tx,
+                              "process": pname or "unknown", "pid": pid, "external": external})
+        seen[family] = bool(header) and not bad
 
-            external = not _is_local_addr(foreign_addr)
-            if external:
-                entry["external_flows"] += 1
-
-            if state != "LISTEN" and (external or rx_b + tx_b > 0):
-                flows.append(
-                    {
-                        "proto": proto,
-                        "local_addr": local_addr,
-                        "foreign_addr": foreign_addr,
-                        "state": state,
-                        "rx_bytes": rx_b,
-                        "tx_bytes": tx_b,
-                        "process": pname or "unknown",
-                        "pid": pid,
-                        "external": external,
-                    }
-                )
-
-    flows.sort(key=lambda x: x["rx_bytes"] + x["tx_bytes"], reverse=True)
-    top_talkers = sorted(by_proc.values(), key=lambda x: x["rx_bytes"] + x["tx_bytes"], reverse=True)[:10]
-    external_active = [f for f in flows if f["external"]]
+    def weight(v):
+        return ((v["rx_bytes"] + v["tx_bytes"]) if
+                v["rx_bytes"] is not None and v["tx_bytes"] is not None else -1)
+    flows.sort(key=weight, reverse=True)
     return {
-        "tcp_total": sum(tcp_states.values()),
-        "tcp_states": tcp_states,
-        "udp_total": udp_count,
-        "udp_bound": udp_bound,
-        "external_flow_count": len(external_active),
-        "top_talkers": top_talkers,
-        "top_flows": flows[:15],
+        "available": all(seen.values()), "tcp_available": seen["tcp"], "udp_available": seen["udp"],
+        "tcp_total": sum(tcp_states.values()) if seen["tcp"] else None,
+        "tcp_states": tcp_states if seen["tcp"] else None,
+        "total_established": tcp_states.get("ESTABLISHED", 0) if seen["tcp"] else None,
+        "udp_total": udp_count if seen["udp"] else None, "udp_bound": udp_bound if seen["udp"] else None,
+        "external_flow_count": sum(int(f["external"]) for f in flows) if all(seen.values()) else None,
+        "top_talkers": sorted(by_proc.values(),key=weight,reverse=True)[:10], "top_flows": flows[:15],
     }
 
 
@@ -586,9 +647,9 @@ def collect_network_intelligence(
     nwi = _parse_scutil_nwi()
     proxy = _parse_scutil_proxy()
 
-    primary_iface = default_route.get("interface") or "en0"
+    primary_iface = default_route.get("interface") if default_route.get("available") is not False else None
     wifi_summary = _parse_ipconfig_summary("en0")
-    primary_summary = wifi_summary if primary_iface == "en0" else _parse_ipconfig_summary(primary_iface)
+    primary_summary = wifi_summary if primary_iface == "en0" else (_parse_ipconfig_summary(primary_iface) if primary_iface else {})
 
     all_names = sorted(set(ibn.keys()) | set(ifcfg.keys()))
     interfaces: List[Dict[str, Any]] = []
@@ -599,8 +660,8 @@ def collect_network_intelligence(
         active_mac = ic.get("ether") or c.get("link_mac") or ""
         hw_mac = hw.get("hardware_mac", "")
         private_mac_active = bool(active_mac and hw_mac and active_mac.lower() != hw_mac.lower())
-        rx_bytes = c.get("rx_bytes", 0)
-        tx_bytes = c.get("tx_bytes", 0)
+        rx_bytes = observed_counter(c.get("rx_bytes"))
+        tx_bytes = observed_counter(c.get("tx_bytes"))
         interfaces.append(
             {
                 "iface": name,
@@ -618,13 +679,13 @@ def collect_network_intelligence(
                 "inet6": ic.get("inet6", []),
                 "rx_bytes": rx_bytes,
                 "tx_bytes": tx_bytes,
-                "rx_human": format_bytes(rx_bytes),
-                "tx_human": format_bytes(tx_bytes),
-                "rx_packets": c.get("rx_packets", 0),
-                "tx_packets": c.get("tx_packets", 0),
-                "rx_errors": c.get("rx_errors", 0),
-                "tx_errors": c.get("tx_errors", 0),
-                "collisions": c.get("collisions", 0),
+                "rx_human": format_bytes(rx_bytes) if rx_bytes is not None else "unavailable",
+                "tx_human": format_bytes(tx_bytes) if tx_bytes is not None else "unavailable",
+                "rx_packets": observed_counter(c.get("rx_packets")),
+                "tx_packets": observed_counter(c.get("tx_packets")),
+                "rx_errors": observed_counter(c.get("rx_errors")),
+                "tx_errors": observed_counter(c.get("tx_errors")),
+                "collisions": observed_counter(c.get("collisions")),
             }
         )
 
@@ -645,7 +706,7 @@ def collect_network_intelligence(
     prior_rows = _ro_query(
         ro_conn,
         """
-        SELECT epoch, iface, rx_bytes, tx_bytes, rx_errs, tx_errs
+        SELECT epoch, iface, rx_bytes, tx_bytes, quality_source
         FROM network_samples
         WHERE iface = ?
         ORDER BY epoch DESC
@@ -654,21 +715,8 @@ def collect_network_intelligence(
         (primary_iface,),
     )
     primary_stats = next((x for x in interfaces if x["iface"] == primary_iface), None)
-    throughput_delta: Dict[str, Any] = {"available": False, "iface": primary_iface}
-    if prior_rows and primary_stats is not None:
-        pr = prior_rows[0]
-        dt = max(1, now - int(pr["epoch"]))
-        rx_d = max(0, int(primary_stats["rx_bytes"]) - int(pr["rx_bytes"]))
-        tx_d = max(0, int(primary_stats["tx_bytes"]) - int(pr["tx_bytes"]))
-        throughput_delta = {
-            "available": True,
-            "iface": primary_iface,
-            "elapsed_seconds": dt,
-            "rx_delta_bytes": rx_d,
-            "tx_delta_bytes": tx_d,
-            "rx_rate_bps": round(rx_d / dt, 1),
-            "tx_rate_bps": round(tx_d / dt, 1),
-        }
+    throughput_delta = counter_delta(now, primary_iface, primary_stats or {},
+                                     dict(prior_rows[0]) if prior_rows else None)
 
     unavailable_metrics = [
         {"metric": "wdutil_info", "reason": "requires_sudo"},
@@ -683,7 +731,9 @@ def collect_network_intelligence(
             }
         )
 
-    total_errors = sum(x["rx_errors"] + x["tx_errors"] for x in interfaces)
+    total_errors = (sum(x["rx_errors"] + x["tx_errors"] for x in interfaces)
+                    if interfaces and all(x["rx_errors"] is not None and x["tx_errors"] is not None
+                                          for x in interfaces) else None)
     return {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
         "epoch": now,
@@ -819,7 +869,7 @@ def measure_gateway_rtt(gateway: Optional[str], timeout_sec: float = 2.0) -> Dic
 
 def extract_link_speed_mbps(
     ifcfg: Dict[str, Any],
-    primary_iface: str,
+    primary_iface: Optional[str],
     primary_summary: Optional[Dict[str, Any]] = None,
 ) -> Optional[float]:
     """Extract plausible negotiated link speed in Mbps (never invented from counters)."""
@@ -1091,18 +1141,18 @@ def diagnose_network_and_dns(
         f_nc = pool.submit(run_cmd, ["scutil", "--nc", "list"], 2.0) if vpn_en else None
 
         default_route = f_route.result()
-        primary_iface = default_route.get("interface") or "en0"
+        primary_iface = default_route.get("interface") if default_route.get("available") is not False else None
         gateway_ip = default_route.get("gateway")
 
         f_gw = pool.submit(measure_gateway_rtt, gateway_ip, gw_t) if gw_en else None
         f_wifi = pool.submit(_parse_ipconfig_summary, "en0")
-        f_prim_sum = f_wifi if primary_iface == "en0" else pool.submit(_parse_ipconfig_summary, primary_iface)
+        f_prim_sum = f_wifi if primary_iface == "en0" else (pool.submit(_parse_ipconfig_summary, primary_iface) if primary_iface else None)
 
         ifcfg = f_ifcfg.result()
         dns_probe = f_dns.result() if f_dns is not None else {"ok": False, "status": "disabled", "latency_ms": None}
         gw_probe = f_gw.result() if f_gw is not None else {"probed": False, "rtt_ms": None, "status": "disabled"}
         wifi_summary = f_wifi.result()
-        primary_summary = f_prim_sum.result()
+        primary_summary = f_prim_sum.result() if f_prim_sum is not None else {}
         nc_out = ""
         if f_nc is not None:
             rc_nc, out_nc, _ = f_nc.result()
@@ -1175,16 +1225,20 @@ def record_network_sample_v4(
     prof = get_network_profile(ro_conn=rw_conn, cfg=c)
 
     intel = live_net if isinstance(live_net, dict) else collect_network_intelligence(ro_conn=rw_conn, deep=False)
-    iface = intel.get("primary_interface") or "en0"
-    if iface.startswith("lo"):
+    iface = intel.get("primary_interface")
+    route = intel.get("default_route") or {}
+    if (not isinstance(iface, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,31}", iface)
+            or route.get("available") is False or route.get("interface") not in (None, iface)):
+        iface = None
+    if iface and iface.startswith("lo"):
         return {"ok": False, "skipped": "loopback_excluded"}
 
     pstats = next((x for x in (intel.get("interfaces") or []) if x.get("iface") == iface), None) or {}
-    rx_b = max(0, int(pstats.get("rx_bytes") or 0))
-    tx_b = max(0, int(pstats.get("tx_bytes") or 0))
-    rx_e = max(0, int(pstats.get("rx_errors") or 0))
-    tx_e = max(0, int(pstats.get("tx_errors") or 0))
-    flows_cnt = int(((intel.get("flows") or {}).get("total_established")) or 0)
+    rx_b, tx_b = observed_counter(pstats.get("rx_bytes")), observed_counter(pstats.get("tx_bytes"))
+    rx_e, tx_e = observed_counter(pstats.get("rx_errors")), observed_counter(pstats.get("tx_errors"))
+    fl = intel.get("flows") or {}
+    flows_cnt = observed_counter(fl.get("total_established")) if fl.get("tcp_available") is not False else None
+    counters_ok = iface is not None and rx_b is not None and tx_b is not None
 
     dns_ms: Optional[float] = None
     dns_status: Optional[str] = None
@@ -1200,11 +1254,25 @@ def record_network_sample_v4(
     link_mbps = extract_link_speed_mbps(ifcfg, iface, intel.get("primary_summary"))
     vpn_val = detect_vpn_state(ifcfg, intel.get("nwi")).get("vpn_active") if int(c.get("ORBIT_NETWORK_VPN_DETECTION", 1)) else None
 
+    observation = {"epoch": now, "iface": iface, "dns_latency_ms": dns_ms, "dns_probe_status": dns_status,
+                   "gateway_rtt_ms": gw_ms, "link_speed_mbps": link_mbps if iface else None,
+                   "vpn_active": vpn_val, "active_flows": flows_cnt,
+                   "counter_status": ("observed" if counters_ok else
+                                      "current_counters_unavailable" if iface else "default_route_unavailable")}
     if rw_conn is None:
-        return {"ok": True, "iface": iface, "dns_latency_ms": dns_ms, "dns_probe_status": dns_status,
-                "gateway_rtt_ms": gw_ms, "link_speed_mbps": link_mbps, "vpn_active": vpn_val}
+        return dict(observation, ok=True, counter_history_saved=False)
 
     try:
+        if not counters_ok:
+            # The existing table requires both byte counts. Keep one bounded
+            # observation (including independent DNS/RTT) rather than insert
+            # fake zeroes or change/erase historic rows. No IP/peer details.
+            partial = dict(observation, sample_kind="partial_probe", counter_history_saved=False)
+            set_cached(rw_conn, PARTIAL_PROBE_KEY, 86400, partial, now=now)
+            if get_cached(rw_conn, PARTIAL_PROBE_KEY, now=now) != partial:
+                raise sqlite3.IntegrityError("partial network observation was not recorded")
+            rw_conn.commit()
+            return dict(partial, ok=True)
         dup = rw_conn.execute(
             "SELECT id FROM network_samples WHERE epoch = ? AND iface = ? LIMIT 1",
             (now, iface),
@@ -1212,29 +1280,28 @@ def record_network_sample_v4(
         if dup is not None:
             return {"ok": True, "skipped": "duplicate_epoch_iface", "iface": iface}
 
-        rw_conn.execute(
+        inserted = rw_conn.execute(
             """
             INSERT INTO network_samples(
                 epoch, iface, rx_bytes, tx_bytes, rx_errs, tx_errs, active_flows,
                 dns_latency_ms, gateway_rtt_ms, link_speed_mbps, vpn_active, quality_source
             ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (now, iface, rx_b, tx_b, rx_e, tx_e, flows_cnt, dns_ms, gw_ms, link_mbps, vpn_val, "passive_v4"),
+            (now, iface, rx_b, tx_b, rx_e, tx_e, flows_cnt, dns_ms, gw_ms, link_mbps, vpn_val, COUNTER_SOURCE),
         )
+        check = rw_conn.execute("""SELECT epoch, iface, rx_bytes, tx_bytes, rx_errs, tx_errs, active_flows,
+                dns_latency_ms, gateway_rtt_ms, link_speed_mbps, vpn_active, quality_source
+                FROM network_samples WHERE id=?""", (inserted.lastrowid,)).fetchone()
+        if inserted.rowcount != 1 or not check or tuple(check) != (
+                now, iface, rx_b, tx_b, rx_e, tx_e, flows_cnt, dns_ms, gw_ms, link_mbps, vpn_val, COUNTER_SOURCE):
+            raise sqlite3.IntegrityError("passive network sample was not recorded as measured")
         ret_days = max(1, int(c.get("ORBIT_NETWORK_SAMPLE_RETENTION_DAYS", 30)))
         cutoff = now - ret_days * 86400
         del_cur = rw_conn.execute("DELETE FROM network_samples WHERE epoch < ?", (cutoff,))
         rw_conn.commit()
-        return {
-            "ok": True,
-            "iface": iface,
-            "dns_latency_ms": dns_ms,
-            "dns_probe_status": dns_status,
-            "gateway_rtt_ms": gw_ms,
-            "link_speed_mbps": link_mbps,
-            "vpn_active": vpn_val,
-            "retention_deleted": max(0, int(del_cur.rowcount or 0)),
-        }
+        return dict(observation, ok=True, counter_history_saved=not rw_conn.in_transaction,
+                    sample_kind="observed_counters",
+                    retention_deleted=max(0, int(del_cur.rowcount or 0)))
     except sqlite3.Error as exc:
         try:
             rw_conn.rollback()

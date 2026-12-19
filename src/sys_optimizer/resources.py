@@ -1,5 +1,6 @@
 """Process coalition intelligence, CPU usage deltas, orphan sweep, and alerts."""
 
+import errno
 import json
 import math
 import os
@@ -326,12 +327,82 @@ def detect_runaway_cpu(
     }
 
 
-def collect_processes(limit: int = 15) -> Dict[str, Any]:
+class _ObservedProcesses(dict):
+    """Public fields stay ranked; the current census is transient, not serialized.
+
+    A name dropping out of the top 15 is not a process exit. Keep only the
+    identifiers needed to answer one follow-up, not command lines, and do
+    not write a full process list into snapshots, the DB or the dashboard.
+    """
+    __slots__ = ("_observed_epoch", "_observed_monotonic", "_complete", "_names", "_bundles", "_pids")
+
+    def __init__(self, public, *, rows, complete, epoch, monotonic, uid):
+        super().__init__(public)
+        own = [r for r in rows if r["uid"] == uid]
+        self._observed_epoch = epoch
+        self._observed_monotonic = monotonic
+        self._complete = complete
+        self._pids = {r["pid"] for r in own}
+        self._bundles = {str(r["bundle_id"]).casefold() for r in own if r["bundle_id"]}
+        self._names = set()
+        for row in own:
+            for nm in (row["display_name"], *re.findall(r"/([^/]+\.app)/", row["comm"], re.I)):
+                self._names.add(str(nm).casefold().removesuffix(".app"))
+
+    def observe_quit(self, pending, now):
+        epoch = self._observed_epoch
+        request_epoch = pending.get("epoch")
+        # The cycle's telemetry epoch may predate a lengthy snapshot.
+        # Bound the actual decision age independently (also after suspend
+        # or a wall-clock change), without changing any quit-policy timing.
+        if (type(request_epoch) not in (int,float) or not 0 < request_epoch < epoch
+                or not -15 <= now - epoch <= 300 or not 0 <= time.time() - epoch <= 300
+                or not 0 <= time.monotonic() - self._observed_monotonic <= 300):
+            return {"state":"unavailable", "reason":"no_fresh_followup"}
+        name = str(pending.get("name") or "").strip().casefold().removesuffix(".app")
+        bundle = str(pending.get("bundle_id") or "").casefold()
+        recorded_pids = pending.get("pids")
+        pids = (set(recorded_pids) if isinstance(recorded_pids, list) and 0 < len(recorded_pids) <= 25
+                and all(type(p) is int and 1 < p <= 2**31-1 for p in recorded_pids) else set())
+        if (name and name in self._names) or (bundle and bundle in self._bundles):
+            return {"state":"still_running", "source":"observed_current_user_process",
+                    "observed_epoch":epoch}
+        if not self._complete:
+            return {"state":"unavailable", "reason":"incomplete_process_census"}
+        # PID may have been reused. Its continued presence alone cannot
+        # establish either that the target exited or that it is still running.
+        if not pids or pids.intersection(self._pids):
+            return {"state":"unavailable", "reason":"original_process_identity_unconfirmed"}
+        # A successful, syntactically complete ps result might still omit
+        # a row. A read-only process-group lookup corroborates absence for
+        # each recorded PID without sending any signal or reading content.
+        # A permission error, a reused PID or an unavailable syscall is not
+        # evidence of disappearance. Do not claim whole-app or RAM gains.
+        query = getattr(os, "getpgid", None)
+        if query is None:
+            return {"state":"unavailable", "reason":"pid_presence_unavailable"}
+        for pid in pids:
+            try:
+                query(pid)
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    continue
+                return {"state":"unavailable", "reason":"pid_presence_unavailable"}
+            return {"state":"unavailable", "reason":"original_pid_still_present"}
+        return {"state":"exit_observed", "source":"ps_absence_and_original_pids_confirmed_gone",
+                "verified_scope":"recorded_processes_at_observation_only",
+                "whole_app_termination_attributed":None, "observed_epoch":epoch}
+
+
+def collect_processes(limit: int = 15, *, observe_quit: bool = False) -> Dict[str, Any]:
     """Collect running processes, Mach phys_footprint, disk I/O, energy, and coalitions."""
     my_uid = os.getuid()
     coalition_map = _parse_lsappinfo()
 
-    rc, out, _ = run_cmd(
+    # Stamp the actual census acquisition, not subsequent per-process work:
+    # a delayed render or expensive rusage sweep cannot make an old sample fresh.
+    census_epoch, census_mono = (int(time.time()), time.monotonic()) if observe_quit else (None, None)
+    rc, out, probe_err = run_cmd(
         ["ps", "-axo", "pid=,ppid=,uid=,pcpu=,pmem=,rss=,etime=,state=,comm="],
         timeout=4.0,
     )
@@ -554,7 +625,7 @@ def collect_processes(limit: int = 15) -> Dict[str, Any]:
             label = bname
         top_single_label = f"{rss_mb}MB {label}"
 
-    return {
+    result = {
         "total_processes": len(raw_procs),
         "total_coalitions": len(groups),
         "top_apps": top_coalitions[:5],
@@ -566,6 +637,17 @@ def collect_processes(limit: int = 15) -> Dict[str, Any]:
         "top_single_label": top_single_label,
         "orphan_candidates": orphans,
     }
+    if not observe_quit:
+        return result
+    # A zero exit from ps with empty, partially parsed, or truncated
+    # output does not establish absence. Both launchd and our own live
+    # process must be present, and every nonempty input row must parse.
+    known = {r["pid"] for r in raw_procs}
+    census_complete = bool(rc == 0 and not (probe_err or "").strip() and
+        len(raw_procs) == len([ln for ln in out.splitlines() if ln.strip()]) == len(known)
+        and 1 in known and any(r["pid"] == os.getpid() and r["uid"] == my_uid for r in raw_procs))
+    return _ObservedProcesses(result, rows=raw_procs, complete=census_complete,
+                              epoch=census_epoch, monotonic=census_mono, uid=my_uid)
 
 
 def find_orphan_candidates(

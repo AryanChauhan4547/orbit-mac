@@ -1066,8 +1066,9 @@ def _weekly_observed_cycles(log_lines: Sequence[str], now: float) -> Tuple[List[
     return [by_time[t] for t in epochs], coverage
 
 
-def build_weekly_summary(log_lines: Sequence[str], pending_approvals: int = 0,
+def build_weekly_summary(log_lines: Sequence[str], pending_approvals: Optional[int] = None,
                          now: Optional[float] = None) -> Dict[str, Any]:
+    approvals = pending_approvals if type(pending_approvals) is int and pending_approvals >= 0 else None
     log_lines, coverage = _weekly_observed_cycles(log_lines, time.time() if now is None else now)
     # A live volume's free-space delta alone cannot establish causation.
     # The old auto_clean/dup_clean values mixed estimates with Trash moves.
@@ -1075,7 +1076,7 @@ def build_weekly_summary(log_lines: Sequence[str], pending_approvals: int = 0,
                         for k in ("exact", "image")}
     cache_staged = cleanup_bytes = observed_delta = delta_samples = legacy_events = 0
     ram_alerts = 0
-    ram_quits = []
+    ram_requests, ram_exits = [], []
     sec_alerts = 0
     sec_quarantines = []
     sec_by_cat: Dict[str, int] = {}
@@ -1092,6 +1093,12 @@ def build_weekly_summary(log_lines: Sequence[str], pending_approvals: int = 0,
             if re.fullmatch(r"(?:auto_clean|dup_clean|dup_img_clean):.+", token):
                 legacy_events += 1
                 continue
+            m = re.fullmatch(r"ram_guard_quit(?:_requested)?:([^:]+):([0-9]+)MB", token)
+            if m:
+                ram_requests.append({"name":m[1], "pre_request_footprint_mb":int(m[2])})
+            m = re.fullmatch(r"ram_guard_exit_observed:([^:]+)", token)
+            if m:
+                ram_exits.append({"name":m[1], "evidence":"matching_app_not_seen_and_recorded_pids_gone"})
             m = re.fullmatch(r"dup_(plan|staged):(exact|image):([0-9]+)files:([0-9]+)bytes", token)
             if m:
                 status = "planned" if m[1] == "plan" else "staged"
@@ -1110,10 +1117,6 @@ def build_weekly_summary(log_lines: Sequence[str], pending_approvals: int = 0,
                 delta_samples += 1
         if "ram_guard_alert:" in ln:
             ram_alerts += 1
-        m = re.search(r"ram_guard_quit:([^:]+):([0-9]+)MB", ln)
-        if m:
-            ram_quits.append({"name": m.group(1),
-                              "mb": int(m.group(2))})
         m = re.search(r"sec_alert:([^:]+):", ln)
         if m:
             sec_alerts += 1
@@ -1153,8 +1156,8 @@ def build_weekly_summary(log_lines: Sequence[str], pending_approvals: int = 0,
                          "min": min(frees) if frees else None},
         "battery_pct": {"first": batts[0] if batts else None,
                         "last": batts[-1] if batts else None},
-        "ram_guard": {"alerts": ram_alerts, "apps_quit": ram_quits,
-                      "quit_mb_total": sum(q["mb"] for q in ram_quits)},
+        "ram_guard": {"alerts": ram_alerts, "quit_requests":ram_requests, "apps_quit":None,
+                      "apps_observed_exited":ram_exits, "observed_original_process_exits":ram_exits, "quit_mb_total":None, "memory_gain_attributed_mb":None},
         "duplicates": {**{kind + "_" + field: value for kind, counts in duplicate_counts.items()
                            for field, value in counts.items()},
                        "exact_files": duplicate_counts["exact"]["staged_files"],
@@ -1166,9 +1169,11 @@ def build_weekly_summary(log_lines: Sequence[str], pending_approvals: int = 0,
                      "quarantine_count": len(sec_quarantines)},
         "crosscheck": {"skips": crosscheck_skips,
                        "dup_restored_files": dup_restored},
-        "pending_approvals": int(pending_approvals),
-        "manual_work_for_user": ("none" if not pending_approvals else
-                                 "review pending Tier-B approvals only"),
+        "pending_approvals": approvals,
+        "approval_count_status": "observed" if approvals is not None else "unavailable",
+        "approval_count_scope": "current_pending_database_records_all_risk_classes",
+        # This reporting path has no measurement of manual work or OS permission prompts.
+        "manual_work_for_user": "unknown",
     }
 
 
@@ -1185,7 +1190,7 @@ def weekly_summary_cycle(now: float, log_lines: Sequence[str],
                          state_path: str = PERF_PLUS_STATE,
                          summary_dir: Optional[str] = None,
                          notify_fn: Optional[Callable] = None,
-                         pending_approvals: int = 0) -> Dict[str, Any]:
+                         pending_approvals: Optional[int] = None) -> Dict[str, Any]:
     state = _load_state(state_path)
     last = float(state.get("last_weekly_summary_epoch") or 0)
     if last and now - last < WEEKLY_SUMMARY_SEC:
@@ -1212,8 +1217,11 @@ def weekly_summary_cycle(now: float, log_lines: Sequence[str],
         count = summary["storage"]["recorded_cleanup_bytes"]
         storage_note = ("Recorded cleanup: {} bytes removed or truncated.".format(count) if count
                         else "No confirmed file-removal total in these rows.")
-        notify_fn(titles[cov["status"]], "{}/{} five-minute intervals; {} Pending approvals: {}.".format(
-            cov["observed_intervals"], cov["expected_intervals"], storage_note, summary["pending_approvals"]))
+        approvals = summary["pending_approvals"]
+        approval_note = ("Database approval queue: {} pending.".format(approvals) if approvals is not None
+                         else "Database approval queue: count unavailable.")
+        notify_fn(titles[cov["status"]], "{}/{} five-minute intervals; {} {}".format(
+            cov["observed_intervals"], cov["expected_intervals"], storage_note, approval_note))
     state["last_weekly_summary_epoch"] = int(now)
     _save_state(state_path, state)
     return {"ran": True, "saved": True, "summary": summary, "path": path,
@@ -1909,6 +1917,13 @@ def _default_quit_runner(argv):
         return 1
 
 
+def ram_guard_followup_due(state_path=None):
+    """Only request a full-view exit observation on a tick with a pending request."""
+    state = _load_state(state_path or RAM_GUARD_STATE_FILE)
+    pending = state.get("pending_quit") if isinstance(state,dict) else None
+    return isinstance(pending,dict) and isinstance(pending.get("name"),str) and bool(pending["name"])
+
+
 def ram_guard_cycle(now: Optional[float] = None,
                     processes: Optional[Dict[str, Any]] = None,
                     pressure: Any = None, free_pct: Any = None,
@@ -1949,18 +1964,23 @@ def ram_guard_cycle(now: Optional[float] = None,
     actions: List[str] = []
     notes: List[str] = []
 
-    # Verify previous quit (process gone next cycle?)
+    # An accepted graceful-quit request is not an observed exit. Ranked
+    # lists and JSON (possibly cached) never establish process absence.
     pending = state.get("pending_quit") or {}
-    if pending.get("name"):
-        names = {_norm_app(r.get("name"))
-                 for r in (processes or {}).get("top_coalitions") or []}
-        if _norm_app(pending["name"]) not in names:
-            actions.append("ram_guard_verified:{}".format(
-                _clean_name(pending["name"])))
-        else:
-            actions.append("ram_guard_still_running:{}".format(
-                _clean_name(pending["name"])))
-        state.pop("pending_quit", None)
+    followup = None
+    if isinstance(pending, dict) and pending.get("name"):
+        from sys_optimizer.resources import _ObservedProcesses
+        followup = (processes.observe_quit(pending, now) if isinstance(processes, _ObservedProcesses)
+                    else {"state":"unavailable", "reason":"no_fresh_process_census"})
+        followup = dict(followup, name=pending["name"], request_epoch=pending.get("epoch"),
+                        request_footprint_mb=pending.get("mb"), memory_gain_attributed_mb=None)
+        phase = followup["state"]
+        tag = {"exit_observed":"ram_guard_exit_observed", "still_running":"ram_guard_still_running",
+               "unavailable":"ram_guard_quit_unverified"}[phase]
+        actions.append("{}:{}".format(tag,_clean_name(pending["name"])))
+        state["last_quit_observation"] = followup
+        if phase in ("exit_observed", "still_running"):
+            state.pop("pending_quit", None)
 
     prev_swap = parse_swap_bytes(prev_log_line or "")
     swap_delta = 0
@@ -2025,10 +2045,16 @@ def ram_guard_cycle(now: Optional[float] = None,
         if rc == 0:
             quit_done = candidate
             state["last_quit_epoch"] = int(now)
+            if isinstance(state.get("pending_quit"), dict) and followup:
+                # Do not attribute or silently lose the previous unresolved
+                # request if normal policy later selects another candidate.
+                state["last_superseded_unverified_quit"] = followup
             state["pending_quit"] = {
                 "name": candidate["display_name"], "epoch": int(now),
+                "bundle_id":candidate.get("bundle_id"),
+                "pids":[p for p in candidate.get("pids",[]) if type(p) is int and p>0],
                 "mb": candidate["phys_footprint_mb"]}
-            actions.append("ram_guard_quit:{}:{}MB".format(
+            actions.append("ram_guard_quit_requested:{}:{}MB".format(
                 _clean_name(candidate["display_name"]),
                 int(round(candidate["phys_footprint_mb"]))))
     elif candidate and dry_run:
@@ -2101,17 +2127,15 @@ def ram_guard_cycle(now: Optional[float] = None,
         body = "Free RAM {}%, pressure p={}.{}".format(
             free_int, pressure, culprit_txt)
         if quit_done:
-            body += " {} idle tha, band kar diya ({} MB free hoga).".format(
-                quit_done["display_name"],
-                int(round(quit_done["phys_footprint_mb"])))
+            body += " {}: graceful quit requested; exit and memory gain not yet verified.".format(
+                quit_done["display_name"])
         if protect_note:
             body += " " + protect_note
         notes.append(body)
     elif quit_done:
         notes.append(
-            "{} idle tha ({} MB), RAM tight hai isliye band kar diya.".format(
-                quit_done["display_name"],
-                int(round(quit_done["phys_footprint_mb"]))))
+            "{}: graceful quit requested under memory pressure; exit and memory gain not yet verified.".format(
+                quit_done["display_name"]))
     elif protect_note:
         notes.append(protect_note)
 
@@ -2125,7 +2149,8 @@ def ram_guard_cycle(now: Optional[float] = None,
             "alert_due": bool(alert_due), "candidate": candidate,
             "blocked_candidate": blocked_candidate,
             "protection": protection,
-            "quit": quit_done, "actions": actions, "notes": notes,
+            "quit": quit_done, "quit_requested": quit_done is not None, "quit_followup": followup,
+            "actions": actions, "notes": notes,
             "quiet": quiet, "dry_run": dry_run}
 
 

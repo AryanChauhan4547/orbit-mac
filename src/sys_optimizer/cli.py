@@ -38,6 +38,16 @@ from sys_optimizer.core import (
 _NOTIFY_DEDUP_STATE = os.path.join(SHARE_DIR, "notification_dedup.json")
 
 
+def _weekly_pending_approvals(conn) -> Optional[int]:
+    """Point-in-time count of all pending approval records, not manual work."""
+    try:
+        row = conn.execute("SELECT COUNT(*) FROM approvals WHERE status='pending'").fetchone()
+        value = row[0] if row is not None and len(row) == 1 else None
+    except Exception:
+        return None
+    return value if type(value) is int and value >= 0 else None
+
+
 def _startup_journal_recovery(cfg=None) -> Dict[str, Any]:
     """Transaction-journal recovery at startup, BEFORE any removal path.
 
@@ -48,7 +58,7 @@ def _startup_journal_recovery(cfg=None) -> Dict[str, Any]:
     try:
         from sys_optimizer import hardening as _hard
 
-        rec = _hard.journal_recover()
+        rec = _hard.journal_recover(cfg=cfg)
         if not isinstance(rec, dict) or any(
                 type(rec.get(key)) is not int or rec[key] < 0
                 for key in ("recovered", "unresolved")):
@@ -74,6 +84,21 @@ def _startup_journal_recovery(cfg=None) -> Dict[str, Any]:
                     unresolved=resolved["unresolved"], duplicate_staging=resolved["reason"])
     except Exception:
         return unavailable
+
+
+def _pause_with_pending_recovery(pause, recovery):
+    """An unresolved intent adds a stop; it must never weaken an existing one."""
+    if not isinstance(recovery, dict) or not recovery.get("unresolved"):
+        return pause
+    if pause.get("emergency_stop"):
+        return pause
+    gate = recovery.get("safety_gate")
+    if gate in ("emergency_stop", "emergency_disable_sentinel"):
+        return dict(pause, paused=True, emergency_stop=True, reason=gate)
+    if pause.get("paused"):
+        return pause
+    return dict(pause, paused=True, emergency_stop=False, safe_mode=True,
+                reason="safety_unverified:journal_unresolved")
 
 
 def _auto_actions_paused(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -326,13 +351,63 @@ def _quarantine_security_moves(sec_res: Optional[Dict[str, Any]],
     return actions
 
 
+def _cycle_measurements(housekeeping=None, dns=None, ram=None):
+    """Project bounded typed observations, never derive benefit from an action token."""
+    import math
+    hk = housekeeping if isinstance(housekeeping,dict) else {}
+    dns = dns if isinstance(dns,dict) else {}
+    ram = ram if isinstance(ram,dict) else {}
+    out = {}
+    if hk.get("ok") is True and hk.get("dry_run") is False:
+        before, after = hk.get("free_disk_before_bytes"), hk.get("free_disk_after_bytes")
+        if all(type(v) is int and v >= 0 for v in (before,after)):
+            out["volume_free_bytes"] = {"before":before, "after":after, "delta":after-before,
+                                        "scope":"whole_volume_not_attributed_to_action"}
+    if dns.get("triggered") is True:
+        a,b=dns.get("dns_before_ms"),dns.get("dns_after_ms")
+        if all(type(v) in (int,float) and 0 <= v < 60000 and math.isfinite(v) for v in (a,b)):
+            out["dns_latency_ms"] = {"before":a, "after":b, "delta":b-a,
+                                      "scope":"two_probes_not_causal_optimization_proof"}
+    f = ram.get("quit_followup")
+    if isinstance(f,dict):
+        value = None
+        if (f.get("state") == "exit_observed" and f.get("source") == "ps_absence_and_original_pids_confirmed_gone"
+                and f.get("verified_scope") == "recorded_processes_at_observation_only"):
+            value = ("exit_observed","recorded_original_processes_only")
+        elif f.get("state") == "still_running" and f.get("source") == "observed_current_user_process":
+            # Name or bundle may belong to a new instance after a relaunch.
+            value = ("matching_process_seen","current_user_match_not_original_pid_continuity")
+        elif f.get("state") == "unavailable":
+            value = ("unavailable","no_confirmed_followup")
+        if value:
+            out["ram_process_followup"] = {"state":value[0],"scope":value[1],"memory_gain_attributed_mb":None}
+    return out
+
+
+def _cycle_attempts(housekeeping=None, dns=None, ram=None):
+    """Known attempts only; missing tokens cannot undo a typed attempt."""
+    hk = housekeeping if isinstance(housekeeping,dict) else {}
+    dns = dns if isinstance(dns,dict) else {}
+    ram = ram if isinstance(ram,dict) else {}
+    out = {}
+    if hk.get("dry_run") is False:
+        out["housekeeping"] = "invoked_effect_not_inferred"
+    if dns.get("triggered") is True:
+        out["dns_cache_flush"] = ("reported_success" if dns.get("ok") is True else
+                                  "reported_failure" if dns.get("ok") is False else "outcome_unverified")
+    if ram.get("quit_requested") is True:
+        out["graceful_quit"] = "request_reported_not_termination"
+    return out
+
+
 def _write_cycle_lifecycle(now: float, actions: List[str],
                            paused: Optional[Dict[str, Any]] = None,
                            governor_state: Optional[str] = None,
                            journal_recovery: Optional[Dict] = None,
                            security_tiers: Optional[List[Dict]] = None,
-                           lifecycle_path: Optional[str] = None) -> bool:
-    """One lifecycle record per standard cycle, including paused cycles.
+                           lifecycle_path: Optional[str] = None, *, legacy_log_status="not_checked",
+                           measurements=None, attempted_operations=None) -> bool:
+    """Record standard/paused cycles reaching this reporting point, not early crashes.
 
     Previously only intelligence_cycle wrote a record, and only when
     not emergency-stopped; actual auto actions had no lifecycle trail.
@@ -341,21 +416,44 @@ def _write_cycle_lifecycle(now: float, actions: List[str],
         from sys_optimizer import intelligence as _intel
 
         paused = paused or {}
+        measures = measurements if isinstance(measurements,dict) else {}
+        attempted = attempted_operations if isinstance(attempted_operations,dict) else {}
+        if legacy_log_status not in ("observed_on_readback","readback_unconfirmed","write_failed"):
+            legacy_log_status = "not_checked"
+        # Some paused ticks still contain explicit/manual or earlier
+        # recovery work. A blanket rollback assertion would be false.
+        journal = journal_recovery if isinstance(journal_recovery,dict) else {}
+        safe_tokens = {"noop", "emergency_stop", "safe_mode", "dashboard_refreshed", "dashboard_refresh_failed"}
+        only_receipts = all(isinstance(a,str) and (a in safe_tokens or a.startswith("dns_repair_skipped:"))
+                            for a in actions)
+        no_action = (only_receipts and not attempted and not measures and
+                     not journal.get("recovered") and not journal.get("unresolved"))
         rec = _intel.lifecycle_record(
             "auto_cycle",
             {"observe": {"governor_state": governor_state},
              "analyze": {"paused": bool(paused.get("paused")),
                          "pause_reason": paused.get("reason")},
              "crosscheck": {"security_tiers": security_tiers or [],
-                            "journal_recovery": journal_recovery},
+                            "journal_recovery": journal_recovery,
+                            "journal_recovery_scope":"upstream_report_not_current_rollback_proof"},
              "act": ("paused:" + str(paused.get("reason"))
                      if paused.get("paused") else list(actions)),
-             "verify": "log_line_written",
-             "rollback": "trash_undo_manifests"},
+             "measure": {"status":"observations_present" if measures else "not_measured",
+                         "observations":measures},
+             "verify": {"legacy_cycle_log":legacy_log_status,
+                        "overall_optimization":"not_established_by_cycle_log"},
+             "rollback": {"status":"not_applicable" if no_action else "unverified",
+                          "scope":"reported_system_actions",
+                          "reason":"no_recorded_system_action" if no_action else "no_action_specific_rollback_evidence"}},
             now=now)
+        rec["evidence_schema"] = 2
+        # A late safety pause or earlier explicit manual action may coexist.
+        # Preserve the historical act field AND all reported actions.
+        rec["reported_actions"] = list(actions)
+        rec["attempted_operations"] = attempted
         if lifecycle_path:
-            return bool(_intel.append_lifecycle(rec, path=lifecycle_path))
-        return bool(_intel.append_lifecycle(rec))
+            return _intel.append_lifecycle(rec, path=lifecycle_path) is True
+        return _intel.append_lifecycle(rec) is True
     except Exception:
         return False
 
@@ -922,7 +1020,15 @@ def build_snapshot(
 
     def _collect_procs() -> None:
         try:
-            _proc_box["result"] = collect_processes(15)
+            # Reuse this tick's existing, complete ps enumeration only when
+            # a previous graceful-quit request needs verification. No extra
+            # process command, no full list in DB/JSON or manual read-only runs.
+            needs_followup = False
+            if mode == "run" and not read_only:
+                from sys_optimizer.perf_plus import ram_guard_followup_due
+                needs_followup = ram_guard_followup_due()
+            _proc_box["result"] = (collect_processes(15, observe_quit=True) if needs_followup
+                                   else collect_processes(15))
         except BaseException as _exc:  # re-raised on main thread below
             _proc_box["error"] = _exc
 
@@ -1256,6 +1362,8 @@ def _record_network_sample_fast(conn, snapshot: Dict[str, Any], deep: bool = Fal
         vpn_val = res.get("vpn_active")
         if dns_repair_block is None and not isinstance(cfg, dict):
             dns_repair_block = "safety_unverified:configuration_unavailable"
+        if dns_repair_block is None and res.get("counter_status") == "default_route_unavailable":
+            dns_repair_block = "default_route_unavailable"
         if (dns_repair_block is None and dns_ms is None and
                 res.get("dns_probe_status") not in ("timeout", "nxdomain", "resolver_failure")):
             # Disabled probes, invalid hostnames and absent observations are
@@ -1650,9 +1758,13 @@ def _print_section_text(mode: str, snapshot: Dict[str, Any], extra: Dict[str, An
         print(f"Primary   : {net.get('primary_interface')} | Gateway: {dr.get('gateway')} | MTU: {dr.get('mtu')}")
         print(f"DNS       : {', '.join(dns.get('primary_nameservers', [])) or 'none'} | Proxy active: {(net.get('proxy') or {}).get('proxy_active')}")
         print(f"Wi-Fi     : SSID={wifi.get('ssid')} BSSID={wifi.get('bssid')} Security={wifi.get('security')} (TCC redacted={wifi.get('redacted_fields')})")
-        print(f"Flows     : TCP={fl.get('tcp_total')} UDP={fl.get('udp_total')} External={fl.get('external_flow_count')} Errors={net.get('total_interface_errors')}")
+        def measured(v):
+            return "unavailable" if v is None else v
+        print(f"Flows     : TCP={measured(fl.get('tcp_total'))} UDP={measured(fl.get('udp_total'))} External={measured(fl.get('external_flow_count'))} Errors={measured(net.get('total_interface_errors'))}")
         for ic in net.get("active_interfaces", [])[:6]:
-            print(f"  - {ic['iface']:<8} {ic['status']:<8} mtu={ic['mtu']} private_mac={ic['private_mac_active']} RX={ic['rx_human']} TX={ic['tx_human']} errs={ic['rx_errors']+ic['tx_errors']}")
+            errs = (ic["rx_errors"] + ic["tx_errors"] if ic.get("rx_errors") is not None
+                    and ic.get("tx_errors") is not None else None)
+            print(f"  - {ic['iface']:<8} {ic['status']:<8} mtu={ic['mtu']} private_mac={ic['private_mac_active']} RX={ic['rx_human']} TX={ic['tx_human']} errs={measured(errs)}")
 
     elif mode == "applications":
         apps = snapshot.get("applications") or {}
@@ -2572,38 +2684,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         conn = open_writer_db()
 
         # Transaction-journal recovery first, before any removal /
-        # termination path in this process (fail-open).
+        # termination path in this process (unresolved evidence pauses auto actions).
         _journal_recovery = _startup_journal_recovery(cfg)
 
         if mode == "dev_cache":
             from sys_optimizer import perf_plus as _pp
 
-            _manifest = _pp.scan_dev_caches()
-            # Journal the known manifest moves (Trash dest predicted as
-            # ~/.Trash/<basename>; collision suffixes make recovery skip
-            # that entry, undo manifest still applies). Fail-open.
-            try:
-                from sys_optimizer import hardening as _hard_j
+            from sys_optimizer import hardening as _hard_j
+            def recovery_pending():
+                return (_journal_recovery.get("unresolved") != 0
+                        or _hard_j.legacy_journal_state() != "absent")
 
-                _hard_j.journal_begin(
-                    "", "dev_cache_confirm",
-                    [{"from": it.get("path"),
-                      "to": os.path.join(
-                          os.path.expanduser("~"), ".Trash",
-                          os.path.basename(
-                              str(it.get("path") or "").rstrip(os.sep)))}
-                     for it in (_manifest.get("items") or [])
-                     if it.get("path")])
-            except Exception:
-                _hard_j = None
-            try:
-                _res = _pp.apply_dev_cache_manifest(_manifest, confirm=True)
-            finally:
-                try:
-                    if _hard_j is not None:
-                        _hard_j.journal_complete()
-                except Exception:
-                    pass
+            _manifest = None if recovery_pending() else _pp.scan_dev_caches()
+            if _manifest is None or recovery_pending():
+                _res = {"ok": False, "applied": False, "moved": [],
+                        "reason": "pending_recovery", "recovery_status": _journal_recovery.get("status")}
+                print(json.dumps(_res, indent=2) if opts["json"] else
+                      "Dev-cache paused: prior recovery is unresolved. No files staged.")
+                return 1
+
+            # The cache writer journals its exact unique Trash destination before
+            # each rename. Never replace/retire an older legacy intent here with
+            # a second journal containing guessed basenames.
+            _res = _pp.apply_dev_cache_manifest(_manifest, confirm=True, cfg=cfg)
             if opts["json"]:
                 print(json.dumps(_res, indent=2))
             else:
@@ -2740,6 +2843,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         snap = build_snapshot(cfg, opts, ro_conn=conn, read_only=False)
         tel = snap["telemetry"]
         actions: List[str] = []
+        hk_res, _rg = {}, {}
 
         if mode == "self_heal":
             from sys_optimizer.self_heal import run_self_heal
@@ -2800,11 +2904,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # switch). Telemetry/governor observation above and snapshot
         # persistence below still run; explicit --clean heavy cleanup
         # is a manual invocation and stays allowed.
-        _pause = _auto_actions_paused(cfg)
-        if int((_journal_recovery or {}).get("unresolved") or 0) > 0:
-            _pause = {"paused": True, "emergency_stop": False,
-                      "safe_mode": True,
-                      "reason": "safety_unverified:journal_unresolved"}
+        _pause = _pause_with_pending_recovery(_auto_actions_paused(cfg), _journal_recovery)
         _paused = bool(_pause.get("paused"))
         _sec_tiers: List[Dict[str, Any]] = []
         if int((_journal_recovery or {}).get("recovered") or 0) > 0:
@@ -3075,6 +3175,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 for _tok in _hc.get("actions") or []:
                     if _tok not in actions:
                         actions.append(_tok)
+                late = _hc.get("journal_recovery") or {}
+                if late.get("unresolved"):
+                    if late != _journal_recovery:
+                        _journal_recovery = dict(_journal_recovery, later_check=late)
+                    _pause = _pause_with_pending_recovery(_pause, late)
+                    _paused = bool(_pause.get("paused"))
+                    token = "emergency_stop" if _pause.get("emergency_stop") else "safe_mode"
+                    if token not in actions:
+                        actions.append(token)
                 if _hc.get("safe_mode") and not _paused:
                     _paused = True
                     _pause = {"paused": True, "emergency_stop": False,
@@ -3168,17 +3277,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                             _dec["from"], _dec["to"]))
             except Exception:
                 pass
-            # Weekly auto-summary + pending Tier-B approvals surfacing
+            # Read the current approval queue and bounded activity log only
+            # when a report is due; neither establishes total manual work.
             try:
-                _pending = 0
-                try:
-                    _row = conn.execute(
-                        "SELECT COUNT(*) FROM approvals "
-                        "WHERE status='pending'").fetchone()
-                    _pending = int(_row[0]) if _row else 0
-                except Exception:
-                    pass
-                # Only read 2200 log lines when the summary is due.
                 try:
                     _ws_due = _pp_ac.weekly_summary_due(tel["epoch"])
                 except Exception:
@@ -3187,7 +3288,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     _ws = _pp_ac.weekly_summary_cycle(
                         tel["epoch"], read_recent_legacy_logs(limit=2200),
                         notify_fn=_deduped_notify_fn("weekly_summary", "low"),
-                        pending_approvals=_pending)
+                        pending_approvals=_weekly_pending_approvals(conn))
                     actions.extend(_ws.get("actions") or [])
             except Exception:
                 pass
@@ -3262,13 +3363,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif not _dash_res.get("ok"):
             actions.append("dashboard_refresh_failed")
 
-        # Lifecycle record for this cycle (incl. paused cycles).
-        _write_cycle_lifecycle(
-            tel["epoch"], actions, paused=_pause,
-            governor_state=gov_step.get("state"),
-            journal_recovery=_journal_recovery,
-            security_tiers=_sec_tiers)
-
         action_str = ",".join(actions) if actions else "noop"
         mem = tel["memory"]
         disk = tel["disk"]
@@ -3292,7 +3386,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                 prev_log_line=(_prev[0] if _prev else ""))
         except Exception:
             pass
-        append_legacy_log(log_line)
+        log_status = "write_failed"
+        try:
+            log_status = ("observed_on_readback" if append_legacy_log(log_line) is True
+                          else "readback_unconfirmed")
+        finally:
+            # Even failure gets an accurately scoped lifecycle record if that
+            # independent journal is available. Never claim the legacy line
+            # is written before the writer has actually read its result back.
+            evidence_saved = _write_cycle_lifecycle(
+                tel["epoch"], actions, paused=_pause, governor_state=gov_step.get("state"),
+                journal_recovery=_journal_recovery, security_tiers=_sec_tiers,
+                legacy_log_status=log_status, measurements=_cycle_measurements(hk_res,dns_outcome,_rg),
+                attempted_operations=_cycle_attempts(hk_res,dns_outcome,_rg))
+        snap["cycle_recording"] = {"legacy_cycle_log":log_status, "lifecycle_readback":evidence_saved}
 
         if opts["json"]:
             snap["actions"] = actions
@@ -3300,6 +3407,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps(snap, indent=2))
         elif opts["manual_mode"] or (sys.stdout.isatty() and not is_launched_by_launchd()):
             print(log_line)
+        if log_status != "observed_on_readback" or evidence_saved is not True:
+            sys.stderr.write("Cycle ran; its log or lifecycle record could not be confirmed.\n")
+            return 2
         return 0
     finally:
         if mode == "network_quality" and conn is not None:

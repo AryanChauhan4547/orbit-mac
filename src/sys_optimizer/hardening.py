@@ -44,69 +44,113 @@ def journal_complete(journal_path: str = JOURNAL_FILE) -> None:
         pass
 
 
-def journal_recover(journal_path: str = JOURNAL_FILE,
-                    restore_fn: Optional[Callable] = None) -> Dict[str, Any]:
-    """On startup: interrupted transaction -> rollback each entry whose
-    original is missing but trash/quarantine copy exists."""
+def legacy_journal_state(journal_path: Optional[str] = None) -> str:
+    """Only a definite missing entry is clear; do not follow links."""
     try:
-        with open(journal_path, encoding="utf-8") as fh:
-            rec = json.load(fh)
+        os.lstat(JOURNAL_FILE if journal_path is None else journal_path)
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "unavailable"
+    return "present"
+
+
+def _legacy_recovery_blocked(cfg):
+    try:
+        from sys_optimizer.cli import _auto_actions_paused
+        from sys_optimizer.core import destructive_blocked_reason
+        gate = _auto_actions_paused(cfg)
+        if not isinstance(gate, dict) or gate.get("paused") is not False:
+            return ((gate.get("reason") if isinstance(gate, dict) else None)
+                    or "recovery_safety_unverified")
+        return destructive_blocked_reason(cfg, require_explicit_flags=True)
+    except Exception:
+        return "recovery_safety_unverified"
+
+
+def journal_recover(journal_path: Optional[str] = None,
+                    restore_fn: Optional[Callable] = None, *, cfg=None) -> Dict[str, Any]:
+    """Inspect first. Only mutate pending legacy recovery in a verified active state."""
+    journal_path = JOURNAL_FILE if journal_path is None else journal_path
+    try:
+        fd = os.open(journal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("not a regular journal")
+            with open(fd, encoding="utf-8", closefd=False) as fh:
+                rec = json.load(fh)
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         return {"recovered": 0, "status": "no_journal", "unresolved": 0}
     except (OSError, ValueError):
-        # Corrupt journal: keep it, report unresolved so destructive
-        # callers fail closed instead of proceeding blind.
-        return {"recovered": 0, "status": "journal_unreadable",
-                "unresolved": 1}
-    if not isinstance(rec, dict) or not isinstance(
-            rec.get("entries"), list):
-        return {"recovered": 0, "status": "journal_corrupt",
-                "unresolved": 1}
-    restored, skipped, unresolved_entries = 0, 0, []
-    for entry in rec.get("entries") or []:
-        if not isinstance(entry, dict):
-            unresolved_entries.append(entry)
+        return {"recovered": 0, "status": "journal_unreadable", "unresolved": 1}
+    if not isinstance(rec, dict) or not isinstance(rec.get("entries"), list):
+        return {"recovered": 0, "status": "journal_corrupt", "unresolved": 1}
+    entries = rec["entries"]
+    restored, skipped, outstanding = 0, 0, []
+
+    def pause_if_needed(remaining):
+        reason = _legacy_recovery_blocked(cfg)
+        if reason:
+            # Keep all original intent, including after a partial attempt.
+            return {"status": "legacy_recovery_paused", "safety_gate": reason,
+                    "action": rec.get("action"), "recovered": restored,
+                    "skipped": skipped, "unresolved": max(1, len(outstanding) + remaining)}
+        return None
+
+    paused = pause_if_needed(len(entries))
+    if paused:
+        return paused
+    for index, entry in enumerate(entries):
+        if (not isinstance(entry, dict) or any(
+                not isinstance(entry.get(k), str) or not entry[k] or chr(0) in entry[k]
+                for k in ("from", "to"))):
+            outstanding.append(entry)
             skipped += 1
             continue
         original, moved = entry.get("from"), entry.get("to")
-        if original and moved and not os.path.exists(original) \
-                and os.path.exists(moved):
+        if original and moved and not os.path.exists(original) and os.path.exists(moved):
             try:
-                os.makedirs(os.path.dirname(original) or ".", exist_ok=True)
-                if restore_fn:
-                    restore_fn(moved, original)
-                else:
-                    shutil.move(moved, original)
+                parent = os.path.dirname(original) or "."
+                if not os.path.isdir(parent):
+                    paused = pause_if_needed(len(entries) - index)
+                    if paused:
+                        return paused
+                    os.makedirs(parent, exist_ok=True)
+                paused = pause_if_needed(len(entries) - index)
+                if paused:
+                    return paused
+                (restore_fn or shutil.move)(moved, original)
                 if os.path.exists(original):
                     restored += 1
                 else:
-                    unresolved_entries.append(entry)
+                    outstanding.append(entry)
                     skipped += 1
             except OSError:
-                unresolved_entries.append(entry)
+                outstanding.append(entry)
                 skipped += 1
         elif original and os.path.exists(original):
-            skipped += 1  # already in place: resolved, nothing to do
-        elif original and moved and not os.path.exists(moved):
-            # Neither copy exists: cannot resolve; keep for audit.
-            unresolved_entries.append(entry)
-            skipped += 1
+            skipped += 1  # historical format: entry already in place
         else:
-            unresolved_entries.append(entry)
+            outstanding.append(entry)
             skipped += 1
-    if unresolved_entries:
-        # Never delete the journal while entries are unresolved.
-        rec["entries"] = unresolved_entries
+    paused = pause_if_needed(0)
+    if paused:
+        return paused
+    if outstanding:
+        rec["entries"] = outstanding
         rec["status"] = "recovery_incomplete"
         try:
             _write_json(journal_path, rec)
         except OSError:
             pass
-        return {"recovered": restored, "skipped": skipped,
-                "unresolved": len(unresolved_entries),
-                "status": "recovery_incomplete",
-                "action": rec.get("action")}
+        return {"recovered": restored, "skipped": skipped, "unresolved": len(outstanding),
+                "status": "recovery_incomplete", "action": rec.get("action")}
     journal_complete(journal_path)
+    if legacy_journal_state(journal_path) != "absent":
+        return {"recovered": restored, "skipped": skipped, "unresolved": 1,
+                "status": "journal_retirement_unconfirmed", "action": rec.get("action")}
     return {"recovered": restored, "skipped": skipped, "unresolved": 0,
             "status": "rolled_back", "action": rec.get("action")}
 
@@ -439,13 +483,23 @@ def hardening_cycle(now: Optional[float] = None,
                     cfg: Optional[Dict] = None) -> Dict[str, Any]:
     """Startup/cycle hook: journal recovery + safe-mode check. Fail-safe."""
     actions = []
-    rec = journal_recover()
+    rec = journal_recover(cfg=cfg)
     if rec.get("recovered"):
         actions.append("journal_recovered:{}".format(rec["recovered"]))
-    compat = macos_compatibility()
-    if not compat["supported"]:
-        safe_mode_activate("macos_incompatible:{}".format(compat["version"]))
-    if safe_mode_active():
+    if rec.get("status") == "legacy_recovery_paused":
+        actions.append("journal_recovery_paused")
+    try:
+        compat = macos_compatibility()
+    except Exception:
+        compat = None
+    if not isinstance(compat, dict):
+        compat = {"supported": False, "version": "unknown"}
+    if type(compat.get("supported")) is not bool:
+        compat = dict(compat, supported=False)
+    if not compat["supported"] and not safe_mode_active():
+        safe_mode_activate("macos_incompatible:{}".format(compat.get("version", "unknown")))
+    safe = safe_mode_active() or not compat["supported"]
+    if safe:
         actions.append("safe_mode")
-    return {"actions": actions, "safe_mode": safe_mode_active(),
-            "macos": compat}
+    return {"actions": actions, "safe_mode": safe, "macos": compat,
+            "journal_recovery": rec}

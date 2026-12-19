@@ -4,12 +4,14 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from sys_optimizer import hardening as h  # noqa: E402
 
 
 class JournalTest(unittest.TestCase):
+    @mock.patch.object(h, "macos_compatibility", lambda: {"supported": True, "version": "fixture"})
     def test_interrupted_transaction_rolls_back(self):
         with tempfile.TemporaryDirectory() as d:
             original = os.path.join(d, "orig.txt")

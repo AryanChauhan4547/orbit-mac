@@ -154,6 +154,21 @@ def query_db_summary(db_path: str = DB_PATH) -> Dict[str, Any]:
             "SELECT epoch, iface, dns_latency_ms, gateway_rtt_ms, link_speed_mbps, vpn_active FROM network_samples ORDER BY id DESC LIMIT 1"
         ).fetchone()
         latest_net = dict(latest_net_row) if latest_net_row else None
+        # A valid latency probe can outlive missing interface counters.
+        # This bounded cache has no peer addresses and never fills byte rates.
+        partial_row = conn.execute(
+            "SELECT updated_ts, ttl_sec, payload_json FROM kv_cache WHERE key=?",
+            ("orbit_network_partial_observation_v1",),
+        ).fetchone()
+        if (partial_row and 0 <= now - partial_row["updated_ts"] <= partial_row["ttl_sec"]
+                and (not latest_net or partial_row["updated_ts"] > latest_net["epoch"])):
+            try:
+                partial = json.loads(partial_row["payload_json"])
+                if (isinstance(partial, dict) and partial.get("sample_kind") == "partial_probe"
+                        and partial.get("epoch") == partial_row["updated_ts"]):
+                    latest_net = partial
+            except (ValueError, TypeError):
+                pass
 
         # Daily latency baseline & daily 8-point self-test from kv_cache
         daily_lat = None

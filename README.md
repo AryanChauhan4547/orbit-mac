@@ -174,7 +174,7 @@ Uninstall cleanly (preserves `history.db` and backups by default; pass `--purge`
 Strictly additive release: nothing existing removed or changed in meaning; log format preserved, new data only appended.
 
 1. **Culprit naming** — when memory pressure ≥2, free RAM <30%, or swap grows ≥64 MB, the 5-minute log line appends `culprit=Name:MB,cpu=%` (top coalition by phys_footprint). Never auto-kills. `orbit --culprit`
-2. **Dev-cache cleaner** — `orbit --dev-cache` dry-run manifest (DerivedData, Homebrew/Yarn/npm/uv caches, node_modules >30 days in clean git projects; allowlist + age + git-dirty gates + budget). `--confirm` moves to Trash with an undo manifest. Never unlinks.
+2. **Dev-cache cleaner** — `orbit --dev-cache` dry-run manifest (DerivedData, Homebrew/Yarn/npm/uv caches, node_modules >30 days in clean git projects; allowlist + age + git-dirty gates + budget). `--confirm` moves to Trash with an undo manifest. Never unlinks. If a previous transaction is still awaiting recovery, confirmed dev-cache cleanup stops before staging. Startup and later-cycle recovery retain the original legacy journal while emergency/safe mode is active or supported-platform/safety evidence is unavailable. This admission check does not prove the identity of files in historical journals.
 3. **Tier-A auto-clean** — regenerable junk auto-removed every 6h (2 GB budget, weekly 10 GB), Trash + undo, logged as `actions=auto_clean:<size>`. Tier B (Docker/Colima images, APFS snapshots, duplicates, old Trash) is approval-only. Tier C never: documents, Photos, project source, protected logs, git-dirty, recent, system files.
 4. **Watchdog** — independent LaunchAgent alerts once per episode if the Orbit log is silent >15 min. `orbit --watchdog`
 5. **Log rotation** — rotates >5 MB, keeps 4 gz.
@@ -290,3 +290,19 @@ network jitter/packet-loss diagnostics (report-only), self-healing
 incremental index. Emergency stop: `PERF_PLUS_EMERGENCY_STOP=1` pauses
 all automatic actions. Requirement tracking: `docs/MASTER_REQUIREMENTS.md`.
 DMG unsigned (no Apple Developer credentials): right-click → Open.
+
+### Reading scheduled-cycle evidence
+
+For cycles that reach the reporting step, the UI/CLI keeps the existing single-line
+log and appends a separate versioned JSONL record. A readback confirms the record
+is visible in the file; it is not proof of durability after a power loss, of faster
+performance, or of a successful rollback. Older records are not reinterpreted.
+
+`reported_actions` lists what the cycle reported, including actions before a late
+pause. The `measure` field carries only available, scoped observations, such as
+two DNS probes or a whole-volume free-space change; neither by itself establishes
+that Orbit caused the change. For RAM, a new poll can confirm that all originally
+tracked process IDs are gone. It cannot establish how much memory Orbit freed.
+When a rollback was not observed, the record says **unverified**, or **not
+applicable** if no system action was recorded. A prior journal recovery report
+is not proof of rollback for the current cycle.

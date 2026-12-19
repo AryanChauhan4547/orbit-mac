@@ -55,3 +55,7 @@ Observed on Apple M3 (`RELEASE_ARM64_T8122`, macOS `27.2.1` build `26B131`, Pyth
   the 7-day evaluation (~2026-12-25) remain open.
 - dashboard.html was still stale (2026-12-10) at the Dec 19 morning
   live check; regeneration gap tracked separately.
+
+
+### Weekly approval-count evidence
+A new weekly report can show a current database count for all pending approvals (all risk classes), including an observed zero. The notification names this database queue; independent Security Guard review records are not included. If that read fails, it shows the count as unavailable. Neither the queue count nor even complete seven-day activity-log coverage measures all work or permission prompts handled by the user. `manual_work_for_user` remains `unknown`; historical reports are not rewritten.

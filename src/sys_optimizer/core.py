@@ -289,6 +289,7 @@ def destructive_blocked_reason(
     env: Optional[Dict[str, Any]] = None,
     sentinel_path: str = EMERGENCY_DISABLE_FILE,
     safe_mode_path: str = SAFE_MODE_FILE,
+    *, require_explicit_flags: bool = False,
 ) -> Optional[str]:
     """Fail-closed gate for every destructive operation.
 
@@ -297,23 +298,33 @@ def destructive_blocked_reason(
     state blocks destructive actions; read-only/report/notify paths
     do not consult this gate and keep working.
     """
+    def parse(value):
+        # A recorded recovery intent must not move files on an explicitly
+        # empty safety field. Other consumers keep their historic flag format.
+        if require_explicit_flags and (not isinstance(value, (bool, int, float, str))
+                or (isinstance(value, str) and not value.strip())):
+            return None
+        return _flag_state(value)
+
     try:
         if is_emergency_disabled(cfg, sentinel_path=sentinel_path):
             return "emergency_stop"
         env = os.environ if env is None else env
         for key in ("PERF_PLUS_EMERGENCY_STOP", "ORBIT_EMERGENCY_DISABLE"):
             if key in env:
-                state = _flag_state(env.get(key))
+                state = parse(env.get(key))
                 if state is None:
                     return "safety_unverified:bad_env_flag"
                 if state:
                     return "emergency_stop"
-        if cfg is not None and "PERF_PLUS_EMERGENCY_STOP" in cfg:
-            state = _flag_state(cfg.get("PERF_PLUS_EMERGENCY_STOP"))
-            if state is None:
-                return "safety_unverified:bad_cfg_flag"
-            if state:
-                return "emergency_stop"
+        for key in (("PERF_PLUS_EMERGENCY_STOP", "ORBIT_EMERGENCY_DISABLE")
+                    if require_explicit_flags else ("PERF_PLUS_EMERGENCY_STOP",)):
+            if cfg is not None and key in cfg:
+                state = parse(cfg[key])
+                if state is None:
+                    return "safety_unverified:bad_cfg_flag"
+                if state:
+                    return "emergency_stop"
         try:
             with open(safe_mode_path, encoding="utf-8") as fh:
                 safe = json.load(fh)
@@ -323,7 +334,7 @@ def destructive_blocked_reason(
             return "safety_unverified:safe_mode_unreadable"
         if not isinstance(safe, dict) or "active" not in safe:
             return "safety_unverified:safe_mode_corrupt"
-        active = _flag_state(safe.get("active"))
+        active = parse(safe.get("active"))
         if active is None:
             return "safety_unverified:safe_mode_corrupt"
         if active:
@@ -601,26 +612,42 @@ def read_recent_legacy_logs(limit: int = 30, log_path: str = LOG_FILE) -> List[s
         return []
 
 
-def append_legacy_log(log_line: str, log_path: str = LOG_FILE, max_lines: int = 200) -> None:
-    """Append v1 single-line log and atomically cap to max_lines."""
+def append_legacy_log(log_line: str, log_path: str = LOG_FILE, max_lines: int = 200) -> bool:
+    """Keep the same capped v1 lines; confirm the visible replacement by readback."""
+    if not isinstance(log_line,str) or "\n" in log_line or "\r" in log_line:
+        raise ValueError("legacy log requires one line")
     parent = os.path.dirname(os.path.abspath(log_path))
     os.makedirs(parent, exist_ok=True)
-    # Bounded memory: retain at most max_lines-1 existing non-blank lines
-    # (deque drops older lines as it streams) plus the new line.
     keep: Any = deque(maxlen=max_lines - 1) if max_lines >= 1 else []
-    if os.path.isfile(log_path):
-        try:
-            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                for ln in f:
-                    if ln.strip():
-                        keep.append(ln.rstrip("\n"))
-        except OSError:
-            keep = deque(maxlen=max_lines - 1) if max_lines >= 1 else []
+    previous_file = None
+    try:
+        # An unreadable/damaged prior log is not an empty log. Leave
+        # its bytes untouched rather than atomically replacing history.
+        with open(log_path, "r", encoding="utf-8") as fh:
+            st = os.fstat(fh.fileno())
+            previous_file = (st.st_dev,st.st_ino)
+            for line in fh:
+                if line.strip():
+                    keep.append(line.rstrip("\n"))
+    except FileNotFoundError:
+        if os.path.lexists(log_path):
+            raise
     lines = list(keep)
     lines.append(log_line)
-    if max_lines >= 1 and len(lines) > max_lines:
-        lines = lines[-max_lines:]
     atomic_write_text(log_path, "\n".join(lines) + "\n", mode=0o644)
+    try:
+        with open(log_path, "r", encoding="utf-8") as fh:
+            st = os.fstat(fh.fileno())
+            # A capped file may already contain exactly these lines. A
+            # silent no-op cannot be credited as an observed replacement.
+            if (st.st_dev,st.st_ino) == previous_file:
+                return False
+            for expected in lines:
+                if fh.readline(len(expected) + 2) != expected + "\n":
+                    return False
+            return fh.read(1) == ""
+    except (OSError, UnicodeError):
+        return False
 
 
 def is_launched_by_launchd() -> bool:

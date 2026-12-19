@@ -73,17 +73,44 @@ def append_lifecycle(rec: Dict[str, Any], path: str = LIFECYCLE_FILE,
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         if os.path.isfile(path) and os.path.getsize(path) > max_bytes:
-            with open(path, encoding="utf-8", errors="ignore") as fh:
+            with open(path, "rb") as fh:
                 lines = fh.readlines()
+            if lines and not lines[-1].endswith(b"\n"):
+                return False  # retain a torn prior record, including at rotation
             keep = lines[len(lines) // 2:]
             tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
+            with open(tmp, "wb") as fh:
                 fh.writelines(keep)
             os.replace(tmp, path)
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
-        return True
-    except OSError:
+        raw = (json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8")
+        with open(path, "a+b") as fh:
+            before_size = os.fstat(fh.fileno()).st_size
+            if before_size:
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    return False  # do not join bytes to a torn previous record
+                fh.seek(0,os.SEEK_END)
+            if fh.write(raw) != len(raw):
+                return False
+            fh.flush()
+            offset = fh.tell() - len(raw)
+            written = os.fstat(fh.fileno())
+            if offset < before_size or written.st_size < before_size + len(raw):
+                return False
+        # Bound this read to our one record, not the complete JSONL. A
+        # regular readback is not a power-loss/durable-media guarantee.
+        with open(path, "rb") as check:
+            current = os.fstat(check.fileno())
+            if (current.st_dev,current.st_ino) != (written.st_dev,written.st_ino):
+                return False
+            if offset:
+                check.seek(offset-1)
+                if check.read(1) != b"\n":
+                    return False
+            else:
+                check.seek(0)
+            return check.read(len(raw)) == raw
+    except (OSError, ValueError, TypeError):
         return False
 
 

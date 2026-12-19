@@ -8,7 +8,7 @@ import unittest
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(REPO_ROOT, "src"))
 sys.path.insert(0, os.path.join(REPO_ROOT, "src", "orbit_ui"))
-from sys_optimizer import dashboard, intelligence as intel  # noqa: E402
+from sys_optimizer import dashboard, network, intelligence as intel  # noqa: E402
 import server as orbit_server  # noqa: E402
 
 H = 3600
@@ -239,9 +239,9 @@ def _history():
                     "disk_used_bytes": (200 + i) * 1024 ** 3,
                     "disk_cap_pct": 40, "battery_pct": 90 - i,
                     "health_score": 85})
-    net = [{"epoch": 1000000 + i * H, "dns_latency_ms": 5,
-            "gateway_rtt_ms": 3, "rx_bytes": i * 3600000,
-            "tx_bytes": i * 1800000} for i in range(30)]
+    net = [{"iface": "en0", "quality_source": network.COUNTER_SOURCE, "epoch": 1000000 + i * 300, "dns_latency_ms": 5,
+            "gateway_rtt_ms": 3, "rx_bytes": i * 300000,
+            "tx_bytes": i * 150000} for i in range(30)]
     return {"telemetry": tel, "network": net, "cleanup_events": []}
 
 
@@ -276,6 +276,8 @@ class DashboardBuilderTest(unittest.TestCase):
             {"epoch": 0, "rx_bytes": 1000, "tx_bytes": 0},
             {"epoch": 10, "rx_bytes": 2000, "tx_bytes": 0},
             {"epoch": 20, "rx_bytes": 500, "tx_bytes": 0}]}  # reset
+        for row in hist["network"]:
+            row.update(iface="en0", quality_source=network.COUNTER_SOURCE)
         g = dashboard.build_history_graphs(hist)
         self.assertEqual(len(g["network_rx_bytes_per_sec"]["points"]), 1)
 

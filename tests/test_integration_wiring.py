@@ -50,12 +50,30 @@ class LoopHarness(unittest.TestCase):
     def run_cycle(self, argv=(), emergency=False, safe=False,
                   journal_recovered=0, security_result=None, journal_error=None,
                   writer=None, persist_fn=None, snapshot_fn=None, cfg=None,
-                  telemetry_valid=True, housekeeping_result=None):
+                  telemetry_valid=True, housekeeping_result=None, legacy_writer=None,
+                  lifecycle_writer=None, expected_rc=0, quiet_actions=False, weekly_fn=None,
+                  legacy_recover_fn=None, hardening_fn=None):
         self.order = []
         self.log_lines = []
         self.lifecycle = []
-        tmp = tempfile.mkdtemp()
-        self.tmp = tmp
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        tmp = self.tmp = work.name
+        write_jsonl = intelligence.append_lifecycle
+        self.legacy_path = os.path.join(tmp,"fixture-legacy.log")
+        self.lifecycle_path = os.path.join(tmp,"fixture-lifecycle.jsonl")
+
+        def write_legacy(line):
+            self.order.append("legacy_log")
+            self.log_lines.append(line)
+            return (legacy_writer(line) if legacy_writer is not None
+                    else core.append_legacy_log(line,self.legacy_path))
+
+        def write_event(rec,**kw):
+            self.order.append("lifecycle_record")
+            self.lifecycle.append(rec)
+            return (lifecycle_writer(rec) if lifecycle_writer is not None
+                    else write_jsonl(rec,path=self.lifecycle_path))
 
         def mark(name, result):
             def _fn(*a, **k):
@@ -71,7 +89,7 @@ class LoopHarness(unittest.TestCase):
             # Same notification twice, only the number changes.
             notify_fn("Orbit Weekly", "freed 100 MB this week")
             notify_fn("Orbit Weekly", "freed 250 MB this week")
-            return {"actions": ["weekly_summary"]}
+            return {"actions": [] if quiet_actions else ["weekly_summary"]}
 
         patches = [
             mock.patch.dict(os.environ, {"SYSOPT_FLOCK_HELD": "1"}),
@@ -81,8 +99,7 @@ class LoopHarness(unittest.TestCase):
             mock.patch.object(cli, "build_snapshot",
                               side_effect=lambda *a, **k: (snapshot_fn or _snapshot)()),
             mock.patch.object(cli, "_persist_snapshot", side_effect=persist_fn),
-            mock.patch.object(cli, "append_legacy_log",
-                              side_effect=self.log_lines.append),
+            mock.patch.object(cli, "append_legacy_log",side_effect=write_legacy),
             mock.patch.object(cli, "read_recent_legacy_logs", return_value=[]),
             mock.patch.object(cli, "record_cleanup_event"),
             mock.patch.object(cli, "_NOTIFY_DEDUP_STATE",
@@ -117,7 +134,7 @@ class LoopHarness(unittest.TestCase):
                                   "colima": {"running": False}})),
             mock.patch.object(resources, "perform_orphan_sweep",
                               side_effect=mark("orphan",
-                                               {"actions": ["orphan:1"]})),
+                                               {"actions": [] if quiet_actions else ["orphan:1"]})),
             mock.patch.object(resources, "perform_pressure_alert",
                               side_effect=mark("pressure", {"actions": []})),
             mock.patch.object(resources, "perform_idle_app_warning",
@@ -161,7 +178,7 @@ class LoopHarness(unittest.TestCase):
             mock.patch.object(perf_plus, "governor_auto_decision",
                               return_value={"switch": False, "state": {}}),
             mock.patch.object(perf_plus, "weekly_summary_cycle",
-                              side_effect=weekly),
+                              side_effect=weekly_fn or weekly),
             mock.patch.object(perf_plus, "ram_guard_cycle",
                               side_effect=mark("ram_guard",
                                                {"actions": []})),
@@ -182,10 +199,9 @@ class LoopHarness(unittest.TestCase):
                                                {"actions": []})),
             mock.patch.object(
                 intelligence, "append_lifecycle",
-                side_effect=lambda rec, **k: self.lifecycle.append(rec)
-                or True),
+                side_effect=write_event),
             mock.patch.object(hardening, "journal_recover",
-                              side_effect=journal_error if journal_error is not None else
+                              side_effect=(journal_error if journal_error is not None else legacy_recover_fn) or
                               mark("journal_recover", {
                                   "recovered": journal_recovered, "unresolved": 0,
                                   "status": "rolled_back"})),
@@ -193,7 +209,7 @@ class LoopHarness(unittest.TestCase):
                               return_value=safe),
             mock.patch.object(hardening, "macos_compatibility",
                               return_value={"supported": True}),
-            mock.patch.object(hardening, "hardening_cycle",
+            mock.patch.object(hardening, "hardening_cycle", side_effect=hardening_fn,
                               return_value={"actions": [],
                                             "safe_mode": safe}),
             mock.patch.object(hardening, "QUARANTINE_DIR",
@@ -225,7 +241,7 @@ class LoopHarness(unittest.TestCase):
             "send_notification": resources._send_macos_notification,
         }
         rc = cli.main(list(argv))
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, expected_rc)
         self.assertEqual(len(self.log_lines), 1)
         return self.log_lines[0]
 

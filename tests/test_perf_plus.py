@@ -399,7 +399,8 @@ class RamGuardTests(unittest.TestCase):
             r, notes, quits = self.cycle(tmp)
             # Safari quit (allowlisted+idle); Cursor protected despite bigger
             self.assertEqual(len(quits), 1)
-            self.assertIn("ram_guard_quit:Safari:1800MB", r["actions"])
+            self.assertIn("ram_guard_quit_requested:Safari:1800MB", r["actions"])
+            self.assertTrue(r["quit_requested"]); self.assertIsNone(r["quit_followup"])
             self.assertEqual(
                 quits[0],
                 ["/usr/bin/osascript", "-e",
@@ -481,14 +482,16 @@ class RamGuardTests(unittest.TestCase):
             self.assertIn("ram_guard_alert:25%", r["actions"])
             self.assertEqual(notes, [])
 
-    def test_pending_quit_verified_next_cycle(self):
+    def test_top_ranked_subset_does_not_verify_previous_quit(self):
         with tempfile.TemporaryDirectory() as tmp:
             r, _, quits = self.cycle(tmp)
             self.assertEqual(len(quits), 1)
             gone = self.procs([self.procs()["top_coalitions"][1]])
             r2, _, _ = self.cycle(tmp, now=self.NOW + 300, processes=gone,
                                   free_pct=50)
-            self.assertIn("ram_guard_verified:Safari", r2["actions"])
+            self.assertIn("ram_guard_quit_unverified:Safari", r2["actions"])
+            self.assertIsNone(r2["quit_followup"]["memory_gain_attributed_mb"])
+            self.assertIn("pending_quit", pp._load_state(os.path.join(tmp,"rg_state.json")))
 
     def test_codex_chatgpt_notify_only_never_quit(self):
         rows = [
@@ -714,7 +717,9 @@ class DuplicateCleanerTests(unittest.TestCase):
         ]
         s = pp.build_weekly_summary(lines, now=WEEK_END)
         self.assertEqual(s["ram_guard"]["alerts"], 1)
-        self.assertEqual(s["ram_guard"]["quit_mb_total"], 1800)
+        self.assertIsNone(s["ram_guard"]["quit_mb_total"])
+        self.assertEqual(s["ram_guard"]["quit_requests"],[{"name":"Safari","pre_request_footprint_mb":1800}])
+        self.assertEqual(s["ram_guard"]["apps_observed_exited"],[])
         self.assertEqual(s["duplicates"]["exact_files"], 0)
         self.assertEqual(s["duplicates"]["image_files"], 0)
         self.assertEqual(s["storage"]["legacy_unverified_events"], 3)

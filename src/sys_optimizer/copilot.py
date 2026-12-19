@@ -574,7 +574,7 @@ def answer_question(
             net = snap.get("network") or {}
             dr = net.get("default_route") or {}
             ev = [_ev("network", f"primary={net.get('primary_interface')}, gateway={dr.get('gateway')}, flows={net.get('flows', {}).get('external_flow_count')}", now_iso)]
-            ans = f"Network summary: primary={net.get('primary_interface', 'en0')}, gateway={dr.get('gateway', 'run --network')}, packet_capture=disabled."
+            ans = f"Network summary: primary={(net.get('primary_interface') or 'unavailable')}, gateway={dr.get('gateway', 'run --network')}, packet_capture=disabled."
             conf, cmds, tier = (0.85 if net else 0.65), ["sysopt --network"], "READ_ONLY"
         elif intent == "rosetta_compat":
             compat = snap.get("compatibility") or {}
