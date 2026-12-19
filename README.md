@@ -98,20 +98,20 @@ ORBIT is engineered for **real, measurable, Apple-Silicon-safe reliability** —
 
 ### Option 1 — One-Click macOS App (`.dmg`)
 
-1. Download **`ORBIT-2.2.0-macOS.dmg`** from [Releases](https://github.com/AryanChauhan4547/orbit-mac/releases/latest).
+1. Download **`ORBIT-2.2.0-macOS.dmg`** from [Releases](https://github.com/AryanChauhanDev/orbit-mac/releases/latest).
 2. Open the DMG and drag **`ORBIT.app`** to **Applications** (or double-click it directly — right-click → **Open** once if Gatekeeper prompts for an unsigned open-source app).
 3. `ORBIT.app` automatically sets up `~/.local/bin/sysopt`, the 300s LaunchAgent, and opens your live **ORBIT 2.1 Web Dashboard**.
 
 ### Option 2 — One-Line Terminal Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AryanChauhan4547/orbit-mac/main/scripts/quick-install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/AryanChauhanDev/orbit-mac/main/scripts/quick-install.sh | bash
 ```
 
 ### Option 3 — Clone & Install Manually
 
 ```bash
-git clone https://github.com/AryanChauhan4547/orbit-mac.git
+git clone https://github.com/AryanChauhanDev/orbit-mac.git
 cd orbit-mac
 
 # Preview installation without modifying your system
