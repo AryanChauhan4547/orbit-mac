@@ -38,7 +38,7 @@ from sys_optimizer.core import (
 _NOTIFY_DEDUP_STATE = os.path.join(SHARE_DIR, "notification_dedup.json")
 
 
-def _startup_journal_recovery() -> Dict[str, Any]:
+def _startup_journal_recovery(cfg=None) -> Dict[str, Any]:
     """Transaction-journal recovery at startup, BEFORE any removal path.
 
     Previously journal_recover() only ran inside hardening_cycle(), which
@@ -58,7 +58,21 @@ def _startup_journal_recovery() -> Dict[str, Any]:
         # automatic actions; ordinary observation remains available.
         if not rec["unresolved"] and rec.get("status") not in ("no_journal", "rolled_back"):
             return unavailable
-        return rec
+        if rec["unresolved"]:
+            return rec
+        from sys_optimizer import perf_plus as _pp
+        stage = _pp.recover_pending_dup_stage(dry_run=True)
+        if stage["reason"] == "no_pending":
+            return rec
+        from sys_optimizer.core import destructive_blocked_reason
+        blocked = destructive_blocked_reason(cfg)
+        if not stage["ok"] or blocked:
+            return dict(rec, status="stage_recovery_paused", unresolved=1,
+                        duplicate_staging=stage["reason"], safety_gate=blocked)
+        resolved = _pp.recover_pending_dup_stage(cfg=cfg)
+        return dict(rec, status="rolled_back" if resolved["ok"] else "stage_recovery_incomplete",
+                    recovered=rec["recovered"] + resolved["changed"],
+                    unresolved=resolved["unresolved"], duplicate_staging=resolved["reason"])
     except Exception:
         return unavailable
 
@@ -2543,7 +2557,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         # Transaction-journal recovery first, before any removal /
         # termination path in this process (fail-open).
-        _journal_recovery = _startup_journal_recovery()
+        _journal_recovery = _startup_journal_recovery(cfg)
 
         if mode == "dev_cache":
             from sys_optimizer import perf_plus as _pp

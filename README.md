@@ -266,7 +266,10 @@ audit record in the undo manifest. Skips are logged
 Duplicate hardening after the 2026-12-18 incident: first run after
 update is report-only; visual, audio and document similarity are always report-only.
 Legacy `PERF_PLUS_DUP_VISUAL=1` cannot enable removal. Only a verified,
-byte-exact duplicate with a distinct readable retained copy may be staged in Trash. The
+byte-exact duplicate with a distinct readable retained copy may be staged in Trash.
+The original identity and private Trash destination are journaled before any move.
+If a batch is interrupted, Orbit checks the pending record before new automatic
+work. It never overwrites a recreated original; uncertain entries remain pending. The
 incident files are auto-restored from Trash by Orbit itself
 (`orbit --dup-undo`, also runs in the loop; log `dup_restore:<n>files`)
 — no manual Put Back needed.

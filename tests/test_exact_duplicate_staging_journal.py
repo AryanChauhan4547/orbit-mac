@@ -1,0 +1,151 @@
+"""Temporary generated files only. Exercise both sides of write-ahead staging."""
+import json
+import os
+from pathlib import Path
+import sys
+from unittest import mock
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from sys_optimizer import cli, core, hardening, perf_plus as pp
+import test_duplicate_similarity_policy as similarity_fixtures
+
+
+class ExactDuplicateJournal(unittest.TestCase):
+    def setUp(self):
+        self.fixture = similarity_fixtures.SimilarityPolicy()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        f = self.fixture
+        self.original = f.write("Downloads/dupe.png", similarity_fixtures.solid_rgb_png(90))
+        self.keeper = f.write("Documents/keep.png", similarity_fixtures.solid_rgb_png(90))
+        self.undo = f.base/"undo"; self.trash = f.base/"Trash"; self.pending = self.undo/pp.DUP_STAGE_PENDING
+
+    def cycle(self):
+        return self.fixture.cycle({})
+
+    def recover(self, dry=False):
+        return pp.recover_pending_dup_stage(str(self.undo), str(self.fixture.home), str(self.trash), dry_run=dry)
+
+    def fail_at_final(self):
+        write = pp._write_cache_undo
+        def fail(path, data):
+            if data.get("stage_status") == "verified":
+                raise OSError("fixture: final journal disk full")
+            return write(path, data)
+        with mock.patch.object(pp, "_write_cache_undo", side_effect=fail):
+            result = self.cycle()
+        self.assertFalse(result["ok"]); self.assertEqual(result["reason"], "final_journal_unconfirmed")
+        self.assertEqual(result["staged_bytes"], len(self.keeper.read_bytes()))  # observed
+        self.assertEqual(result["committed_staged_bytes"], 0)
+        self.assertFalse(result["journal_complete"])
+        self.assertNotIn("undo_manifest", result)
+        self.assertTrue(self.pending.is_file()); self.assertFalse(self.original.exists())
+        return json.loads(self.pending.read_text())
+
+    def test_initial_undo_directory_or_first_write_unavailable_moves_nothing(self):
+        self.undo.write_text("keep me")
+        out = self.cycle()
+        self.assertFalse(out["ok"]); self.assertEqual(out["reason"], "stage_journal_prepare_failed")
+        self.assertTrue(self.original.is_file()); self.assertEqual(self.undo.read_text(), "keep me")
+        self.undo.unlink()
+        with mock.patch.object(pp, "_create_dup_intent", side_effect=OSError("disk full")):
+            again = self.cycle()
+        self.assertFalse(again["ok"]); self.assertTrue(self.original.is_file())
+        self.assertFalse(any(p.is_file() for p in self.trash.rglob("*")))
+
+    def test_durable_intent_precedes_move_and_exact_completed_manifest_can_undo(self):
+        rename = pp._rename_dup_restore_exclusive
+        def observed(src, dst):
+            if src == str(self.original):
+                before = json.loads(self.pending.read_text())
+                self.assertEqual(before["stage_status"], "prepared")
+                first = before["planned"][0]
+                self.assertEqual(first["to"], dst); self.assertEqual(first["from"], src)
+                self.assertEqual(first["file_identity"], list(pp._path_identity(src)))
+                self.assertEqual(first["sha256"], pp._sha256_file(src))
+            return rename(src,dst)
+        with mock.patch.object(pp, "_rename_dup_restore_exclusive", side_effect=observed):
+            out = self.cycle()
+        self.assertTrue(out["ok"]); self.assertFalse(self.pending.exists())
+        self.assertEqual(self.recover()["reason"], "no_pending")
+        manifest = Path(out["undo_manifest"])
+        self.assertTrue(pp.restore_dup_manifest(str(manifest))["ok"])
+        self.assertEqual(self.original.read_bytes(), self.keeper.read_bytes())
+
+    def test_final_write_failure_preview_and_recovery_retry_without_overwriting(self):
+        initial = self.fail_at_final()
+        dest = Path(initial["planned"][0]["to"]); self.assertTrue(dest.is_file())
+        self.assertTrue(self.recover(dry=True)["ok"])
+        self.assertFalse(self.original.exists()); self.assertTrue(self.pending.exists())
+        self.original.write_text("new independent original")
+        blocked = self.recover()
+        self.assertFalse(blocked["ok"]); self.assertGreater(blocked["unresolved"], 0)
+        self.assertEqual(self.original.read_text(), "new independent original")
+        self.assertTrue(dest.exists()); self.assertTrue(self.pending.exists())
+        self.original.rename(self.fixture.base/"preserved-new-original")
+        done = self.recover()
+        self.assertTrue(done["ok"]); self.assertEqual(done["changed"], 1)
+        self.assertFalse(self.pending.exists()); self.assertFalse(dest.exists())
+        self.assertEqual(self.original.read_bytes(), self.keeper.read_bytes())
+        self.assertEqual(self.recover()["reason"], "no_pending")
+
+    def test_late_stage_conflict_is_not_overwritten(self):
+        rename = pp._rename_dup_restore_exclusive
+        def race(src,dst):
+            if src == str(self.original):
+                Path(dst).write_text("independent late arrival")
+            return rename(src,dst)
+        with mock.patch.object(pp, "_rename_dup_restore_exclusive", side_effect=race):
+            out = self.cycle()
+        self.assertTrue(out["ok"]); self.assertEqual(out["moved"], [])
+        self.assertEqual(out["crosscheck_skips"][0]["reason"], "trash_destination_occupied")
+        self.assertEqual(self.original.read_bytes(), self.keeper.read_bytes())
+        self.assertEqual(next(p for p in self.trash.rglob("*") if p.is_file()).read_text(),"independent late arrival")
+
+    def test_replaced_staged_file_or_malformed_marker_cannot_be_adopted(self):
+        record = self.fail_at_final()
+        dest = Path(record["planned"][0]["to"])
+        newer = self.fixture.base/"newfile"; newer.write_bytes(self.keeper.read_bytes()); newer.replace(dest)
+        self.assertFalse(self.recover()["ok"])
+        self.assertFalse(self.original.exists()); self.assertTrue(dest.is_file())
+        self.pending.write_text("{}")
+        self.assertFalse(self.recover()["ok"]); self.assertTrue(self.pending.exists())
+
+    def test_startup_inactive_journal_preserves_pause_and_default_safe_retry(self):
+        self.fail_at_final()
+        recover = pp.recover_pending_dup_stage
+        def local(dry_run=False, cfg=None):
+            return recover(str(self.undo), str(self.fixture.home), str(self.trash), dry_run=dry_run, cfg=cfg)
+        with mock.patch.object(hardening, "journal_recover", return_value={"status":"no_journal","recovered":0,"unresolved":0}), \
+                mock.patch.object(pp, "recover_pending_dup_stage", side_effect=local), \
+                mock.patch.object(core, "destructive_blocked_reason", return_value="emergency_stop"):
+            out = cli._startup_journal_recovery({})
+        self.assertGreater(out["unresolved"], 0); self.assertFalse(self.original.exists())
+        with mock.patch.object(hardening, "journal_recover", return_value={"status":"no_journal","recovered":0,"unresolved":0}), \
+                mock.patch.object(pp, "recover_pending_dup_stage", side_effect=local), \
+                mock.patch.object(core, "destructive_blocked_reason", return_value=None):
+            resolved = cli._startup_journal_recovery({})
+        self.assertEqual(resolved["unresolved"],0); self.assertEqual(resolved["recovered"],1)
+        self.assertTrue(self.original.is_file())
+
+    def test_pending_recovery_rejects_changed_path_and_fresh_emergency(self):
+        record = self.fail_at_final()
+        dest = Path(record["planned"][0]["to"])
+        with mock.patch.object(pp, "_destructive_blocked", return_value="emergency_stop"):
+            self.assertFalse(self.recover()["ok"])
+        self.assertTrue(dest.exists()); self.assertFalse(self.original.exists())
+        outside = self.fixture.base/"out-of-scope"
+        record["planned"][0]["from"] = str(outside)
+        self.pending.write_text(json.dumps(record))
+        self.assertFalse(self.recover()["ok"]); self.assertTrue(dest.exists()); self.assertFalse(outside.exists())
+
+    def test_final_manifest_keeps_an_occupied_original_retryable(self):
+        result = self.cycle(); self.assertTrue(result["journal_complete"])
+        self.original.write_text("new independent contents")
+        r = pp.restore_dup_manifest(result["undo_manifest"])
+        self.assertFalse(r["ok"]); self.assertGreater(r["pending"], 0)
+        self.assertEqual(self.original.read_text(), "new independent contents")
+        self.original.rename(self.fixture.base/"saved-external-original")
+        self.assertTrue(pp.restore_dup_manifest(result["undo_manifest"])["ok"])
+        self.assertEqual(self.original.read_bytes(), self.keeper.read_bytes())

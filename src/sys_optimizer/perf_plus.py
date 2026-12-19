@@ -2462,6 +2462,225 @@ def plan_image_dup_removal(images, dhash_fn=None, dims_fn=None,
     return keep, remove, len(hashed)
 
 
+DUP_STAGE_PENDING = "dup-stage-inflight.json"
+DUP_STAGE_FORMAT = "orbit-exact-stage-v1"
+
+
+def _fsync_folder(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _create_dup_intent(path, record):
+    """Claim an immutable, complete pre-move journal without overwriting one."""
+    folder = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=".dup-intent-", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(record, fh, separators=(",", ":"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.link(tmp, path)
+        _fsync_folder(folder)
+    finally:
+        os.unlink(tmp)
+
+
+def _clean_dup_path(path, root):
+    """Within an explicitly supplied root, no relative/symlink path components."""
+    if not isinstance(path, str) or not os.path.isabs(path) or chr(0) in path:
+        return False
+    base = os.path.abspath(root)
+    if path != os.path.normpath(path) or os.path.commonpath((path, base)) != base or path == base:
+        return False
+    parent = os.path.dirname(path)
+    return os.path.realpath(parent) == os.path.normpath(os.path.join(os.path.realpath(base), os.path.relpath(parent, base)))
+
+
+def _read_dup_intent(path, home, trash):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022
+                or st.st_size > 16 * 1024 ** 2):
+            raise ValueError("invalid journal")
+        data = json.load(fh)
+    name = data.get("batch") if isinstance(data, dict) else None
+    if (not isinstance(name, str) or not re.fullmatch(r"Orbit-dup-[A-Za-z0-9_-]+", name)
+            or data.get("format") != DUP_STAGE_FORMAT or not isinstance(data.get("planned"), list)
+            or not 0 < len(data["planned"]) <= DUP_MAX_FILES_PER_RUN):
+        raise ValueError("invalid journal")
+    slot = os.path.join(os.path.abspath(trash), name)
+    seen = set()
+    for i, row in enumerate(data["planned"]):
+        if not isinstance(row, dict):
+            raise ValueError("invalid entry")
+        src, dst, identity, digest = (row.get(k) for k in ("from", "to", "file_identity", "sha256"))
+        if (not _clean_dup_path(src, home) or _protected_parent_hit(src, home)
+                or not _clean_dup_path(dst, trash)
+                or dst != os.path.join(slot, "{}-{}".format(i, os.path.basename(src)))
+                or src in seen or not isinstance(identity, list) or len(identity) != 5
+                or not all(type(n) is int for n in identity) or not stat.S_ISREG(identity[2])
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError("unverified entry")
+        seen.add(src)
+    return data
+
+
+def recover_pending_dup_stage(undo_dir=UNDO_DIR, home=HOME, trash_dir=None, dry_run=False, cfg=None):
+    """Resolve only this writer's persistent exact-copy intents. Never replace a path."""
+    pending = os.path.join(undo_dir, DUP_STAGE_PENDING)
+    trash = os.path.abspath(trash_dir or os.path.join(home, ".Trash"))
+    result = {"ok": True, "changed": 0, "unresolved": 0, "actions": []}
+    try:
+        os.lstat(pending)
+    except FileNotFoundError:
+        return dict(result, reason="no_pending")
+    except OSError:
+        return dict(result, ok=False, unresolved=1, reason="stage_journal_unavailable")
+    try:
+        data = _read_dup_intent(pending, home, trash)
+    except (OSError, ValueError, TypeError):
+        return dict(result, ok=False, unresolved=1, reason="stage_journal_unavailable")
+    if dry_run:
+        return dict(result, reason="would_check_stage", pending=len(data["planned"]))
+    problems = []
+    for row in data["planned"]:
+        orig, stage = row["from"], row["to"]
+        expected = tuple(row["file_identity"])
+        try:
+            original_id, staged_id = _path_identity(orig), _path_identity(stage)
+            if original_id == expected and _sha256_file(orig) == row["sha256"]:
+                # The stage was not attempted, conflicted, or has already been
+                # rolled back. Never unlink an unrelated occupied stage path.
+                if staged_id == expected:
+                    raise ValueError("both_paths_occupied")
+                continue
+            if os.path.lexists(orig):
+                raise ValueError("original_occupied")
+            if staged_id != expected or _sha256_file(stage) != row["sha256"]:
+                raise ValueError("staged_item_unverified")
+            if not os.path.isdir(os.path.dirname(orig)):
+                raise ValueError("original_parent_missing")
+            blocked = _destructive_blocked(cfg)
+            if blocked:
+                raise ValueError("recovery_paused:" + str(blocked))
+            _rename_dup_restore_exclusive(stage, orig)
+            if (_path_identity(orig) != expected or _sha256_file(orig) != row["sha256"]
+                    or os.path.lexists(stage)):
+                raise ValueError("restore_unverified")
+            result["changed"] += 1
+        except (OSError, ValueError) as exc:
+            problems.append({"from": orig, "reason": str(exc)})
+    if result["changed"]:
+        result["actions"] = ["dup_stage_rollback:{}files".format(result["changed"])]
+    if problems:
+        return dict(result, ok=False, unresolved=len(problems), reason="stage_recovery_incomplete", errors=problems)
+    try:
+        # The marker stays discoverable through every interrupted recovery.
+        archive = os.path.join(undo_dir, "dup-recovered-" + data["batch"] + ".json")
+        _rename_dup_restore_exclusive(pending, archive)
+        _fsync_folder(undo_dir)
+    except OSError:
+        return dict(result, ok=False, unresolved=1, reason="stage_recovery_archive_failed")
+    return dict(result, reason="stage_recovered")
+
+
+def _stage_exact_candidates(rows, home, trash, undo_dir, now, hash_fn, cfg):
+    """Write the complete source/destination identity map before the first move."""
+    out = {"ok": False, "staged_bytes": 0, "committed_staged_bytes": 0, "journal_complete": False,
+           "moved": [], "errors": [], "crosscheck_skips": [], "actions": []}
+    pending = os.path.join(undo_dir, DUP_STAGE_PENDING)
+    def stop(reason, exc=None):
+        out.update(reason=reason)
+        if exc is not None:
+            out["errors"].append({"reason": reason, "error": str(exc)})
+        out["actions"].append("dup_stage_blocked:" + reason)
+        return out
+    try:
+        undo_dir, trash, home = (os.path.abspath(p) for p in (undo_dir, trash, home))
+        pending = os.path.join(undo_dir, DUP_STAGE_PENDING)
+        os.makedirs(undo_dir, mode=0o700, exist_ok=True)
+        parent_stat = os.lstat(undo_dir)
+        if (not stat.S_ISDIR(parent_stat.st_mode) or parent_stat.st_uid != os.getuid()
+                or parent_stat.st_mode & 0o022 or os.path.lexists(pending)):
+            return stop("stage_journal_pending_or_unverified")
+        os.makedirs(trash, mode=0o700, exist_ok=True)
+        if os.path.islink(trash):
+            return stop("trash_directory_unverified")
+        slot = tempfile.mkdtemp(prefix="Orbit-dup-", dir=trash)
+        device = os.stat(slot).st_dev
+        planned = []
+        for r in rows[:DUP_MAX_FILES_PER_RUN]:
+            src, keeper, digest = r["path"], r.get("keep_path"), r.get("sha256")
+            identity = _path_identity(src)
+            if (not identity or not stat.S_ISREG(identity[2]) or identity[0] != device
+                    or type(r.get("size_bytes")) is not int or r["size_bytes"] != identity[3]
+                    or not _clean_dup_path(src, home) or not _clean_dup_path(keeper, home)
+                    or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                out["crosscheck_skips"].append({"path": src, "reason": "plan_unverified"})
+                continue
+            planned.append({"from": src, "to": os.path.join(slot, "{}-{}".format(len(planned), os.path.basename(src))),
+                            "keep_path": keeper, "file_identity": list(identity), "sha256": digest,
+                            "size_bytes": r.get("size_bytes"), "kind": "exact"})
+        if not planned:
+            os.rmdir(slot)  # only our fresh, empty staging directory
+            return dict(out, ok=True)
+        record = {"format": DUP_STAGE_FORMAT, "batch": os.path.basename(slot), "epoch": int(now),
+                  "stage_status": "prepared", "planned": planned, "moved": []}
+        _create_dup_intent(pending, record)
+    except (OSError, ValueError, TypeError) as exc:
+        return stop("stage_journal_prepare_failed", exc)
+    scheduled = [entry["from"] for entry in planned]
+    for entry in planned:
+        src, dst, keep = entry["from"], entry["to"], entry["keep_path"]
+        try:
+            gate = crosscheck_removal(src, expected_size=entry["size_bytes"], expected_hash=entry["sha256"],
+                                      keep_path=keep, scheduled_paths=scheduled, now=now, home=home,
+                                      scope="dup", hash_fn=hash_fn)
+            if not gate["ok"]:
+                out["crosscheck_skips"].append({"path": src, "reason": gate["skip_reason"], "checks": gate["checks"]})
+                continue
+            blocked = _destructive_blocked(cfg)
+            if blocked or list(gate["file_identity"]) != entry["file_identity"] or _path_identity(src) != gate["file_identity"]:
+                out["crosscheck_skips"].append({"path": src, "reason": blocked or "identity_changed_before_move"})
+                if blocked:
+                    break
+                continue
+            try:
+                _rename_dup_restore_exclusive(src, dst)
+            except FileExistsError:
+                out["crosscheck_skips"].append({"path": src, "reason": "trash_destination_occupied"})
+                continue
+            post = crosscheck_postcheck(dst, src, keep, expected_identity=gate["file_identity"],
+                                        expected_hash=entry["sha256"], keep_hash=entry["sha256"], hash_fn=hash_fn)
+            if not post["ok"]:
+                return stop("postcheck_failed_recovery_pending")
+            out["moved"].append(dict(entry, crosscheck=gate["checks"], postcheck=post))
+            out["staged_bytes"] += entry["size_bytes"]  # observed, even if later commit fails
+        except (OSError, ValueError, TypeError) as exc:
+            return stop("stage_move_unresolved", exc)
+    try:
+        record.update(stage_status="verified", moved=out["moved"], crosscheck_skips=out["crosscheck_skips"],
+                      restore_expected={str(i): row["file_identity"] for i, row in enumerate(out["moved"])})
+        # A crash before the final exclusive rename leaves the original
+        # pre-move identity map discoverable under its single well-known name.
+        _write_cache_undo(pending, record)
+        _fsync_folder(undo_dir)
+        final = os.path.join(undo_dir, "dup-undo-" + record["batch"] + ".json")
+        _rename_dup_restore_exclusive(pending, final)
+        _fsync_folder(undo_dir)
+    except OSError as exc:
+        return stop("final_journal_unconfirmed", exc)
+    out.update(ok=True, undo_manifest=final, journal_complete=True, committed_staged_bytes=out["staged_bytes"])
+    if out["moved"]:
+        out["actions"].append("dup_staged:exact:{}files:{}bytes".format(len(out["moved"]), out["staged_bytes"]))
+    return out
+
+
 def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
                     home: str = HOME,
                     state_path: str = PERF_PLUS_STATE,
@@ -2546,61 +2765,16 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
         if rows:
             result["actions"].append("dup_plan:{}:{}files:{}bytes".format(kind, len(rows), size))
     if exact_remove and not report_only:
-        trash_dir = trash_dir or os.path.join(HOME, ".Trash")
-        moved, errors, skips = [], [], []
-        scheduled = [r["path"] for r in exact_remove]
-        for r in exact_remove:
-            path = r["path"]
-            gate = crosscheck_removal(
-                path, expected_size=r.get("size_bytes"),
-                expected_hash=r.get("sha256"),
-                keep_path=r.get("keep_path"),
-                scheduled_paths=scheduled, now=now, home=home,
-                scope="dup", hash_fn=hash_fn)
-            if not gate["ok"]:
-                skips.append({"path": path,
-                              "reason": gate["skip_reason"],
-                              "checks": gate["checks"]})
-                continue
-            try:
-                dest = _trash_move(path, trash_dir)
-                post = crosscheck_postcheck(
-                    dest, path, r.get("keep_path"), expected_hash=gate.get("sha256"),
-                    keep_hash=gate["checks"].get("keep_sha256"), hash_fn=hash_fn)
-                if not post["ok"]:
-                    errors.append({"path": path,
-                                   "error": "postcheck_failed_restored:{}"
-                                   .format(post["restored"])})
-                    continue
-                moved.append({"from": path, "to": dest,
-                              "size_bytes": int(r.get("size_bytes") or 0),
-                              "kind": "exact",
-                              "keep_path": r.get("keep_path"),
-                              "crosscheck": gate["checks"],
-                              "postcheck": post})
-            except OSError as exc:
-                errors.append({"path": path, "error": str(exc)})
-        result["crosscheck_skips"] = skips
-        if skips:
-            result["actions"].append(
-                "crosscheck_skip:{}".format(len(skips)))
-        os.makedirs(undo_dir, exist_ok=True)
-        undo_path = os.path.join(
-            undo_dir, "dup-undo-{}.json".format(time.strftime(
-                "%Y%m%d-%H%M%S", time.localtime(now))))
-        with open(undo_path, "w", encoding="utf-8") as fh:
-            json.dump({"epoch": int(now), "moved": moved,
-                       "crosscheck_skips": result.get("crosscheck_skips",
-                                                      []),
-                       "restore": "Move each 'to' back to 'from'."},
-                      fh, indent=2)
-        if moved:
-            result["staged_bytes"] = sum(entry["size_bytes"] for entry in moved)
-            result["actions"].append("dup_staged:exact:{}files:{}bytes".format(
-                len(moved), result["staged_bytes"]))
-        result["moved"] = moved
-        result["errors"] = errors
-        result["undo_manifest"] = undo_path
+        staged = _stage_exact_candidates(exact_remove, home, trash_dir or os.path.join(home, ".Trash"),
+                                         undo_dir, now, hash_fn, cfg)
+        for key, value in staged.items():
+            if key != "actions":
+                result[key] = value
+        result["actions"].extend(staged["actions"])
+        if staged["crosscheck_skips"]:
+            result["actions"].append("crosscheck_skip:{}".format(len(staged["crosscheck_skips"])))
+        if not staged["ok"]:
+            return result  # failed/unresolved work must not consume the weekly cadence
     if not dry_run:
         state["last_dup_clean_epoch"] = int(now)
         state["dup_crosscheck_v1"] = int(now)
@@ -4327,6 +4501,7 @@ def restore_dup_manifest(manifest_path: str,
         return {"ok": False, "reason": "manifest_unreadable", **empty}
     if not isinstance(data, dict):
         return {"ok": False, "reason": "manifest_invalid", **empty}
+    exact_stage = data.get("format") == DUP_STAGE_FORMAT
     history = data.get("restore_result")
     history = history if isinstance(history, dict) else {}
     prior_restored = history.get("restored", [])
@@ -4399,7 +4574,8 @@ def restore_dup_manifest(manifest_path: str,
             staged = os.lstat(src)
         except FileNotFoundError:
             if recorded is not None:
-                if _path_identity(dst) == recorded:
+                if (_path_identity(dst) == recorded and
+                        (not exact_stage or _sha256_file(dst) == entry.get("sha256"))):
                     reconciled.append({"from": dst, "to": src})
                 else:
                     queue_retry(idx, dst, "previous_move_unverified")
@@ -4419,20 +4595,34 @@ def restore_dup_manifest(manifest_path: str,
         if recorded is None or _path_identity(src) != recorded:
             queue_retry(idx, dst, "staged_identity_changed")
             continue
+        if exact_stage and _sha256_file(src) != entry.get("sha256"):
+            queue_retry(idx, dst, "staged_content_changed")
+            continue
         if os.path.lexists(dst):
-            skipped.append({"from": dst, "reason": "original_exists"})
+            if exact_stage:
+                queue_retry(idx, dst, "original_exists")
+            else:
+                skipped.append({"from": dst, "reason": "original_exists"})
             continue
         try:
-            os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+            if exact_stage and not os.path.isdir(os.path.dirname(dst)):
+                queue_retry(idx, dst, "original_parent_missing")
+                continue
+            if not exact_stage:
+                os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
             if _path_identity(src) != recorded:
                 queue_retry(idx, dst, "staged_identity_changed")
                 continue
             try:
                 _rename_dup_restore_exclusive(src, dst)
             except FileExistsError:
-                skipped.append({"from": dst, "reason": "original_exists"})
+                if exact_stage:
+                    queue_retry(idx, dst, "original_exists")
+                else:
+                    skipped.append({"from": dst, "reason": "original_exists"})
                 continue
-            if _path_identity(dst) != recorded or os.path.lexists(src):
+            if (_path_identity(dst) != recorded or os.path.lexists(src)
+                    or (exact_stage and _sha256_file(dst) != entry.get("sha256"))):
                 queue_retry(idx, dst, "previous_move_unverified")
                 continue
         except OSError as exc:
@@ -4469,11 +4659,16 @@ def restore_dup_manifest(manifest_path: str,
 
 def dup_restore_cycle(undo_dir: str = UNDO_DIR,
                       notify_fn: Optional[Callable] = None,
-                      dry_run: bool = False
+                      dry_run: bool = False, home: str = HOME, trash_dir=None
                       ) -> Dict[str, Any]:
     """Preview/restore known incident manifests; distinguish skipped from complete."""
     actions, results = [], []
     ok = True
+    stage = recover_pending_dup_stage(undo_dir=undo_dir, home=home, trash_dir=trash_dir, dry_run=dry_run)
+    if stage["reason"] != "no_pending":
+        results.append({"manifest": DUP_STAGE_PENDING, "result": stage})
+        actions.extend(stage["actions"])
+        ok = stage["ok"]
     for name in DUP_INCIDENT_MANIFESTS:
         path = os.path.join(undo_dir, name)
         try:
