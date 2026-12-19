@@ -204,7 +204,7 @@ Additive update on top of Perf-Plus; existing alerts/thresholds unchanged.
 
 - **Tier-A SSD auto-clean** every 6h (2 GB budget, weekly 10 GB): aged (>30d) regenerable caches only — Xcode DerivedData, Homebrew/Yarn/npm/uv/pip caches, old logs, node_modules in clean git projects. Trash + undo manifest, logged `auto_clean:<size>`. Tier B (Docker images, APFS snapshots, old Trash) approval-only. Tier C never: documents, Photos, source, git-dirty, recent, system.
 - **Exact duplicates:** all file types in all non-hidden user folders (Downloads/Desktop/Documents/Pictures/Movies/Music/others), same size + same SHA-256, no minimum size — KB files included. Keep one (Documents > Pictures > Desktop > Movies > Music > Downloads, then oldest), Trash the rest + undo. Weekly deep scan, max 2 GB / 1000 files per run, log `dup_clean:<n>files:<size>`.
-- **Image visual duplicates:** dHash perceptual hash (strict, hamming <=5/64), keep highest resolution then largest. Log `dup_img_clean:<n>:<size>`. If image decode is unavailable, exact-hash only.
+- **Visually similar images:** reported as candidates only. A perceptual match never moves either image. If image decoding is unavailable, exact-file matching remains available.
 - Never: `~/Library`, system, `.app` bundles, `.git`/source repos, Photos Library internals, hidden folders, symlinks, Orbit's own data.
 - Kill-switch: `PERF_PLUS_DUP_CLEAN=0` disables, `=report` report-only. Weekly summary reports RAM-guard alerts/quits + SSD/duplicate GB freed for the 1-week measured performance report.
 
@@ -264,8 +264,9 @@ audit record in the undo manifest. Skips are logged
 `crosscheck_skip:<n>` with reasons in the manifest.
 
 Duplicate hardening after the 2026-12-18 incident: first run after
-update is report-only; image-visual duplicates are report-only unless
-`PERF_PLUS_DUP_VISUAL=1` (exact-hash auto-remove unchanged). The
+update is report-only; visual, audio and document similarity are always report-only.
+Legacy `PERF_PLUS_DUP_VISUAL=1` cannot enable removal. Only a verified,
+byte-exact duplicate with a distinct readable retained copy may be staged in Trash. The
 incident files are auto-restored from Trash by Orbit itself
 (`orbit --dup-undo`, also runs in the loop; log `dup_restore:<n>files`)
 — no manual Put Back needed.

@@ -2472,7 +2472,7 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
                     trash_dir: Optional[str] = None,
                     undo_dir: str = UNDO_DIR,
                     dry_run: bool = False) -> Dict[str, Any]:
-    """Weekly exact + image-visual duplicate removal. Trash+undo, budgeted.
+    """Weekly byte-exact duplicates (Trash+undo) and report-only similarity.
     PERF_PLUS_DUP_CLEAN=0 disables, =report report-only."""
     now = time.time() if now is None else now
     cfg = cfg or {}
@@ -2512,20 +2512,12 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
         return kept_rows, total
     exact_remove, exact_bytes = budget(exact_remove)
     img_remove, img_bytes = budget(img_remove)
-    # Hardening after 2026-12-18 incident: first run after update is
-    # report-only (sightings recorded); image-visual duplicates are
-    # report-only unless PERF_PLUS_DUP_VISUAL=1.
-    visual_auto = str(cfg.get(
-        "PERF_PLUS_DUP_VISUAL",
-        os.environ.get("PERF_PLUS_DUP_VISUAL", "0"))).lower() in (
-            "1", "true", "yes")
+    # Keep legacy config readable but never enable actions on perceptual
+    # similarity. Only exact/independently verified copies can enter staging.
     first_run = not state.get("dup_crosscheck_v1")
     blocked = _destructive_blocked(cfg)
-    report_only = (dry_run or mode_cfg == "report" or first_run
-                   or bool(blocked))
-    img_report = list(img_remove)
-    if not visual_auto and not report_only:
-        img_remove = []  # retain the estimated plan size, not an applied size
+    report_only = (dry_run or mode_cfg == "report" or first_run or bool(blocked))
+    img_report = img_remove
     # Audio/video/document similarity: REPORT ONLY, never auto-delete.
     # Wired into the weekly cycle so it is integrated, not standalone.
     similar_groups = []
@@ -2545,7 +2537,7 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
               "exact_groups": len(groups),
               "exact_remove": exact_remove, "exact_bytes": exact_bytes,
               "image_remove": img_report, "image_bytes": img_bytes,
-              "visual_auto": visual_auto, "first_run_report_only": first_run,
+              "visual_auto": False, "visual_report_only": True, "first_run_report_only": first_run,
               "images_hashed": hashed_count,
               "image_decode_available": hashed_count > 0 or not images,
               "staged_bytes": 0, "freed_bytes": 0, "actions": []}
@@ -2553,11 +2545,11 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
                              ("image", img_report, img_bytes)):
         if rows:
             result["actions"].append("dup_plan:{}:{}files:{}bytes".format(kind, len(rows), size))
-    if (exact_remove or img_remove) and not report_only:
+    if exact_remove and not report_only:
         trash_dir = trash_dir or os.path.join(HOME, ".Trash")
         moved, errors, skips = [], [], []
-        scheduled = [r["path"] for r in exact_remove + img_remove]
-        for r in exact_remove + img_remove:
+        scheduled = [r["path"] for r in exact_remove]
+        for r in exact_remove:
             path = r["path"]
             gate = crosscheck_removal(
                 path, expected_size=r.get("size_bytes"),
@@ -2582,8 +2574,7 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
                     continue
                 moved.append({"from": path, "to": dest,
                               "size_bytes": int(r.get("size_bytes") or 0),
-                              "kind": "image_visual"
-                              if r in img_remove else "exact",
+                              "kind": "exact",
                               "keep_path": r.get("keep_path"),
                               "crosscheck": gate["checks"],
                               "postcheck": post})
@@ -2603,12 +2594,10 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
                                                       []),
                        "restore": "Move each 'to' back to 'from'."},
                       fh, indent=2)
-        for label, stored_kind in (("exact", "exact"), ("image", "image_visual")):
-            staged = [entry for entry in moved if entry["kind"] == stored_kind]
-            if staged:
-                size = sum(entry["size_bytes"] for entry in staged)
-                result["staged_bytes"] += size
-                result["actions"].append("dup_staged:{}:{}files:{}bytes".format(label, len(staged), size))
+        if moved:
+            result["staged_bytes"] = sum(entry["size_bytes"] for entry in moved)
+            result["actions"].append("dup_staged:exact:{}files:{}bytes".format(
+                len(moved), result["staged_bytes"]))
         result["moved"] = moved
         result["errors"] = errors
         result["undo_manifest"] = undo_path
@@ -4203,22 +4192,29 @@ def crosscheck_removal(path: str, expected_size=None, expected_hash=None,
             return fail("identity_hash_changed")
     checks["identity"] = True
     checks["sha256"] = digest
-    # 2. Keep-copy cross-check (duplicates)
+    # 2. Duplicate storage actions require a distinct, regular, byte-exact
+    # retained file even if the caller did not supply its own scan digest.
+    if scope == "dup" and not keep_path:
+        return fail("keep_copy_missing")
+    if scope == "dup" and not stat.S_ISREG(st.st_mode):
+        return fail("not_regular_duplicate")
     if keep_path:
         if keep_path in set(scheduled_paths or ()):
             return fail("keep_copy_scheduled")
-        if not os.path.isfile(keep_path) \
-                or not os.access(keep_path, os.R_OK):
+        keep_identity = _path_identity(keep_path)
+        if (not keep_identity or not stat.S_ISREG(keep_identity[2])
+                or not os.access(keep_path, os.R_OK)):
             return fail("keep_copy_missing")
+        if scope == "dup" and keep_identity[:2] == (st.st_dev, st.st_ino):
+            return fail("keep_copy_same_file")
         keep_digest = hash_fn(keep_path)
         checks["keep_sha256"] = keep_digest
         if not keep_digest:
             return fail("keep_copy_hash_unavailable")
-        if expected_hash and keep_digest != expected_hash:
+        if (expected_hash and keep_digest != expected_hash) or (scope == "dup" and digest != keep_digest):
             return fail("keep_copy_hash_mismatch")
-        if digest and keep_digest and scope == "dup" \
-                and expected_hash and digest != keep_digest:
-            return fail("keep_copy_hash_mismatch")
+        if _path_identity(keep_path) != keep_identity:
+            return fail("keep_copy_changed")
         checks["keep_copy"] = True
     # 4. In-use cross-check
     if now - st.st_mtime < CROSSCHECK_RECENT_SEC and scope == "dup":

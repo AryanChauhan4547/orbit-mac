@@ -3184,7 +3184,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 actions.extend(_rg.get("actions") or [])
             except Exception:
                 pass
-            # Exact + image-visual duplicate cleaner (weekly, fail-open;
+            # Exact duplicate cleaner + report-only similarities (weekly;
             # hashing deferred with other heavy scans)
             try:
                 if not _heavy_defer["defer"]:

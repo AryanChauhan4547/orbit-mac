@@ -18,7 +18,7 @@ Status counts v2.5.4 (generated from rows): main 32 = Implemented 16, Tested 10,
 | 8 SSD safe cache/dev-cache/log rotation/APFS free floor | Implemented | Tier-A auto-clean, cross-check gate |
 | 8 Storage growth prediction/large files/SSD health | Implemented | storage_growth_prediction; SMART invoke-only report |
 | 9 Exact duplicates all types/folders/KB, keep-one | Tested | SHA-256, incident regression tests |
-| 9 Image visual duplicates | Implemented | dHash, report-only by default |
+| 9 Image visual duplicates | Implemented | dHash, always report-only; legacy opt-in cannot move files |
 | 9 Video/audio/document similarity auto-remove | Blocked | similarity never sole basis per directive; report-only by design |
 | 9 Duplicate incremental index | Implemented | dup_index_lookup/update bounded |
 | 10 Cross-check removal gate 12 checks | Tested | v2.5 gate into storage/self_heal/resources/dev_env/backup, tests/test_gate_coverage_v25.py; identity/keep/protected/in-use/second-scan/post-check/audit; backup=Trash+undo |

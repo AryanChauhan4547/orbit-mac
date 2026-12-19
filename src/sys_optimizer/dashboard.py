@@ -701,6 +701,13 @@ def build_module_toggles(cfg: Optional[Dict[str, Any]] = None,
             raw, source, kind = None, None, "unavailable"
         else:
             raw, source, kind = default, "built-in default", "estimated"
+        if key == "dup_visual":
+            modules.append({"key": key, "label": label, "config_key": cfg_key,
+                            "state": "report_only" if cfg is not None or env is not None else "unknown",
+                            "kind": "observed" if cfg is not None or env is not None else "unavailable",
+                            "source": "fixed safety policy",
+                            "toggleable": False, "disabled_reason": "Read-only UI: visual similarity cannot authorize a Trash move."})
+            continue
         modules.append({
             "key": key, "label": label, "config_key": cfg_key,
             "state": _module_state(raw) if raw is not None else "unknown",

@@ -102,7 +102,7 @@ class EmergencySentinelExercise(SyntheticBase):
                          "destructive_blocked:safe_mode")
         with open(self.safe, "w") as fh:
             json.dump({"active": False}, fh)
-        self.assertTrue(self.gate(dup)["ok"])
+        self.assertTrue(self.gate(dup, keep_path=self.mkfile("independent-keep.bin"))["ok"])
 
     def test_cli_pause_gate_full_sequence(self):
         # Simulated supported-macOS + temp sentinel/safe-mode: the CLI
