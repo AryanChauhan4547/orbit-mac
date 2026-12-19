@@ -50,7 +50,7 @@ class LoopHarness(unittest.TestCase):
     def run_cycle(self, argv=(), emergency=False, safe=False,
                   journal_recovered=0, security_result=None, journal_error=None,
                   writer=None, persist_fn=None, snapshot_fn=None, cfg=None,
-                  telemetry_valid=True, housekeeping_result=None, legacy_writer=None,
+                  telemetry_valid=True, housekeeping_result=None, housekeeping_fn=None, legacy_writer=None,
                   lifecycle_writer=None, expected_rc=0, quiet_actions=False, weekly_fn=None,
                   legacy_recover_fn=None, hardening_fn=None, ram_fn=None, dup_fn=None):
         self.order = []
@@ -150,7 +150,7 @@ class LoopHarness(unittest.TestCase):
             mock.patch.object(resources, "_get_frontmost_app_name",
                               return_value=""),
             mock.patch.object(storage, "run_autonomous_housekeeping",
-                              side_effect=mark("housekeeping", housekeeping_result or {
+                              side_effect=housekeeping_fn or mark("housekeeping", housekeeping_result or {
                                   "files_deleted": 0, "bytes_reclaimed": 0,
                                   "memory_optimization": {}})),
             mock.patch.object(storage, "perform_heavy_cleanup",

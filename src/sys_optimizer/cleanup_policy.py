@@ -152,6 +152,47 @@ class Gate:
                     "configured_mode":configured["mode"],"configured_sources":configured["sources"]}
         return configured
 
+    def describe_scheduled(self, pause, observed_epoch):
+        """Read-only, once-per-report view. It is never an admission token."""
+        from sys_optimizer import core
+        try:
+            configured = self.snapshot()
+        except Exception:
+            configured = {scope:{"mode":"off","sources":["configuration_unverified"]} for scope in _KEYS}
+        try:
+            hard = core.destructive_blocked_reason(self.cfg, require_explicit_flags=True)
+            if hard is not None and (not isinstance(hard, str) or not hard):
+                hard = "safety_unverified"
+        except Exception:
+            hard = "safety_unverified"
+
+        if not isinstance(pause, dict) or type(pause.get("paused")) is not bool:
+            scheduler = "safety_unverified:scheduler_state"
+        elif pause["paused"]:
+            reason = pause.get("reason")
+            scheduler = reason if isinstance(reason, str) and reason else "scheduler_paused"
+        else:
+            scheduler = None
+        # Every scope sees these same two observations, including a journal
+        # pause which need not have a corresponding safe-mode file. Neither
+        # preference eligibility nor a clear gate proves a cleanup took place.
+        result = {}
+        for scope, item in configured.items():
+            mode, sources = item["mode"], list(item["sources"])
+            uncertain = any(source.endswith("_unverified") for source in sources)
+            blocked_by = (["existing_safety_gate"] if hard else []) + (["scheduler_pause"] if scheduler else [])
+            result[scope] = {
+                "mode": "off" if blocked_by else mode,
+                "sources": blocked_by or sources,
+                "configured_mode": None if uncertain else mode,
+                "configured_sources": sources,
+                "safety_gate": hard,
+                "scheduler_pause": scheduler,
+                "observed_epoch": observed_epoch,
+                "scope": "policy_at_scheduled_check_not_action",
+            }
+        return result
+
     def mode(self,scope):
         return self.snapshot()[scope]["mode"]
 

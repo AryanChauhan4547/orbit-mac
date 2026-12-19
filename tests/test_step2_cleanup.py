@@ -75,6 +75,7 @@ class TestStep2StorageMemory(unittest.TestCase):
         dbp = os.path.join(self.td, "h.db")
         conn = core.open_writer_db(dbp)
         core.set_cached(conn, "expired_key", 10, {"a": 1}, now=1000)
+        conn.commit()  # seed durable fixture data; no implicit commit of caller work
         self._mkfile(os.path.join(self.allow, "a.tmp"), size=256, age_sec=7200)
         res1 = storage.run_autonomous_housekeeping(conn, allowlist=(self.allow,), now_epoch=self.now)
         self.assertEqual(res1["files_deleted"], 1)

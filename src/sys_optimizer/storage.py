@@ -1549,24 +1549,85 @@ def _is_safe_orbit_candidate(
     return True, "eligible", int(lst.st_size)
 
 
-def optimize_orbit_memory(rw_conn: Any = None, now_epoch: Optional[int] = None) -> Dict[str, Any]:
-    """Optimize ORBIT's own memory footprint: prune expired kv_cache rows and collect Python GC."""
+def optimize_orbit_memory(rw_conn: Any = None, now_epoch: Optional[int] = None, *,
+                          cache_checkpoint=None) -> Dict[str, Any]:
+    """Retire only expired Orbit cache records; a row is not a byte of memory or SSD space.
+
+    The CLI owns its earlier telemetry transaction and may explicitly finish it.
+    A direct caller's unrelated transaction is neither committed nor rolled back.
+    """
     import gc
 
     now = int(time.time()) if now_epoch is None else int(now_epoch)
-    pruned_kv = 0
-    if rw_conn is not None:
-        try:
-            cur = rw_conn.execute(
-                "DELETE FROM kv_cache WHERE (updated_ts + ttl_sec) < ?",
-                (now,),
-            )
-            pruned_kv = max(0, int(cur.rowcount or 0))
-            rw_conn.commit()
-        except Exception:
-            pass
-    collected = gc.collect()
-    return {"ok": True, "kv_cache_expired_pruned": pruned_kv, "gc_collected": collected}
+    out = {"ok": False, "kv_cache_status": "not_attempted", "kv_cache_expired_pruned": None,
+           "kv_cache_expired_before": None, "kv_cache_expired_after": None}
+    condition = " FROM kv_cache WHERE (updated_ts + ttl_sec) < ?"
+    owned = False
+    try:
+        if rw_conn is None:
+            return out
+        out["kv_cache_status"] = "database_unavailable"
+        if not _cp.mutation_allowed():
+            out["kv_cache_status"] = "safety_veto"
+            return out
+        if rw_conn.in_transaction is True:
+            if cache_checkpoint is None:
+                out["kv_cache_status"] = "caller_transaction_pending"
+                return out
+            if cache_checkpoint(rw_conn) is not True:
+                out["kv_cache_status"] = "checkpoint_unconfirmed"
+                return out
+        if rw_conn.in_transaction is not False:
+            out["kv_cache_status"] = "checkpoint_unconfirmed"
+            return out
+
+        out["kv_cache_status"] = "database_unavailable"
+        rw_conn.execute("BEGIN IMMEDIATE")
+        owned = True
+        def expired():
+            count = rw_conn.execute("SELECT COUNT(*)" + condition, (now,)).fetchone()[0]
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid cache count")
+            return count
+        before = expired()
+        out["kv_cache_expired_before"] = before
+        if not _cp.mutation_allowed():
+            out["kv_cache_status"] = "safety_veto"
+            return out
+        deleted = rw_conn.execute("DELETE" + condition, (now,)).rowcount
+        after = expired()
+        if type(deleted) is not int or deleted != before or after != 0:
+            out["kv_cache_status"] = "change_unconfirmed"
+            return out
+        if not _cp.mutation_allowed():
+            out["kv_cache_status"] = "safety_veto"
+            return out
+        out["kv_cache_status"] = "commit_unconfirmed"
+        rw_conn.execute("COMMIT")
+        if rw_conn.in_transaction is not False:
+            return out
+        owned = False
+        out["kv_cache_status"] = "readback_unconfirmed"
+        if expired() != after:
+            return out
+        out.update(ok=True, kv_cache_status="committed_and_read_back",
+                   kv_cache_expired_after=after, kv_cache_expired_pruned=deleted)
+        return out
+    except Exception:
+        return out
+    finally:
+        if owned:
+            try:
+                if rw_conn.in_transaction:
+                    rw_conn.execute("ROLLBACK")
+            except Exception:
+                # Only an otherwise isolated, failed transaction: a later generic
+                # close-and-commit must not publish an unconfirmed deletion.
+                out["ok"] = False
+                out["kv_cache_status"] = "rollback_unconfirmed"
+                rw_conn.close()
+        # Python object count, not a measurement of released bytes.
+        out["gc_collected"] = gc.collect()
 
 
 def _collect_walk_files_safely(
@@ -1641,11 +1702,12 @@ def run_autonomous_housekeeping(
     include_dev_caches: bool = False,
     tier: str = "deep",
     dev_cache_specs: Optional[Tuple[Tuple[str, int, str], ...]] = None,
+    *, cache_checkpoint=None,
 ) -> Dict[str, Any]:
     """A global off or unknown policy returns before even enumerating cleanup targets."""
     args=(rw_conn,cfg,snapshot,allowlist,dry_run,min_age_sec,now_epoch,include_dev_caches,tier,dev_cache_specs)
     if dry_run:  # an explicit preview with the established non-removal semantics
-        return _run_autonomous_housekeeping(*args)
+        return _run_autonomous_housekeeping(*args, cache_checkpoint=cache_checkpoint)
     gate=_cp.Gate(cfg)
     with _cp.automatic(gate,"global"):
         policy=gate.admission("global")
@@ -1653,8 +1715,8 @@ def run_autonomous_housekeeping(
             return {"ok":True,"dry_run":False,"tier":tier,"skipped":"automatic_cleanup_opt_out",
                     "cleanup_policy":policy,"files_deleted":0,"bytes_reclaimed":0,
                     "skipped_count":0,"errors":[],"target_scope":[],
-                    "memory_optimization":{"ok":True,"kv_cache_expired_pruned":0,"gc_collected":0}}
-        out=_run_autonomous_housekeeping(*args)
+                    "memory_optimization":{"ok":True,"kv_cache_status":"not_attempted","kv_cache_expired_pruned":0,"gc_collected":0}}
+        out=_run_autonomous_housekeeping(*args, cache_checkpoint=cache_checkpoint)
         out["cleanup_policy"]=gate.admission("global")
         return out
 
@@ -1670,11 +1732,15 @@ def _run_autonomous_housekeeping(
     include_dev_caches: bool = False,
     tier: str = "deep",
     dev_cache_specs: Optional[Tuple[Tuple[str, int, str], ...]] = None,
+    *, cache_checkpoint=None,
 ) -> Dict[str, Any]:
     """Bounded, TOCTOU-safe autonomous cleanup of ORBIT-owned & safe regenerable dev caches + memory optimization."""
     from sys_optimizer.core import is_emergency_disabled
     from sys_optimizer.governor import is_circuit_open
 
+    # Existing direct callers keep control of any earlier open transaction.
+    caller_owns_transaction = (rw_conn is not None and cache_checkpoint is None
+                               and getattr(rw_conn, "in_transaction", None) is True)
     t0 = time.monotonic()
     c = cfg or {}
     now = int(time.time()) if now_epoch is None else int(now_epoch)
@@ -1694,7 +1760,7 @@ def _run_autonomous_housekeeping(
             "skipped_count": 0,
             "errors": [],
             "target_scope": [],
-            "memory_optimization": {"ok": True, "kv_cache_expired_pruned": 0, "gc_collected": 0},
+            "memory_optimization": {"ok": True, "kv_cache_status": "not_attempted", "kv_cache_expired_pruned": 0, "gc_collected": 0},
         }
     if not dry_run and rw_conn is not None and is_circuit_open(rw_conn, "orbit_housekeeping", now_epoch=now):
         return {
@@ -1707,7 +1773,7 @@ def _run_autonomous_housekeeping(
             "skipped_count": 0,
             "errors": [],
             "target_scope": [],
-            "memory_optimization": {"ok": True, "kv_cache_expired_pruned": 0, "gc_collected": 0},
+            "memory_optimization": {"ok": True, "kv_cache_status": "not_attempted", "kv_cache_expired_pruned": 0, "gc_collected": 0},
         }
 
     is_micro = str(tier).lower() == "micro"
@@ -1733,13 +1799,14 @@ def _run_autonomous_housekeeping(
     if rw_conn is not None and not dry_run:
         last_ts = get_cached(rw_conn, interval_kv_key)
         if isinstance(last_ts, (int, float)) and (now - int(last_ts)) < min_interval:
-            mem_opt = (optimize_orbit_memory(rw_conn=rw_conn, now_epoch=now)
-                       if _cp.mutation_allowed() else {"ok":True,"kv_cache_expired_pruned":0,"gc_collected":0})
+            mem_opt = (optimize_orbit_memory(rw_conn=rw_conn, now_epoch=now, cache_checkpoint=cache_checkpoint)
+                       if _cp.mutation_allowed() else {"ok":True,"kv_cache_status":"not_attempted","kv_cache_expired_pruned":0,"gc_collected":0})
             return {
                 "ok": True,
                 "profile": profile,
                 "tier": tier,
                 "skipped": "min_interval_not_elapsed",
+                "dry_run": False,
                 "files_deleted": 0,
                 "bytes_reclaimed": 0,
                 "skipped_count": 0,
@@ -1907,8 +1974,8 @@ def _run_autonomous_housekeeping(
                 if len(errors) < 10:
                     errors.append(f"{scope_tag}:{os.path.basename(fp)}:{exc.strerror or exc}")
 
-    mem_opt = (optimize_orbit_memory(rw_conn=rw_conn if not dry_run else None, now_epoch=now)
-               if _cp.mutation_allowed() else {"ok":True,"kv_cache_expired_pruned":0,"gc_collected":0})
+    mem_opt = (optimize_orbit_memory(rw_conn=rw_conn if not dry_run else None, now_epoch=now, cache_checkpoint=cache_checkpoint)
+               if _cp.mutation_allowed() else {"ok":True,"kv_cache_status":"not_attempted","kv_cache_expired_pruned":0,"gc_collected":0})
     free_after: Optional[int] = None
     try:
         free_after = int(shutil.disk_usage(HOME).free)
@@ -1951,7 +2018,8 @@ def _run_autonomous_housekeeping(
                     ),
                 ),
             )
-            rw_conn.commit()
+            if not caller_owns_transaction:
+                rw_conn.commit()
         except Exception:
             pass
 

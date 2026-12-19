@@ -261,7 +261,15 @@ class DuplicateStageEvidence(unittest.TestCase):
             self.assertEqual(orchestrator.m["dup"].call_count, 1)
             self.assertGreaterEqual(len(fresh_views), 2)  # scheduled snapshot and regeneration
             html = Path(orchestrator.tmp, "dashboard.html")
-            rendered = html_payload(html)["adaptive"]["duplicate_stage_evidence"]
+            data = html_payload(html)
+            rendered = data["adaptive"]["duplicate_stage_evidence"]
+            # Rebuilding the GUI must carry both independent cycle receipts.
+            policy = data["snapshot"]["automatic_cleanup_policy"]
+            self.assertEqual(policy, fresh_views[0]["automatic_cleanup_policy"])
+            self.assertEqual(policy["duplicates"]["mode"], "apply")
+            self.assertEqual(policy["duplicates"]["observed_epoch"], self.now + 1)
+            modules = {m["key"]:m for m in data["adaptive"]["modules"]["modules"]}
+            self.assertEqual(modules["dup_clean"]["state"], "eligible")
             self.assertEqual(rendered["origin"], "current_cycle")
             self.assertEqual(rendered["receipt"]["committed_bytes"], len(self.payload))
             self.assert_no_file_metadata(rendered["receipt"])

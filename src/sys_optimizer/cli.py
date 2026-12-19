@@ -520,6 +520,28 @@ def _quarantine_security_moves(sec_res: Optional[Dict[str, Any]],
     return actions
 
 
+def _cache_retention_view(housekeeping):
+    """Only committed, read-back Orbit rows count. Historical bare rowcounts are not proof."""
+    hk = housekeeping if isinstance(housekeeping, dict) else {}
+    result = hk.get("memory_optimization")
+    src = result if isinstance(result, dict) else {}
+    before, after, removed = (src.get("kv_cache_expired_" + suffix)
+                              for suffix in ("before", "after", "pruned"))
+    status = src.get("kv_cache_status")
+    valid = (hk.get("ok") is True and hk.get("dry_run") is False
+             and src.get("ok") is True and status == "committed_and_read_back"
+             and all(type(v) is int and v >= 0 for v in (before, after, removed))
+             and after == 0 and before - after == removed)
+    statuses = ("not_attempted", "caller_transaction_pending", "checkpoint_unconfirmed",
+                "database_unavailable", "safety_veto", "change_unconfirmed", "commit_unconfirmed",
+                "rollback_unconfirmed", "readback_unconfirmed")
+    return {"status": "committed_and_read_back" if valid else (status if status in statuses else "unverified"),
+            "scope": "expired_orbit_cache_rows_only",
+            "before": before if valid else None, "after": after if valid else None,
+            "confirmed_rows_pruned": removed if valid else None,
+            "ram_bytes_measured": None, "disk_bytes_measured": None}
+
+
 def _cycle_measurements(housekeeping=None, dns=None, ram=None):
     """Project bounded typed observations, never derive benefit from an action token."""
     import math
@@ -527,6 +549,9 @@ def _cycle_measurements(housekeeping=None, dns=None, ram=None):
     dns = dns if isinstance(dns,dict) else {}
     ram = ram if isinstance(ram,dict) else {}
     out = {}
+    cache = _cache_retention_view(hk)
+    if cache["status"] == "committed_and_read_back":
+        out["orbit_expired_cache_rows"] = cache
     if hk.get("ok") is True and hk.get("dry_run") is False:
         before, after = hk.get("free_disk_before_bytes"), hk.get("free_disk_after_bytes")
         if all(type(v) is int and v >= 0 for v in (before,after)):
@@ -678,9 +703,16 @@ def _refresh_dashboard_cycle(
                 use_snap = snap
                 partial_reason = "full_snapshot_failed"
         if use_snap is not snap:
+            # A fresh GUI snapshot has new telemetry. Only the current-cycle
+            # duplicate receipt and the scheduled policy belong to this tick.
+            cycle_fields = {}
             evidence = snap.get("duplicate_stage_evidence") or {}
             if evidence.get("origin") == "current_cycle":
-                use_snap["duplicate_stage_evidence"] = evidence
+                cycle_fields["duplicate_stage_evidence"] = evidence
+            if "automatic_cleanup_policy" in snap:
+                cycle_fields["automatic_cleanup_policy"] = snap["automatic_cleanup_policy"]
+            if cycle_fields:
+                use_snap = dict(use_snap, **cycle_fields)
         return _dash.refresh_dashboard_if_due(
             use_snap, cfg=cfg, now_epoch=now, path=target,
             paused=paused, force=True,
@@ -3229,7 +3261,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         def storage_mode(scope):
             current = _cleanup_gate.snapshot()
             current[scope] = _cleanup_gate.admission(scope,current[scope])
-            snap["automatic_cleanup_policy"] = current
             return current[scope]["mode"]
         storage_mode("global")
         adm_ap = evaluate_admission(
@@ -3280,7 +3311,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 dry_run=False,
                 now_epoch=tel["epoch"],
                 include_dev_caches=True,
-                tier=hk_tier["tier"],
+                tier=hk_tier["tier"], cache_checkpoint=_finish_cli_transaction,
             )
             if (hk_res.get("ok") is True and hk_res.get("dry_run") is False
                     and (hk_res.get("files_deleted", 0) > 0 or hk_res.get("bytes_reclaimed", 0) > 0)):
@@ -3312,19 +3343,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     bytes_reclaimed=int(hk_res.get("bytes_reclaimed") or 0),
                     now_epoch=tel["epoch"],
                 )
-            mem_opt = hk_res.get("memory_optimization") or {}
-            pruned_kv = int(mem_opt.get("kv_cache_expired_pruned") or 0)
-            if pruned_kv > 0:
-                actions.append(f"kv_prune:{pruned_kv}")
-                record_m5_effectiveness(
-                    conn,
-                    "orbit_memory_trim",
-                    "prune_expired_kv_cache",
-                    {"value": pruned_kv, "expired_kv_rows": pruned_kv},
-                    {"value": 0, "gc_collected": int(mem_opt.get("gc_collected") or 0)},
-                    bytes_reclaimed=0,
-                    now_epoch=tel["epoch"],
-                )
+            cache_view = _cache_retention_view(hk_res)
+            snap["orbit_cache_retention"] = cache_view
+            if cache_view["confirmed_rows_pruned"]:
+                actions.append(f"kv_prune:{cache_view['confirmed_rows_pruned']}")
+            # A smaller count of Orbit cache rows isn't a measured RAM/disk
+            # improvement. The scoped counts go in the cycle evidence instead.
         elif storage_mode("global") == "apply" and not _paused and not _heavy_defer["defer"]:
             actions.append(f"defer_hk:{gov_step['state']}")
 
@@ -3606,6 +3630,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception:
             pass
 
+        # Labels only: read one coherent current policy after any late pause.
+        # Action selection above continues to use its own existing fresh checks.
+        snap["automatic_cleanup_policy"] = _cleanup_gate.describe_scheduled(_pause, int(time.time()))
         # Dashboard regeneration (throttled, atomic, fail-open;
         # emergency stop skips, safe mode refreshes labelled PAUSED).
         _dash_res = _refresh_dashboard_cycle(

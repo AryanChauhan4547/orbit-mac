@@ -92,3 +92,12 @@ SQLite commit errors; any new persistence claim needs a verified transaction
 outcome and independent readback, without weakening normal fail-closed safety.
 No fixture can substitute for actual LaunchAgent, physical-Mac or user-approved
 permission testing.
+
+### Expired Orbit cache records
+
+A new `kv_prune:N` action is a count of expired rows in Orbit's own SQLite cache,
+not reclaimed memory, SSD space, or a performance gain. It requires a committed
+deletion and an observed count after commit, at the same expiry cutoff. A
+caller-owned pending transaction, failed commit, or unavailable readback does not
+earn a count. The cycle records the row observations separately from host effects.
+Historical actions/records remain unchanged; their presence cannot prove a gain.

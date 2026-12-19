@@ -735,11 +735,54 @@ def _module_state(raw: Any) -> str:
     return "unknown"
 
 
+def _scheduled_storage_module(key, label, cfg_key, row):
+    """Render only a coherent producer receipt; never infer execution from a setting."""
+    modes = {"apply":"eligible", "report":"report_only", "off":"off"}
+    state, kind = "unknown", "unavailable"
+    text = "No verified effective policy at the scheduled check."
+    row = row if isinstance(row, dict) else {}
+    mode, configured = row.get("mode"), row.get("configured_mode")
+    sources, choices = row.get("sources"), row.get("configured_sources")
+    timestamp = row.get("observed_epoch")
+    hard, pause = row.get("safety_gate"), row.get("scheduler_pause")
+    def source_list(values):
+        return isinstance(values, list) and bool(values) and all(isinstance(v, str) and v for v in values)
+    if (row.get("scope") == "policy_at_scheduled_check_not_action"
+            and type(timestamp) is int and timestamp >= 0 and source_list(sources) and source_list(choices)
+            and isinstance(mode, str) and mode in modes and (configured is None or (isinstance(configured, str) and configured in modes))
+            and all(v is None or (isinstance(v,str) and v) for v in (hard,pause))
+            and (configured is None) == any(v.endswith("_unverified") for v in choices)
+            and sources == ((["existing_safety_gate"] if hard else []) + (["scheduler_pause"] if pause else []) or choices)
+            and (mode == "off" if (hard or pause or configured is None) else mode == configured)):
+        kind = "observed"
+        state = ("blocked" if hard or pause or configured is None else modes[mode])
+        text = "Configured: {} ({}). ".format(configured or "unavailable", ", ".join(choices))
+        if hard or pause:
+            reasons = list(dict.fromkeys(v for v in (hard,pause) if v))
+            text += "Automatic cleanup blocked: {}.".format(", ".join(reasons))
+        elif configured is None:
+            text += "Automatic cleanup blocked: preference unavailable."
+        else:
+            text += "Effective at check: {}. This does not mean it ran.".format(modes[mode])
+    return {"key":key, "label":label, "config_key":cfg_key, "state":state, "kind":kind,
+            "source":"scheduled policy observation" if kind=="observed" else None,
+            "toggleable":False, "disabled_reason":"Read-only UI. " + text}
+
+
 def build_module_toggles(cfg: Optional[Dict[str, Any]] = None,
-                         env: Optional[Dict[str, Any]] = None
+                         env: Optional[Dict[str, Any]] = None, *, cleanup_policy=None
                          ) -> Dict[str, Any]:
     modules = []
-    for key, label, cfg_key, default in _MODULE_DEFS:
+    # Only the three already-existing automatic storage scopes use this receipt.
+    scopes = {"global_cleanup":"global", "auto_clean":"tier_a", "dup_clean":"duplicates"}
+    defs = _MODULE_DEFS
+    if cleanup_policy is not None:
+        defs = (("global_cleanup", "Automatic storage cleanup", "AUTO_CLEAN", "1"),) + defs
+    for key, label, cfg_key, default in defs:
+        if cleanup_policy is not None and key in scopes:
+            row = cleanup_policy.get(scopes[key]) if isinstance(cleanup_policy, dict) else None
+            modules.append(_scheduled_storage_module(key,label,cfg_key,row))
+            continue
         if cfg is not None and cfg_key in cfg:
             raw, source, kind = cfg[cfg_key], "config", "observed"
         elif env is not None and cfg_key in env:
@@ -764,7 +807,7 @@ def build_module_toggles(cfg: Optional[Dict[str, Any]] = None,
                                "config file, then restart the cycle."
                                .format(cfg_key),
         })
-    return {"kind": "observed" if (cfg is not None or env is not None)
+    return {"kind": "observed" if (cfg is not None or env is not None or any(m["kind"]=="observed" for m in modules))
             else "unavailable", "modules": modules}
 
 
@@ -866,7 +909,7 @@ def build_adaptive_ui_data(snapshot: Optional[Dict[str, Any]] = None,
             else st.get("undo_manifests"), exists_fn=exists_fn),
         "action_explanations": build_action_explanations(actions),
         "modules": build_module_toggles(
-            cfg if cfg is not None else snap.get("config")),
+            cfg if cfg is not None else snap.get("config"), cleanup_policy=snap.get("automatic_cleanup_policy")),
         "workload": adaptive["workload"],
         "baselines": adaptive["baselines"],
         "deviations": adaptive["deviations"],
