@@ -1010,21 +1010,34 @@ def run_network_quality_on_demand(
                 json.dumps(parsed, separators=(",", ":")),
             ),
         )
-        if row.rowcount != 1 or not rw_conn.execute(
-                "SELECT 1 FROM benchmark_runs WHERE id=? AND suite='network_quality'",
-                (row.lastrowid,)).fetchone():
-            raise sqlite3.DatabaseError("benchmark row not recorded")
-        set_cached(rw_conn, _KV_NET_LAST_BENCH_KEY, 604800,
-                   {**{k: v for k, v in result.items() if k != "raw"}, "saved": True})
-        rw_conn.commit()
-    except (sqlite3.Error, OSError):
+        if row.rowcount != 1 or row.lastrowid is None:
+            raise sqlite3.DatabaseError("benchmark insert not recorded")
+        run_id = row.lastrowid
+        cache_record = {k: v for k, v in result.items() if k != "raw"}
+        cache_record.update(saved=True, benchmark_run_id=run_id)
+        set_cached(rw_conn, _KV_NET_LAST_BENCH_KEY, 604800, cache_record)
+        # Verify both records *after* both writes. A silently ignored cache
+        # insert, stale prior sample or suppressed history row is not a save.
+        history = rw_conn.execute(
+            "SELECT 1 FROM benchmark_runs WHERE id=? AND suite='network_quality'"
+            " AND epoch=? AND status='ok' AND metrics_json=?",
+            (run_id, now, json.dumps(parsed, separators=(",", ":")))).fetchone()
+        latest = rw_conn.execute("SELECT payload_json FROM kv_cache WHERE key=?",
+                                 (_KV_NET_LAST_BENCH_KEY,)).fetchone()
+        if not history or not latest or json.loads(latest[0]) != cache_record:
+            raise sqlite3.DatabaseError("benchmark history or cache could not be verified")
+        # We explicitly started the transaction. Python 3.12+ connection.commit
+        # and .rollback are no-ops under autocommit=True, even after SQL BEGIN.
+        rw_conn.execute("COMMIT")
+    except (sqlite3.Error, OSError, ValueError, TypeError):
         if started:
             try:
-                rw_conn.rollback()
+                if rw_conn.in_transaction:
+                    rw_conn.execute("ROLLBACK")
             except sqlite3.Error:
                 pass
         return dict(result, save_error="benchmark_persistence_failed")
-    return dict(result, saved=True)
+    return dict(result, saved=True, benchmark_run_id=run_id)
 
 
 def get_network_profile(ro_conn: Optional[sqlite3.Connection] = None, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

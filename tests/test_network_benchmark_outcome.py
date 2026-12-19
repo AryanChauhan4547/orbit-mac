@@ -100,6 +100,37 @@ class BenchmarkPersistenceTests(unittest.TestCase):
         self.assertFalse(out["saved"])
         self.assertIsNone(core.get_cached(self.conn, network._KV_NET_LAST_BENCH_KEY))
 
+    def test_explicit_transaction_is_finished_in_python_autocommit_mode(self):
+        opts = {"autocommit": True} if sys.version_info >= (3, 12) else {"isolation_level": None}
+        conn = sqlite3.connect(self.db, **opts)
+        self.addCleanup(conn.close)
+        out = self.measure(conn)
+        self.assertTrue(out["saved"])
+        self.assertFalse(conn.in_transaction)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM benchmark_runs").fetchone()[0], 1)
+        with mock.patch.object(network, "set_cached", side_effect=sqlite3.OperationalError("fixture")):
+            failed = self.measure(conn)
+        self.assertTrue(failed["measured"])
+        self.assertFalse(failed["saved"])
+        self.assertFalse(conn.in_transaction)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM benchmark_runs").fetchone()[0], 1)
+
+    def test_cache_ignore_cannot_be_reported_as_an_atomic_save(self):
+        self.conn.execute("CREATE TRIGGER ignore_cached_bench BEFORE INSERT ON kv_cache "
+                          "BEGIN SELECT RAISE(IGNORE); END")
+        out = self.measure(self.conn)
+        self.assertTrue(out["measured"])
+        self.assertFalse(out["saved"])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM benchmark_runs").fetchone()[0], 0)
+
+    def test_cache_write_cannot_silently_invalidate_the_history_record(self):
+        self.conn.execute("CREATE TRIGGER invalidate_sample AFTER INSERT ON kv_cache "
+                          "BEGIN DELETE FROM benchmark_runs WHERE suite='network_quality'; END")
+        out = self.measure(self.conn)
+        self.assertTrue(out["measured"])
+        self.assertFalse(out["saved"])
+        self.assertIsNone(core.get_cached(self.conn, network._KV_NET_LAST_BENCH_KEY))
+
     def test_does_not_commit_unrelated_pending_caller_transaction(self):
         core.set_cached(self.conn, "fixture_pending", 3600, {"uncommitted": True})
         out = self.measure(self.conn)
