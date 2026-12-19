@@ -1,3 +1,9 @@
+<img src="https://capsule-render.vercel.app/api?type=waving&color=0:000000,50:1a1a2e,100:16213e&height=200&section=header&text=Orbit%20AI&fontSize=52&fontColor=ffffff&animation=fadeIn&fontAlignY=38&desc=Fully%20automatic%20%C2%B7%20Zero-sudo%20%C2%B7%20macOS%20optimizer&descAlignY=58&descSize=18" alt="Orbit AI banner" width="100%" />
+
+<div align="center">
+<img src="https://skillicons.dev/icons?i=py,apple,sqlite,git,githubactions&theme=dark" alt="Python, macOS, SQLite, Git and GitHub Actions" />
+</div>
+
 # ORBIT 2.5.5 — Autonomous, Zero-Sudo macOS Optimization & Telemetry
 
 [![macOS](https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon%20%26%20Intel-000000?logo=apple)](https://www.apple.com/macos/)
