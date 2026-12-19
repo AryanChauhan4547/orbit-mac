@@ -2043,9 +2043,28 @@ def _print_section_text(mode: str, snapshot: Dict[str, Any], extra: Dict[str, An
     elif mode == "sleep_wake":
         sw = snapshot.get("sleep_wake") or {}
         bt = snapshot.get("boot") or {}
-        la = sw.get("log_analysis") or {}
+        from sys_optimizer.hardware_env import sleep_wake_evidence
+
+        ev = sleep_wake_evidence(sw.get("log_analysis"))
+        counts = ev["logged_counts"]
+        count_line = " / ".join(str(counts[k]) for k in ("sleeps", "dark_wakes", "user_wakes")) if counts else "unavailable"
+        if ev["log_count_source"] == "legacy_log_counts_only":
+            count_line += " (legacy count only)"
+        windows = ev["battery_endpoint_windows"]
         print("=== Sleep / Wake & Boot Forensics ===")
-        print(f"Stats     : {sw.get('stats')} | darkwake_impact={la.get('dark_wake_battery_impact')} | drain_windows={len(la.get('sleep_battery_drain_events', []))}")
+        print(f"Logged Sleep / DarkWake / Wake: {count_line}")
+        if windows:
+            latest = windows[-1]
+            print(f"Comparable logged battery endpoint pairs retained: {len(windows)} | "
+                  f"latest charge change {latest['change_pct_points']:+d} percentage points "
+                  f"({latest['start_pct']}% to {latest['end_pct']}%)")
+        else:
+            print("Comparable battery endpoint charge change: unavailable")
+        print("DarkWake-attributed battery impact: unavailable (endpoints do not establish cause)")
+        counters = sw.get("stats") or {}
+        stats_line = " / ".join(str(counters[k]) if type(counters.get(k)) is int else "unavailable"
+                                for k in ("sleep_count", "dark_wake_count", "user_wake_count"))
+        print(f"Separate pmset Sleep / DarkWake / Wake counters: {stats_line}")
         print(f"Boot      : boottime={bt.get('boottime_iso')} uptime={bt.get('uptime_human')} unclean_suspected={len(bt.get('unclean_reboots_suspected', []))}")
 
     elif mode == "network_diagnose":

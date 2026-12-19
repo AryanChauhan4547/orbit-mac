@@ -774,7 +774,9 @@ def compute_cross_resource_correlations(
         }
     )
 
-    # 3. DarkWake vs Battery Drain
+    # 3. Logged DarkWakes and same-source battery endpoint changes
+    from sys_optimizer.hardware_env import sleep_wake_evidence
+
     sw_data = snap.get("sleep_wake")
     if sw_data is None:
         try:
@@ -784,39 +786,39 @@ def compute_cross_resource_correlations(
         except Exception:
             sw_data = {}
 
-    sw_log = (sw_data or {}).get("log_analysis") or {}
-    drain_events = sw_log.get("sleep_battery_drain_events") or []
-    dark_wakes = int(sw_log.get("dark_wakes") or (sw_data.get("stats") or {}).get("dark_wake_count") or 0)
-    dw_impact = sw_log.get("dark_wake_battery_impact") or "unavailable"
+    sw_log = sw_data.get("log_analysis") if isinstance(sw_data, dict) else None
+    wake_evidence = sleep_wake_evidence(sw_log)
+    counts = wake_evidence["logged_counts"]
+    dark_wakes = counts["dark_wakes"] if counts is not None else None
+    windows = wake_evidence["battery_endpoint_windows"]
+    changes = [window["change_pct_points"] for window in windows]
+    # Include every comparable retained window, not just ones with a
+    # decrease. Even a correlation is not an attributed energy effect.
     r_dw_drain = _pearson_r(
-        [float(d.get("dark_wakes_during_sleep") or 0) for d in drain_events],
-        [float(d.get("drop_pct") or 0) for d in drain_events],
+        [float(w["dark_wakes_during_sleep"]) for w in windows],
+        [-float(delta) for delta in changes],
         min_points=3,
     )
-    if drain_events:
-        max_drop = max(int(d.get("drop_pct") or 0) for d in drain_events)
-        dw_finding = (
-            f"Observed {len(drain_events)} battery sleep-drain window(s) (max drop {max_drop}%, "
-            f"total DarkWakes={dark_wakes}, impact={dw_impact}, r={r_dw_drain})."
-        )
-    else:
-        dw_finding = (
-            f"Observed {dark_wakes} DarkWake event(s) with 0 battery-sleep drain windows in pmset log "
-            f"(impact={dw_impact})."
-        )
+    frequency = (f"{dark_wakes} DarkWake event(s) in parsed log"
+                 if dark_wakes is not None else "Logged DarkWake count unavailable")
+    if wake_evidence["log_count_source"] == "legacy_log_counts_only":
+        frequency += " (legacy count only)"
+    change_text = (f"{len(windows)} comparable retained battery sleep/wake endpoint pair(s); "
+                   f"charge changes {min(changes):+d} to {max(changes):+d} percentage points"
+                   if changes else "Comparable battery endpoint charge change unavailable")
 
     pairs.append(
         {
             "id": "darkwake_vs_battery_drain",
-            "title": "DarkWake Frequency vs Sleep Battery Drain",
-            "sample_count": len(drain_events),
+            "title": "Logged DarkWakes and Battery Endpoint Change",
+            "sample_count": len(windows),
             "dark_wakes_total": dark_wakes,
-            "dark_wake_battery_impact": dw_impact,
+            "dark_wake_battery_impact": wake_evidence["attributable_battery_impact"],
             "pearson_r": {"dark_wakes_vs_drop_pct": r_dw_drain},
             "strength": _strength_label(r_dw_drain),
-            "finding": dw_finding,
+            "finding": f"{frequency}. {change_text}. DarkWake-attributed impact unavailable.",
             "correlation_is_not_causation": True,
-            "causation_note": "Sleep wake transitions and charge drops co-occur; correlation != causation.",
+            "causation_note": "Logged battery endpoints do not establish continuous power source, energy or the cause of any charge change.",
         }
     )
 

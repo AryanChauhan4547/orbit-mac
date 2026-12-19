@@ -248,23 +248,22 @@ def collect_peripherals_info(
     }
 
 
-def _parse_pmset_stats() -> Dict[str, int]:
-    rc, out, _ = run_cmd(["pmset", "-g", "stats"], timeout=3.0)
-    res = {"sleep_count": 0, "dark_wake_count": 0, "user_wake_count": 0}
-    if rc != 0 or not out:
+def _parse_pmset_stats() -> Dict[str, Optional[int]]:
+    rc, out, err = run_cmd(["pmset", "-g", "stats"], timeout=3.0)
+    keys = {"sleep count": "sleep_count", "dark wake count": "dark_wake_count",
+            "user wake count": "user_wake_count"}
+    res = {k: None for k in keys.values()}
+    if rc != 0 or not out or (err or "").strip():
         return res
+    seen = set()
     for ln in out.splitlines():
-        if ":" not in ln:
+        label, sep, raw = ln.partition(":")
+        key = keys.get(" ".join(label.lower().split())) if sep else None
+        if key is None:
             continue
-        k, v = ln.split(":", 1)
-        ks = k.strip().lower()
-        val = int(v.strip()) if v.strip().isdigit() else 0
-        if "sleep count" in ks:
-            res["sleep_count"] = val
-        elif "dark wake" in ks:
-            res["dark_wake_count"] = val
-        elif "user wake" in ks:
-            res["user_wake_count"] = val
+        val = raw.strip()
+        res[key] = int(val) if key not in seen and re.fullmatch(r"[0-9]{1,18}", val) else None
+        seen.add(key)
     return res
 
 
@@ -318,36 +317,128 @@ def _parse_pmset_assertions() -> Dict[str, Any]:
     return {"flags": flags, "preventing_sleep": owners[:15]}
 
 
+_SLEEP_EVIDENCE_SCHEMA = 1
+_SLEEP_LOG_COUNT_KEYS = ("sleeps", "dark_wakes", "user_wakes")
+_SLEEP_ENDPOINT_LIMIT = 10
+
+
+def _sleep_stamp(value):
+    from datetime import datetime
+    try:
+        return datetime.strptime(value, "%Y-%m-%d %H:%M:%S %z")
+    except (TypeError, ValueError):
+        return None
+
+
+def sleep_wake_evidence(report):
+    """Observe logged counts and comparable endpoints, never attributed drain."""
+    out = {"logged_counts": None, "log_count_source": "unavailable",
+           "battery_endpoint_windows": [], "attributable_battery_impact": "unavailable"}
+    if not isinstance(report, dict):
+        return out
+    total = report.get("total_events_parsed")
+    counts = {k: report.get(k) for k in _SLEEP_LOG_COUNT_KEYS}
+    if (type(total) is not int or total <= 0
+            or any(type(v) is not int or not 0 <= v <= total for v in counts.values())
+            or sum(counts.values()) != total):
+        return out
+    out["logged_counts"] = counts
+    schema = report.get("sleep_evidence_schema")
+    if type(schema) is not int or schema != _SLEEP_EVIDENCE_SCHEMA:
+        out["log_count_source"] = "legacy_log_counts_only"
+        return out
+    out["log_count_source"] = "parsed_log_transitions"
+    rows = report.get("battery_endpoint_windows")
+    if not isinstance(rows, list) or len(rows) > min(_SLEEP_ENDPOINT_LIMIT, counts["sleeps"], counts["user_wakes"]):
+        return out
+    valid = []
+    last_end, counted_wakes = None, 0
+    for row in rows:
+        if not isinstance(row, dict) or row.get("power_source_scope") != "logged_batt_transitions":
+            return out
+        a, b, change, wakes = (row.get(k) for k in ("start_pct", "end_pct", "change_pct_points", "dark_wakes_during_sleep"))
+        start, end = _sleep_stamp(row.get("sleep_at")), _sleep_stamp(row.get("wake_at"))
+        if (type(a) is not int or type(b) is not int or not 0 <= a <= 100 or not 0 <= b <= 100
+                or type(change) is not int or change != b - a
+                or type(wakes) is not int or not 0 <= wakes <= counts["dark_wakes"]
+                or not start or not end or end <= start
+                or (last_end is not None and start < last_end)):
+            return out
+        last_end = end
+        counted_wakes += wakes
+        valid.append({k: row[k] for k in ("sleep_at", "wake_at", "start_pct", "end_pct",
+                                         "change_pct_points", "dark_wakes_during_sleep", "power_source_scope")})
+    if counted_wakes <= counts["dark_wakes"]:
+        out["battery_endpoint_windows"] = valid
+    return out
+
+
+def _scoped_sleep_log(report):
+    """Keep existing history fields, but do not restore obsolete impact heuristics."""
+    view = sleep_wake_evidence(report)
+    windows = view["battery_endpoint_windows"]
+    counts = view["logged_counts"] or {k: None for k in _SLEEP_LOG_COUNT_KEYS}
+    return {**report, **counts,
+            "battery_endpoint_windows": windows,
+            # Compatible positives only. These are endpoint drops in percentage
+            # points, not energy measured or caused by sleep/DarkWake.
+            "sleep_battery_drain_events": [
+                dict(row, drop_pct=-row["change_pct_points"]) for row in windows
+                if row["change_pct_points"] < 0],
+            "dark_wake_battery_impact": "unavailable"}
+
+
+def _cached_sleep_log(conn, now):
+    """Same single cache lookup and TTL, but do not trust a future read time."""
+    try:
+        row = conn.execute("SELECT updated_ts, payload_json FROM kv_cache WHERE key = ?",
+                           ("sleep_wake_log_v3",)).fetchone()
+        if not row:
+            return None
+        read_at = row[0]
+        # Do not schedule/pull a second reading solely for a future or
+        # otherwise unorderable local row. It contributes no evidence.
+        if type(read_at) is not int or read_at <= 0 or read_at > now:
+            return {}
+        if now - read_at > 1800:
+            return None
+        data = json.loads(row[1])
+        return data if isinstance(data, dict) else None
+    except (sqlite3.Error, OSError, ValueError, TypeError, IndexError, RecursionError):
+        return None
+
+
 def _parse_pmset_log(
     ro_conn: Optional[sqlite3.Connection] = None,
     refresh: bool = False,
 ) -> Tuple[Dict[str, Any], str]:
-    """Analyze Sleep / DarkWake / UserWake transitions and battery drain from `pmset -g log`."""
+    """Read the existing log once; never infer power consumption from wake frequency."""
     now = int(time.time())
     if not refresh and ro_conn is not None:
-        cached = get_cached(ro_conn, "sleep_wake_log_v3", now=now, max_age_override=1800)
+        cached = _cached_sleep_log(ro_conn, now)
         if isinstance(cached, dict):
-            return cached, "kv_cache"
+            # Honor the same cache hit/TTL even across an upgrade. Old
+            # cached impact and battery windows did not prove source validity.
+            return _scoped_sleep_log(cached), "kv_cache"
 
-    rc, out, _ = run_cmd(["pmset", "-g", "log"], timeout=5.0)
-    if rc != 0 or not out:
-        return {
-            "events": [],
-            "dark_wakes": 0,
-            "user_wakes": 0,
-            "sleeps": 0,
-            "dark_wake_reasons": {},
-            "slow_drivers": [],
-            "sleep_battery_drain_events": [],
-            "dark_wake_battery_impact": "unavailable",
-        }, "unavailable"
+    rc, out, err = run_cmd(["pmset", "-g", "log"], timeout=5.0)
+    if rc != 0 or not out or (err or "").strip():
+        # Keep the prior successful-read cache cadence even if the payload
+        # is unusable. "live" is how bytes were read, not proof of evidence.
+        return _scoped_sleep_log({"sleep_evidence_schema": _SLEEP_EVIDENCE_SCHEMA, "events": [],
+                                  "total_events_parsed": 0, "dark_wake_reasons": {},
+                                  "slow_drivers": []}), ("live" if rc == 0 and out else "unavailable")
 
     events: List[Dict[str, Any]] = []
     dark_reasons: Dict[str, int] = {}
     slow_drivers: Dict[str, int] = {}
+    battery_windows: List[Dict[str, Any]] = []
+    active = None
 
-    line_re = re.compile(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+[+-]\d{4})\s+(Sleep|DarkWake|Wake)\s+\t?(.*)$")
-    charge_re = re.compile(r"Using\s+(BATT|Batt|AC)\s*(?:\(Charge:(\d+)%\))?", re.IGNORECASE)
+    line_re = re.compile(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+[+-]\d{4})\s+(Sleep|DarkWake|Wake)\b\s*(.*)$")
+    power_re = re.compile(r"\bUsing\s+(BATT|AC)\b\s*(?:\(Charge:\s*(\d{1,3})%\))?", re.IGNORECASE)
+    transition_like = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\S+\s+\S+\s+(Sleep|DarkWake|Wake)\b")
+    changed_source = re.compile(r"\b(?:power\s*source|external\s*power)\b.{0,25}\b(?:chang|switch|connect|disconnect)\w*\b", re.IGNORECASE)
     slow_re = re.compile(r"\[([^\]]+?)\s+is slow\([^)]*?(\d+)\s*ms\)\]")
 
     for ln in out.splitlines():
@@ -357,88 +448,64 @@ def _parse_pmset_log(
                 ms = int(m_slow.group(2))
                 if ms > slow_drivers.get(drv, 0):
                     slow_drivers[drv] = ms
-            continue
         m = line_re.match(ln)
         if not m:
+            if active is not None and (transition_like.match(ln) or changed_source.search(ln)
+                    or any(p.group(1).upper() != "BATT" for p in power_re.finditer(ln))):
+                active["known"] = False
             continue
         ts_str, kind, rest = m.group(1), m.group(2), m.group(3).strip()
-        m_ch = charge_re.search(rest)
-        power_src = m_ch.group(1).upper() if m_ch else None
-        charge_pct = int(m_ch.group(2)) if (m_ch and m_ch.group(2)) else None
-        reason = rest.split("Using ")[0].strip() if "Using " in rest else rest
+        stamp = _sleep_stamp(ts_str)
+        if stamp is None:
+            if active is not None:
+                active["known"] = False
+            continue
+        powers = list(power_re.finditer(rest))
+        match = powers[0] if len(powers) == 1 else None
+        source = match.group(1).upper() if match else None
+        charge = int(match.group(2)) if match and match.group(2) is not None else None
+        if charge is not None and not 0 <= charge <= 100:
+            charge = None
+        charge_valid = not re.search(r"\bCharge\s*:", rest, re.IGNORECASE) or charge is not None
+        known_battery = source == "BATT" and charge_valid and not changed_source.search(rest)
+        reason = rest[:powers[0].start()].strip() if powers else rest
         if kind == "DarkWake":
-            m_due = re.search(r"due to\s+(.+?)(?:\s+Using|$)", rest)
-            key = m_due.group(1).strip() if m_due else "unspecified"
+            cause = re.search(r"due to\s+(.+)$", reason)
+            key = cause.group(1).strip() if cause else "unspecified"
             dark_reasons[key] = dark_reasons.get(key, 0) + 1
-        events.append(
-            {
-                "timestamp": ts_str,
-                "kind": kind,
-                "power_source": power_src,
-                "charge_pct": charge_pct,
-                "reason": reason[:160],
-            }
-        )
+        events.append({"timestamp": ts_str, "kind": kind, "power_source": source,
+                       "charge_pct": charge, "reason": reason[:160]})
+        if kind == "Sleep":
+            active = {"at": ts_str, "last": stamp, "charge": charge, "wakes": 0,
+                      "known": known_battery and charge is not None}
+        elif active is not None:
+            active["known"] = active["known"] and stamp > active["last"] and known_battery
+            active["last"] = stamp
+            if kind == "DarkWake":
+                active["wakes"] += 1
+            elif kind == "Wake":
+                if active["known"] and charge is not None:
+                    # Only the endpoints are observed. Even a fully logged
+                    # pair does not establish continuous source or causation.
+                    battery_windows.append({"sleep_at": active["at"], "wake_at": ts_str,
+                            "start_pct": active["charge"], "end_pct": charge,
+                            "change_pct_points": charge - active["charge"],
+                            "dark_wakes_during_sleep": active["wakes"],
+                            "power_source_scope": "logged_batt_transitions"})
+                    if len(battery_windows) > _SLEEP_ENDPOINT_LIMIT:
+                        battery_windows.pop(0)
+                active = None
 
-    # Measure sleep-window battery drops correlated with DarkWakes
-    drain_events: List[Dict[str, Any]] = []
-    last_sleep: Optional[Dict[str, Any]] = None
-    darks_during_sleep = 0
-    for ev in events:
-        if ev["kind"] == "Sleep":
-            last_sleep = ev
-            darks_during_sleep = 0
-        elif ev["kind"] == "DarkWake" and last_sleep is not None:
-            darks_during_sleep += 1
-        elif ev["kind"] == "Wake" and last_sleep is not None:
-            c0 = last_sleep.get("charge_pct")
-            c1 = ev.get("charge_pct")
-            if (
-                last_sleep.get("power_source") == "BATT"
-                and isinstance(c0, int)
-                and isinstance(c1, int)
-                and c0 > c1
-            ):
-                drain_events.append(
-                    {
-                        "sleep_at": last_sleep["timestamp"],
-                        "wake_at": ev["timestamp"],
-                        "start_pct": c0,
-                        "end_pct": c1,
-                        "drop_pct": c0 - c1,
-                        "dark_wakes_during_sleep": darks_during_sleep,
-                    }
-                )
-            last_sleep = None
-            darks_during_sleep = 0
-
-    dark_count = sum(1 for e in events if e["kind"] == "DarkWake")
-    wake_count = sum(1 for e in events if e["kind"] == "Wake")
-    sleep_count = sum(1 for e in events if e["kind"] == "Sleep")
-    max_drop = max((d["drop_pct"] for d in drain_events), default=0)
-    if max_drop >= 5 or dark_count >= 15:
-        impact = "high"
-    elif max_drop >= 2 or dark_count >= 6:
-        impact = "moderate"
-    else:
-        impact = "low"
-
-    top_slow = [
-        {"driver": k, "max_delay_ms": v}
-        for k, v in sorted(slow_drivers.items(), key=lambda kv: kv[1], reverse=True)[:10]
-    ]
-    return {
-        "events": events[-30:],
-        "total_events_parsed": len(events),
-        "dark_wakes": dark_count,
-        "user_wakes": wake_count,
-        "sleeps": sleep_count,
-        "dark_wake_reasons": dark_reasons,
-        "slow_drivers": top_slow,
-        "sleep_battery_drain_events": drain_events[-10:],
-        "dark_wake_battery_impact": impact,
-    }, "live"
-
+    top_slow = [{"driver": k, "max_delay_ms": v}
+                for k, v in sorted(slow_drivers.items(), key=lambda kv: kv[1], reverse=True)[:10]]
+    result = {"sleep_evidence_schema": _SLEEP_EVIDENCE_SCHEMA, "events": events[-30:],
+              "total_events_parsed": len(events),
+              "dark_wakes": sum(1 for e in events if e["kind"] == "DarkWake"),
+              "user_wakes": sum(1 for e in events if e["kind"] == "Wake"),
+              "sleeps": sum(1 for e in events if e["kind"] == "Sleep"),
+              "dark_wake_reasons": dark_reasons, "slow_drivers": top_slow,
+              "battery_endpoint_windows": battery_windows}
+    return _scoped_sleep_log(result), "live"
 
 def collect_sleep_wake_info(
     ro_conn: Optional[sqlite3.Connection] = None,

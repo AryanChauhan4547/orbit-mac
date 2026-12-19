@@ -1210,7 +1210,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       <section class="panel" id="panel-sleep_wake">
         <div class="grid">
           <div class="card col-6">
-            <h2>Sleep / DarkWake / UserWake &amp; Battery Drain</h2>
+            <h2>Sleep, DarkWake &amp; Battery Evidence</h2>
             <div id="sw-summary"></div>
           </div>
           <div class="card col-6">
@@ -1936,10 +1936,16 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     // 7. Sleep/Wake & Boot
     const swStats = sw.stats || {};
     const swLog = sw.log_analysis || {};
+    const sleepEvidence = DATA.sleep_wake_evidence || {};
+    const logCounts = sleepEvidence.logged_counts;
+    const endpoints = sleepEvidence.battery_endpoint_windows || [];
+    const last = endpoints[endpoints.length - 1];
+    const logCountNote = sleepEvidence.log_count_source === "legacy_log_counts_only" ? " (legacy count only)" : "";
     document.getElementById("sw-summary").innerHTML =
-      kv("Sleep / DarkWake / UserWake", `${swStats.sleep_count ?? 0} / ${swStats.dark_wake_count ?? 0} / ${swStats.user_wake_count ?? 0}`) +
-      kv("DarkWake Battery Impact", String(swLog.dark_wake_battery_impact || "unavailable")) +
-      kv("Battery Drain Events", String((swLog.sleep_battery_drain_events || []).length)) +
+      kv("Logged Sleep / DarkWake / Wake", logCounts ? `${logCounts.sleeps} / ${logCounts.dark_wakes} / ${logCounts.user_wakes}${logCountNote}` : UNAVAIL) +
+      kv("Comparable battery endpoint change", last ? `${last.change_pct_points > 0 ? "+" : ""}${last.change_pct_points} percentage points (${last.start_pct}% to ${last.end_pct}%; ${endpoints.length} retained logged battery pair${endpoints.length === 1 ? "" : "s"})` : UNAVAIL) +
+      kv("DarkWake-attributed battery impact", "Unavailable — endpoints do not measure energy or establish cause") +
+      kv("Separate pmset Sleep / DarkWake / Wake counters", `${showV(swStats.sleep_count)} / ${showV(swStats.dark_wake_count)} / ${showV(swStats.user_wake_count)}`) +
       Object.entries(swLog.dark_wake_reasons || {}).slice(0, 5).map(([k, v]) => kv("DarkWake reason", `${k} (${v}x)`)).join("");
     document.getElementById("boot-summary").innerHTML =
       kv("Current Boot Time", boot.boottime_iso || "—") +
@@ -2739,9 +2745,13 @@ def generate_dashboard_html(
     partial_reason: Optional[str] = None,
 ) -> str:
     """Build self-contained offline 18-section dark-mode HTML dashboard (zero CDNs, zero file:// fetch)."""
+    from sys_optimizer.hardware_env import sleep_wake_evidence
+
     hist = history_data or {"telemetry": [], "cleanup_events": []}
     interval = refresh_interval_sec or DASHBOARD_REFRESH_INTERVAL_SEC
+    sw = snapshot.get("sleep_wake")
     payload = {
+        "sleep_wake_evidence": sleep_wake_evidence(sw.get("log_analysis") if isinstance(sw, dict) else None),
         "snapshot": snapshot,
         "history": hist,
         "dashboard_meta": _dashboard_meta(
