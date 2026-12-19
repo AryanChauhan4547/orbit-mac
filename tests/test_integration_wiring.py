@@ -52,7 +52,7 @@ class LoopHarness(unittest.TestCase):
                   writer=None, persist_fn=None, snapshot_fn=None, cfg=None,
                   telemetry_valid=True, housekeeping_result=None, legacy_writer=None,
                   lifecycle_writer=None, expected_rc=0, quiet_actions=False, weekly_fn=None,
-                  legacy_recover_fn=None, hardening_fn=None, ram_fn=None):
+                  legacy_recover_fn=None, hardening_fn=None, ram_fn=None, dup_fn=None):
         self.order = []
         self.log_lines = []
         self.lifecycle = []
@@ -183,7 +183,7 @@ class LoopHarness(unittest.TestCase):
                               side_effect=ram_fn or mark("ram_guard",
                                                {"actions": []})),
             mock.patch.object(perf_plus, "dup_clean_cycle",
-                              side_effect=mark("dup", {"actions": []})),
+                              side_effect=dup_fn or mark("dup", {"actions": []})),
             mock.patch.object(
                 perf_plus, "security_guard_cycle",
                 side_effect=mark("security", security_result or

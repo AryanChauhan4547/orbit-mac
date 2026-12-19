@@ -677,6 +677,10 @@ def _refresh_dashboard_cycle(
             except Exception:
                 use_snap = snap
                 partial_reason = "full_snapshot_failed"
+        if use_snap is not snap:
+            evidence = snap.get("duplicate_stage_evidence") or {}
+            if evidence.get("origin") == "current_cycle":
+                use_snap["duplicate_stage_evidence"] = evidence
         return _dash.refresh_dashboard_if_due(
             use_snap, cfg=cfg, now_epoch=now, path=target,
             paused=paused, force=True,
@@ -1508,6 +1512,11 @@ def build_snapshot(
             )
         else:
             snapshot["plugins"] = list_plugins(ro_conn=ro_conn, verify=False)
+
+    if mode in ("run", "gui", "serve"):
+        from sys_optimizer.duplicate_evidence import read_retained
+
+        snapshot["duplicate_stage_evidence"] = read_retained(ro_conn)
 
     snapshot["recommendations"] = build_recommendations(snapshot)
     return snapshot
@@ -3495,6 +3504,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if not _heavy_defer["defer"]:
                     _dup = _pp_ac.dup_clean_cycle(now=tel["epoch"], cfg=cfg)
                     actions.extend(_dup.get("actions") or [])
+                    from sys_optimizer import duplicate_evidence as _dup_evidence
+
+                    _receipt = _dup_evidence.from_scheduled_cycle(_dup, int(tel["epoch"]))
+                    if _receipt is not None:
+                        # The stage journal and this transaction are distinct.
+                        # A current-cycle view does not imply a cached receipt was committed.
+                        snap["duplicate_stage_evidence"] = _dup_evidence.public_view(
+                            {"origin": "current_cycle", "receipt": _receipt})
+                        _dup_evidence.store_locked(conn, _receipt)
             except Exception:
                 pass
             # Security guard (fail-open): baseline+diff suspicious watch,

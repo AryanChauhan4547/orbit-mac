@@ -806,6 +806,8 @@ def build_adaptive_ui_data(snapshot: Optional[Dict[str, Any]] = None,
                                         history=intel_history,
                                         current=current, now=now)
     actions = st.get("recent_actions") or snap.get("recent_actions")
+    from sys_optimizer.duplicate_evidence import public_view
+
     return {
         "health": build_health_summary(snap),
         "graphs": graphs,
@@ -814,6 +816,7 @@ def build_adaptive_ui_data(snapshot: Optional[Dict[str, Any]] = None,
         "security_alerts": build_security_alerts(
             st if st.get("security_alerts") is not None else snap),
         "duplicates": build_duplicate_results(st),
+        "duplicate_stage_evidence": public_view(snap.get("duplicate_stage_evidence"), now=now),
         "undo_center": build_undo_center(
             undo_manifests if undo_manifests is not None
             else st.get("undo_manifests"), exists_fn=exists_fn),
@@ -1638,13 +1641,42 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     const dup = a.duplicates || {};
     const undo = a.undo_center || {};
     const sec = a.security_alerts || {};
+    const exact = a.duplicate_stage_evidence || {};
+    const receipt = exact.receipt || {};
+    const reasons = {
+      no_exact_plan: "No exact copies were included in this plan.",
+      first_evaluation: "First evaluation only; nothing moved.",
+      report_only: "Report only; nothing moved.",
+      safety_gate: "Staging blocked by the safety gate.",
+      journal_not_ready: "An existing staging journal or its safety could not be verified.",
+      journal_prepare_failed: "Staging could not start: journal preparation failed.",
+      entries_not_staged: "No planned entries were staged.",
+      postcheck_failed_recovery_pending: "Post-check failed; recovery confirmation is pending.",
+      stage_move_unresolved: "A staging attempt is unresolved.",
+      final_journal_unconfirmed: "Staging was observed, but the final journal is unconfirmed.",
+      journal_verified: "The stage journal was verified at this evaluation."
+    };
+    const countBytes = (n, b) => n + (n === 1 ? " file" : " files") + " / " + Number(b).toLocaleString() + " bytes";
+    const stagePanel = '<section id="exact-duplicate-stage" aria-label="Exact-duplicate cleanup evidence">' +
+      kv("Exact-duplicate cleanup", exact.kind === "observed" ? reasons[receipt.reason] : "Last evaluation unavailable") +
+      (exact.kind === "observed" ?
+        kv("Last evaluated", new Date(receipt.epoch * 1000).toLocaleString() + " (" + exact.age + " at snapshot)") +
+        kv("Evidence source", exact.origin === "current_cycle" ? "Current cycle snapshot (status record not read back)" : "Retained local record") +
+        kv("Exact-copy plan", countBytes(receipt.planned_files, receipt.planned_bytes)) +
+        kv("Journal-verified staging", receipt.committed_files == null ? "Unconfirmed" : countBytes(receipt.committed_files, receipt.committed_bytes)) +
+        (receipt.observed_uncommitted_files ? kv("Observed before journal confirmation", countBytes(receipt.observed_uncommitted_files, receipt.observed_uncommitted_bytes)) : "") +
+        (receipt.reported_skips ? kv("Reported skips", receipt.reported_skips) : "") +
+        (receipt.undo_batch ? kv("Recorded undo batch", receipt.undo_batch + " (current undo readiness not checked)") : "") +
+        (receipt.marker_cleanup_pending ? kv("Journal marker cleanup", "Still unconfirmed at that evaluation") : "") : "") +
+      kv("Disk space gained", "Not measured. Moving files to same-volume Trash is staging, not removal.") + "</section>";
     el.innerHTML =
       `<div class="row-kv"><span>Workload</span><span class="mono">${esc(wl.workload || "unknown")} • confidence ${esc(wl.confidence || "none")} ${kindPill(wl.kind)}</span></div>` +
       ((wl.evidence || []).length ? `<div class="kpi-sub">${esc((wl.evidence || []).join("; "))}</div>` : "") +
       predRows + graphRows +
       kv("Security alerts open", sec.open_count != null ? String(sec.open_count) : "unavailable") +
-      kv("Duplicate groups", dup.groups != null ? String(dup.groups) : "unavailable — " + (dup.reason || "no scan result")) +
-      kv("Undo center items", undo.total_items != null ? `${undo.total_items} items • ${fmtBytes(undo.total_bytes || 0)}` : "unavailable — " + (undo.reason || "no manifests")) +
+      (dup.groups != null ? kv("Duplicate groups", String(dup.groups)) : "") +
+      (undo.total_items != null ? kv("Supplied undo inventory", `${undo.total_items} items • ${fmtBytes(undo.total_bytes || 0)}`) : "") +
+      stagePanel +
       labelledKv("GPU utilisation", (a.health || {}).gpu_utilisation) +
       labelledKv("Per-app bandwidth", (a.health || {}).per_app_bandwidth) +
       `<div class="kpi-sub" style="margin-top:8px;">Modules (read-only here; change config to toggle)</div>` + modRows;

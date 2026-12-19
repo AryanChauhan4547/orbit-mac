@@ -3278,7 +3278,8 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
               "visual_auto": False, "visual_report_only": True, "first_run_report_only": first_run,
               "images_hashed": hashed_count,
               "image_decode_available": hashed_count > 0 or not images,
-              "staged_bytes": 0, "freed_bytes": 0, "actions": []}
+              "staged_bytes": 0, "freed_bytes": 0, "actions": [],
+              "stage_safety_blocked": bool(blocked), "dry_run": bool(dry_run)}
     for kind, rows, size in (("exact", exact_remove, exact_bytes),
                              ("image", img_report, img_bytes)):
         if rows:
