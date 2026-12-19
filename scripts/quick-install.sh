@@ -3,13 +3,10 @@ set -euo pipefail
 
 # One-line remote installer for ORBIT (signed release only):
 #   curl -fsSL https://raw.githubusercontent.com/AryanChauhan4547/orbit-mac/v2.5.5/scripts/quick-install.sh | bash
-# Pins a signed release tag (never floating main) and installs only
-# after install.sh verifies the Ed25519-signed payload manifest
-# (per-file SHA-256) inside the checkout. Fail-closed.
-
+# Always use a private, disposable checkout. A prior Git worktree, including
+# one left by an older installer, is not owned by this invocation.
 ORBIT_VERSION="${ORBIT_VERSION:-2.5.5}"
 REPO_URL="${ORBIT_REPO_URL:-https://github.com/AryanChauhan4547/orbit-mac.git}"
-SRC_DIR="${ORBIT_SRC_DIR:-$HOME/.local/share/orbit-mac-src}"
 
 echo "=== ORBIT $ORBIT_VERSION One-Line Installer (signed release) ==="
 if ! command -v git >/dev/null 2>&1; then
@@ -17,21 +14,18 @@ if ! command -v git >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ -d "$SRC_DIR/.git" ]]; then
-  echo "Updating existing checkout at $SRC_DIR to signed tag v$ORBIT_VERSION..."
-  git -C "$SRC_DIR" fetch --depth 1 origin "tag" "v$ORBIT_VERSION"
-  git -C "$SRC_DIR" checkout -f "v$ORBIT_VERSION"
-else
-  if [[ -e "$SRC_DIR" && ! -f "$SRC_DIR/.orbit-src-marker" ]]; then
-    echo "ERROR: $SRC_DIR exists and is not an Orbit checkout; refusing to delete." >&2; exit 1
-  fi
-  rm -rf "$SRC_DIR"
-  mkdir -p "$(dirname "$SRC_DIR")"
-  echo "Cloning ORBIT v$ORBIT_VERSION into $SRC_DIR..."
-  git clone --depth 1 --branch "v$ORBIT_VERSION" "$REPO_URL" "$SRC_DIR"
-  touch "$SRC_DIR/.orbit-src-marker"
-fi
+stage="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/orbit-quick-install.XXXXXXXX")"
+readonly stage
+trap 'rm -rf -- "$stage"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# install.sh verifies orbit-manifest.json (Ed25519 + SHA-256) before
-# overwriting anything; a tampered tree aborts with no partial install.
-ORBIT_VERSION="$ORBIT_VERSION" bash "$SRC_DIR/scripts/install.sh"
+# ORBIT_SRC_DIR used to name a persistent source checkout. Do not touch that
+# path, even when it has a .git directory or an old .orbit-src-marker.
+src="$stage/source"
+echo "Fetching ORBIT v$ORBIT_VERSION into a temporary checkout..."
+git clone --depth 1 --branch "v$ORBIT_VERSION" -- "$REPO_URL" "$src"
+
+# Keep the original installer and its mandatory payload verification unchanged.
+ORBIT_VERSION="$ORBIT_VERSION" bash "$src/scripts/install.sh"
