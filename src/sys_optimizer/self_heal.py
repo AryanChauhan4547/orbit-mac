@@ -326,7 +326,7 @@ def execute_approved_proposal(
     if rule_id == "governor_profile_change" and params.get("profile"):
         from sys_optimizer.governor import set_profile
 
-        pres = set_profile(conn, str(params["profile"]), reason=f"approval_{aid}", dry_run=False)
+        pres = set_profile(conn, str(params["profile"]), reason=f"approval_{aid}", dry_run=False, user_selected=True)
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         if pres.get("ok"):
             post = capture_effect_metrics(refresh_telemetry=True, cfg=cfg)

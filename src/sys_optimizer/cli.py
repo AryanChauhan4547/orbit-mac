@@ -3,6 +3,7 @@
 import errno
 import fcntl
 import json
+import math
 import os
 import re
 import sys
@@ -153,6 +154,158 @@ def _auto_actions_paused(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
                      reason="safety_unverified:safe_mode_check_failed")
         return state
     return state
+
+
+def _finish_cli_transaction(conn):
+    """Only the outer CLI owner may checkpoint earlier work before an isolated action."""
+    try:
+        if conn is None:
+            return False
+        if conn.in_transaction:
+            conn.execute("COMMIT")
+        return conn.in_transaction is False
+    except Exception:
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        except Exception:
+            # Never let generic close_writer_db commit a rejected partial transaction.
+            conn.close()
+        return False
+
+
+def _read_governor_planner_state(path):
+    # A missing file is a new tracker. A broken/denied file must not reset
+    # cooldown or be overwritten as if the previous tracker were empty.
+    from sys_optimizer.governor import _runtime_image
+    image = _runtime_image(path, max_bytes=2*1024*1024)
+    if image is None:
+        return {}
+    value = json.loads(image[4].decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("unavailable profile tracker")
+    return value
+
+
+def _profile_tick(conn, cfg, snap, signals, recovery):
+    """Run only the established recommendation. Separate admission, apply and tracking."""
+    from sys_optimizer import core, governor as gov, perf_plus as pp
+    base = {"applied": False, "status": "deferred"}
+    try:
+        epoch = snap["telemetry"]["epoch"]
+        def gate(requested=None):
+            if (not isinstance(signals, dict) or signals.get("available") is not True
+                    or signals.get("validity") != "valid"
+                    or type(epoch) not in (int, float) or not math.isfinite(epoch)
+                    or not 0 <= time.time() - epoch <= 600):
+                return "telemetry_unavailable"
+            # Same signals/gates, checked again at actual file publication. Unknown,
+            # stale and late emergency state do not authorize a runtime-setting change.
+            live_signals = gov.extract_telemetry_signals(snap)
+            if live_signals.get("validity") != "valid" or live_signals.get("available") is not True:
+                return "telemetry_unavailable"
+            # The recommender has fallback values for display previews. Those
+            # substitutes are not observed workload/power data for taking action.
+            tel = snap["telemetry"]
+            cpu, mem, power = (tel.get(k) or {} for k in ("cpu", "memory", "power"))
+            thermal, disk = tel.get("sysload") or {}, tel.get("disk") or {}
+            col = snap.get("colima") or (snap.get("services") or {}).get("colima") or {}
+            acquired = tel.get("governor_inputs")
+            if not isinstance(acquired, dict) or not all(acquired.get(field) is True
+                    for field in ("cpu","pressure","power_source","lpm","thermal","disk")):
+                return "telemetry_unavailable"
+            def number(value, low, high=None):
+                return (type(value) in (float,int) and math.isfinite(value)
+                        and value >= low and (high is None or value <= high))
+            if (type(disk.get("critical")) is not bool or type(power.get("on_battery")) is not bool
+                    or power.get("on_battery") and not number(power.get("battery_pct"),0,100)
+                    or not number(power.get("low_power_mode"),0,1) or power["low_power_mode"] not in (0,1)
+                    or type(thermal.get("thermal_healthy")) is not bool
+                    or type(mem.get("vm_pressure_level")) is not int or mem["vm_pressure_level"] not in (1,2,4)
+                    or type(cpu.get("hw_ncpu")) is not int or cpu["hw_ncpu"] <= 0
+                    or not number(cpu.get("load_1m"),0)):
+                return "telemetry_unavailable"
+            priority = disk["critical"] or not thermal["thermal_healthy"] or power["low_power_mode"] == 1 or (
+                power["on_battery"] and power["battery_pct"] <= 30)
+            if not priority:
+                observed = col.get("governor_colima_observation")
+                tracked = col.get("active_docker_cmds")
+                if not (col.get("governor_tracked_commands_observed") is True and type(tracked) is int and tracked >= 0
+                        and ((col.get("running") is True and observed == "reported_running")
+                             or (col.get("running") is False and observed == "configured_program_absent" and tracked == 0))):
+                    return "workload_unverified"
+            if not isinstance(recovery, dict) or type(recovery.get("unresolved")) is not int or recovery["unresolved"] != 0:
+                return "journal_unresolved"
+            owner_veto = gov.switch_policy_block_reason(cfg, requested_profile=requested)
+            if owner_veto:
+                return owner_veto
+            pause = _pause_with_pending_recovery(_auto_actions_paused(cfg), recovery)
+            if pause.get("paused") is not False or core.destructive_blocked_reason(cfg, require_explicit_flags=True):
+                return "paused_or_unknown"
+            return None
+        block = gate()
+        if block:
+            return dict(base, reason=block)
+        viewed = gov.get_active_profile(ro_conn=conn, live=snap)
+        if viewed.get("consistency") not in ("matched", "not_configured"):
+            return dict(base, reason="profile_state_unverified", consistency=viewed.get("consistency"))
+        # An unconfigured installation has no observed active selection. Balanced
+        # is the existing planning baseline only, never an 'active' UI receipt.
+        active = viewed.get("active_profile") or "balanced"
+        rec = gov.recommend_profile(snap)
+        path = pp.PERF_PLUS_STATE
+        state = _read_governor_planner_state(path)
+        last = state.get("gov_last_switch_epoch", 0)
+        count = state.get("gov_candidate_count", 0)
+        if (type(last) not in (int,float) or not math.isfinite(last) or not 0 <= last <= epoch
+                or type(count) is not int or not 0 <= count):
+            return dict(base, reason="tracker_unavailable")
+        prior = dict(state)
+        # The verified auto decision time in the database also protects the
+        # next tick if recording the JSON cooldown failed after the switch.
+        if viewed.get("consistency") == "matched" and viewed.get("mode") == "auto" and str(viewed.get("reason") or "").startswith("auto:"):
+            last_verified = viewed.get("updated_epoch")
+            if type(last_verified) is not int or not 0 <= last_verified <= epoch:
+                return dict(base, reason="selection_time_unavailable")
+            prior["gov_last_switch_epoch"] = max(last, last_verified)
+        plan = pp.governor_auto_decision(active, rec["profile"], prior, epoch,
+                                       mode=viewed["mode"], active_updated_epoch=viewed["updated_epoch"], cfg=cfg)
+        def persist(after):
+            if _read_governor_planner_state(path) != state:
+                return False
+            if after != state:
+                pp._save_state(path, after)
+            return _read_governor_planner_state(path) == after
+        if not plan.get("switch"):
+            return dict(base, status="no_switch", reason=plan["reason"],
+                        tracker="observed" if persist(plan["state"]) else "unconfirmed")
+        block = gate(plan["to"])
+        if block:
+            return dict(base, reason=block)
+        if not _finish_cli_transaction(conn):
+            return dict(base, reason="cycle_database_checkpoint_unconfirmed")
+        # Cooldown is credited only after runtime AND committed DB/timeline agree.
+        late_veto = None
+        def final_admission():
+            nonlocal late_veto
+            late_veto = gate(plan["to"])
+            return late_veto is None
+        result = gov.set_profile(conn, plan["to"], reason="auto:{}".format(rec["reason"]),
+                                admission=final_admission)
+        if late_veto and result.get("runtime_write") == "not_attempted":
+            return dict(base, reason="admission_changed", gate_reason=late_veto, receipt=result)
+        if (result.get("ok") is not True or result.get("database_receipt") != "independently_observed"
+                or result.get("runtime_write") != "observed"):
+            return dict(base, status="apply_unconfirmed", reason=result.get("error", "receipt_unavailable"),
+                        receipt=result)
+        try:
+            tracked = persist(plan["state_if_applied"])
+        except Exception:
+            tracked = False
+        return {"applied": True, "status": "applied", "from": viewed["active_profile"], "to": plan["to"],
+                "tracker": "observed" if tracked else "unconfirmed", "receipt": result}
+    except Exception:
+        return dict(base, reason="evidence_unavailable")
 
 
 def _ram_guard_view(cfg, *, now=None, report=None):
@@ -2432,14 +2585,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             if opts["dry_run"] and mode == "profiles" and opts["profile_name"]:
                 from sys_optimizer.governor import set_profile
 
-                pr = set_profile(None, opts["profile_name"], reason=opts["reason"], dry_run=True)
+                pr = set_profile(None, opts["profile_name"], reason=opts["reason"], dry_run=True, user_selected=True)
                 if opts["json"]:
                     print(json.dumps(pr, indent=2))
                 elif not pr.get("ok"):
                     sys.stderr.write(pr.get("error", "profile error") + "\n")
                     return 2
                 else:
-                    print(f"[dry-run] Would set Governor profile '{pr['active_profile']}' -> {pr['runtime_conf_path']}")
+                    print(f"[dry-run] Would set Governor profile '{pr['requested_profile']}' -> {pr['runtime_conf_path']}")
                 return 0 if pr.get("ok") else 2
 
             if opts["dry_run"] and mode == "alerts" and (opts["ack_id"] or opts["resolve_id"]):
@@ -2810,7 +2963,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if mode == "profiles" and opts["profile_name"]:
             from sys_optimizer.governor import set_profile
 
-            pr = set_profile(conn, opts["profile_name"], reason=opts["reason"], dry_run=False)
+            pr = set_profile(conn, opts["profile_name"], reason=opts["reason"], dry_run=False, user_selected=True)
             if opts["json"]:
                 print(json.dumps(pr, indent=2))
             elif not pr.get("ok"):
@@ -2843,8 +2996,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 from sys_optimizer.self_heal import execute_approved_proposal
                 from sys_optimizer.telemetry import collect_fast_telemetry
 
-                tel_now = collect_fast_telemetry(cfg, ro_conn=conn)
-                exec_res = execute_approved_proposal(conn, dres, cfg, tel_now)
+                if dres.get("rule_id") == "governor_profile_change" and not _finish_cli_transaction(conn):
+                    dres.update(ok=False, error="approval_commit_unconfirmed")
+                    exec_res = {"executed": False, "status": "unconfirmed"}
+                else:
+                    tel_now = collect_fast_telemetry(cfg, ro_conn=conn)
+                    exec_res = execute_approved_proposal(conn, dres, cfg, tel_now)
                 dres["execution"] = exec_res
             if opts["json"]:
                 print(json.dumps(dres, indent=2))
@@ -2952,6 +3109,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             col_res = perform_colima_idle_check(cfg, tel["power"], dry_run=False)
             actions.extend(col_res["actions"])
             snap["colima"]["running"] = col_res["colima"]["running"]
+            # Only the last observation (not an earlier cached result) informs
+            # the separate profile advisor. A just-updated VM needs a new sample.
+            for field in ("governor_colima_observation","governor_tracked_commands_observed","active_docker_cmds"):
+                snap["colima"][field] = (None if col_res.get("actions") else col_res["colima"].get(field))
+
 
         adm_orp = evaluate_admission(
             "orphan_sweep",
@@ -3280,34 +3442,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _pp_ac.rotate_log()
             except Exception:
                 pass
-            # Governor recommendation -> auto-apply (hysteresis/cooldown)
-            try:
-                from sys_optimizer.governor import (
-                    get_active_profile,
-                    recommend_profile,
-                    set_profile,
-                )
-
-                _gov = get_active_profile(ro_conn=conn, live=snap)
-                _rec = recommend_profile(snap)
-                _state = _pp_ac._load_state(_pp_ac.PERF_PLUS_STATE)
-                _dec = _pp_ac.governor_auto_decision(
-                    _gov.get("active_profile") or "balanced",
-                    _rec.get("profile") or "balanced",
-                    _state, tel["epoch"],
-                    mode=_gov.get("mode") or "auto",
-                    active_updated_epoch=_gov.get("updated_epoch") or 0,
-                    cfg=cfg)
-                _pp_ac._save_state(_pp_ac.PERF_PLUS_STATE, _dec["state"])
-                if _dec.get("switch"):
-                    _sp = set_profile(
-                        conn, _dec["to"],
-                        reason="auto:{}".format(_rec.get("reason")))
-                    if _sp.get("ok"):
-                        actions.append("profile:{}->{}".format(
-                            _dec["from"], _dec["to"]))
-            except Exception:
-                pass
+            # A candidate/cooldown is not a verified runtime change.
+            _profile = _profile_tick(conn, cfg, snap, gov_step.get("signals"), _journal_recovery)
+            snap["profile_decision"] = _profile
+            if _profile["applied"]:
+                actions.append("profile:{}->{}".format(_profile["from"] or "unconfigured", _profile["to"]))
+            elif _profile.get("status") == "apply_unconfirmed":
+                actions.append("profile_unconfirmed:{}".format(_profile["reason"]))
             # Read the current approval queue and bounded activity log only
             # when a report is due; neither establishes total manual work.
             try:

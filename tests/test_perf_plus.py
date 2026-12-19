@@ -288,10 +288,10 @@ class AutonomyTests(unittest.TestCase):
                                        d1["state"], now + 300)
         self.assertTrue(d2["switch"])
         d3 = pp.governor_auto_decision("performance", "balanced",
-                                       d2["state"], now + 600)
+                                       d2["state_if_applied"], now + 600)
         self.assertFalse(d3["switch"])  # cooldown, no flap
         eco = pp.governor_auto_decision("performance", "eco",
-                                        d2["state"], now + 600)
+                                        d2["state_if_applied"], now + 600)
         self.assertTrue(eco["switch"])  # safety switches immediately
 
     def test_manual_profile_respected(self):

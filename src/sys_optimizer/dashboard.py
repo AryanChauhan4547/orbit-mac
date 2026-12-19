@@ -106,7 +106,7 @@ def render_tui(snapshot: Dict[str, Any], width: Optional[int] = None) -> str:
         + (" " * pad)
         + _c(_score_color(hs["total"]), score_badge, col_on)
     )
-    prof_name = gov.get("active_profile") or pdet.get("adaptive_profile", {}).get("profile") or "unavailable"
+    prof_name = gov.get("active_profile") or "unavailable"
     open_alerts = sum(1 for a in alerts if a.get("status") == "open")
     pend_app = sum(1 for a in approvals if a.get("status") == "pending")
     lines.append(
@@ -1692,7 +1692,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
     const openAlerts = alerts.filter(a => a.status === "open").length;
     const pendApp = approvals.filter(a => a.status === "pending").length;
-    const activeProf = gov.active_profile || (pdet.adaptive_profile || {}).profile || null;
+    const activeProf = gov.active_profile || null;
 
     const loadTxt = [cpu.load_1m, cpu.load_5m, cpu.load_15m].map(v => v == null ? UNAVAIL : Number(v).toFixed(2)).join("/");
     document.getElementById("hdr-meta").textContent = `sysopt ${s.version ? "v" + s.version : "version unavailable"} • ${tel.timestamp || s.timestamp || "timestamp unavailable"} • Load ${loadTxt}`;
@@ -2100,6 +2100,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       kv("M3 Governor State", `${gm3.state || UNAVAIL} (smoothness_first=${showV(gm3.smoothness_first)}, deferred=${Array.isArray(gm3.deferred_tasks) ? gm3.deferred_tasks.length : UNAVAIL})`) +
       m3Tr +
       kv("Active Profile / Mode", `${showV(activeProf)} (${gov.mode || UNAVAIL}, idle=${showV(gov.idle_seconds, "s")})`) +
+      kv("Runtime / Database", showV(gov.consistency)) +
       kv("Live Recommendation", `${((gov.recommended || {}).profile) || UNAVAIL} — ${((gov.recommended || {}).reason) || UNAVAIL}`) +
       allProfs.map(pr => `
         <div class="rec-card">

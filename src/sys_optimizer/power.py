@@ -217,7 +217,8 @@ def determine_adaptive_profile(
             gov_profile = str(gov.get("profile"))
             gov_mode = str(gov.get("mode", "auto"))
             gov_idle = gov.get("idle_seconds")
-            result["governor_synced"] = True
+            result["governor_synced"] = gov.get("consistency") == "matched"
+            result["governor_consistency"] = gov.get("consistency")
             result["governor_profile"] = gov_profile
             result["governor_mode"] = gov_mode
             if gov.get("reason"):

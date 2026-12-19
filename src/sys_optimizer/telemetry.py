@@ -285,7 +285,7 @@ def _collect_sysctl() -> Dict[str, Any]:
         "kern.memorystatus_level",
         "kern.memorystatus_vm_pressure_level",
     ]
-    rc, out, _ = run_cmd(["sysctl", "-n"] + keys, timeout=3.0)
+    rc, out, err = run_cmd(["sysctl", "-n"] + keys, timeout=3.0)
     lines = out.splitlines() if rc == 0 else []
 
     def line(idx: int) -> str:
@@ -331,7 +331,15 @@ def _collect_sysctl() -> Dict[str, Any]:
     vm_pressure = parse_int(8, -1)
     pressure_map = {1: "normal", 2: "warn", 4: "critical"}
 
+    # The legacy projection uses defaults for display. Record acquisition
+    # separately so defaults never authorize an effective profile change.
+    clean = rc == 0 and not (err or "").strip() and len(lines) == len(keys)
+    load_shape = re.fullmatch(r"(?:\{\s*)?\d+(?:\.\d+)?(?:\s+\d+(?:\.\d+)?){2}(?:\s*\})?", line(6))
+    cpu_known = bool(clean and line(3).isdigit() and hw_ncpu > 0 and load_shape
+                     and line(6).startswith("{") == line(6).endswith("}"))
     return {
+        "governor_cpu_observed": cpu_known,
+        "governor_pressure_observed": clean and vm_pressure in (1,2,4),
         "boottime_epoch": boottime_epoch,
         "swap_total": swap_total,
         "swap_used": swap_used,
@@ -411,9 +419,10 @@ def _collect_vm_stat() -> Dict[str, Any]:
 
 def _collect_disk() -> Dict[str, Any]:
     """Measure APFS Data volume space via df -P -k $HOME."""
-    rc, out, _ = run_cmd(["df", "-P", "-k", HOME], timeout=3.0)
+    rc, out, err = run_cmd(["df", "-P", "-k", HOME], timeout=3.0)
     total_kb = used_kb = avail_kb = cap_pct = 0
     mount = "/System/Volumes/Data"
+    disk_observed = False
     if rc == 0 and out:
         lines = out.strip().splitlines()
         if len(lines) >= 2:
@@ -425,9 +434,14 @@ def _collect_disk() -> Dict[str, Any]:
                 cap_str = parts[4].rstrip("%")
                 cap_pct = int(cap_str) if cap_str.isdigit() else 0
                 mount = parts[5]
+                disk_observed = bool(not (err or "").strip() and len(lines) == 2 and
+                                     len(parts) >= 6 and all(v.isdigit() for v in parts[1:4])
+                                     and re.fullmatch(r"\d{1,3}%", parts[4]) and 0 <= cap_pct <= 100
+                                     and total_kb > 0 and used_kb <= total_kb and avail_kb <= total_kb)
     avail_gib = round(avail_kb / 1048576.0, 1)
     critical = (avail_kb > 0 and avail_kb < 15728640) or cap_pct > 90
     return {
+        "governor_disk_observed": disk_observed,
         "mount": mount,
         "total_kb": total_kb,
         "used_kb": used_kb,
@@ -443,8 +457,9 @@ def _collect_disk() -> Dict[str, Any]:
 
 def _collect_pmset_fast() -> Dict[str, Any]:
     """Collect sysload, battery summary, and lowpowermode without streaming logs."""
-    rc_sys, out_sys, _ = run_cmd(["pmset", "-g", "sysload"], timeout=3.0)
+    rc_sys, out_sys, err_sys = run_cmd(["pmset", "-g", "sysload"], timeout=3.0)
     combined = user_lvl = batt_lvl = thermal = "Unknown"
+    thermal_values = []
     if rc_sys == 0 and out_sys:
         for ln in out_sys.splitlines():
             if "=" not in ln:
@@ -460,10 +475,12 @@ def _collect_pmset_fast() -> Dict[str, Any]:
                 batt_lvl = val
             elif "thermal level" in lhs_l:
                 thermal = val
+                if lhs_l.strip() == "thermal level":
+                    thermal_values.append(val.lower())
 
     thermal_healthy = thermal.lower() in ("great", "ok")
 
-    rc_b, out_b, _ = run_cmd(["pmset", "-g", "batt"], timeout=3.0)
+    rc_b, out_b, err_b = run_cmd(["pmset", "-g", "batt"], timeout=3.0)
     source = "Unknown"
     on_battery = False
     battery_pct: Optional[int] = None
@@ -493,14 +510,18 @@ def _collect_pmset_fast() -> Dict[str, Any]:
 
     ns_info = get_nsprocessinfo_state()
     lpm: Optional[int] = None
+    lpm_observed = False
     if ns_info is not None:
         lpm = ns_info["low_power_mode"]
+        lpm_observed = type(lpm) is int and lpm in (0,1)
     else:
-        rc_pm, out_pm, _ = run_cmd(["pmset", "-g"], timeout=3.0)
+        rc_pm, out_pm, err_pm = run_cmd(["pmset", "-g"], timeout=3.0)
         if rc_pm == 0 and out_pm:
             m_lpm = re.search(r"lowpowermode\s+(\d+)", out_pm)
             if m_lpm:
                 lpm = int(m_lpm.group(1))
+                exact = re.findall(r"^\s*lowpowermode\s+([01])\s*$", out_pm, re.MULTILINE)
+                lpm_observed = not (err_pm or "").strip() and len(exact) == 1 and int(exact[0]) == lpm
     if lpm is None:
         lpm = 0
 
@@ -525,11 +546,19 @@ def _collect_pmset_fast() -> Dict[str, Any]:
             "user": user_lvl,
             "battery": batt_lvl,
             "thermal": thermal,
+            "governor_thermal_observed": bool(rc_sys == 0 and not (err_sys or "").strip()
+                and thermal_values == [thermal.strip().lower()] and thermal_values[0] in ("great","ok","fair","poor","serious","critical")
+                and (not ns_info or (type(therm_state) is int and therm_state in (0,1,2,3)
+                                     and not (thermal_healthy and therm_state >= 2)))),
             "thermal_healthy": thermal_healthy,
             "thermal_state": therm_state,
             "thermal_state_label": therm_state_label,
         },
         "power": {
+            "governor_power_source_observed": bool(rc_b == 0 and not (err_b or "").strip()
+                and source in ("AC Power","Battery Power")
+                and re.fullmatch(r"Now drawing from '(?:AC Power|Battery Power)'", out_b.splitlines()[0].strip())),
+            "governor_lpm_observed": lpm_observed,
             "source": source,
             "on_battery": on_battery,
             "battery_pct": battery_pct,
@@ -766,6 +795,14 @@ def collect_fast_telemetry(cfg: Dict[str, int], ro_conn=None) -> Dict[str, Any]:
     return {
         "timestamp": ts_iso,
         "epoch": now,
+        "governor_inputs": {
+            "cpu": sys_m.get("governor_cpu_observed") is True,
+            "pressure": sys_m.get("governor_pressure_observed") is True,
+            "disk": disk_m.get("governor_disk_observed") is True,
+            "thermal": pm_m["sysload"].get("governor_thermal_observed") is True,
+            "power_source": pm_m["power"].get("governor_power_source_observed") is True,
+            "lpm": pm_m["power"].get("governor_lpm_observed") is True,
+        },
         "uptime_seconds": uptime_sec,
         "memory": {
             "total_gib": sys_m["mem_gib"],

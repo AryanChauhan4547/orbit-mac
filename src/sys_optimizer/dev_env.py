@@ -156,16 +156,20 @@ def has_active_docker_cmds(cleanup_dead: bool = False) -> Dict[str, Any]:
     """Check RUN_DIR/colima-active-cmds/*.cmd verifying PID + lstart to stop build races."""
     active: List[Dict[str, Any]] = []
     dead_files: List[str] = []
-    if not os.path.isdir(COLIMA_ACTIVE_DIR):
-        return {"active_count": 0, "active_cmds": active, "dead_files": dead_files}
-
+    observed = True
     try:
-        entries = list(os.scandir(COLIMA_ACTIVE_DIR))
+        with os.scandir(COLIMA_ACTIVE_DIR) as scan:
+            entries = list(scan)
+    except FileNotFoundError:
+        return {"active_count": 0, "active_cmds": active, "dead_files": dead_files, "count_observed": True}
     except OSError:
-        return {"active_count": 0, "active_cmds": active, "dead_files": dead_files}
+        return {"active_count": 0, "active_cmds": active, "dead_files": dead_files, "count_observed": False}
 
     for entry in entries:
-        if not entry.name.endswith(".cmd") or entry.is_symlink():
+        if not entry.name.endswith(".cmd"):
+            continue
+        if entry.is_symlink():
+            observed = False
             continue
         try:
             with open(entry.path, "r", encoding="utf-8", errors="replace") as f:
@@ -175,6 +179,7 @@ def has_active_docker_cmds(cleanup_dead: bool = False) -> Dict[str, Any]:
             started_epoch = int(lines[2]) if len(lines) >= 3 and lines[2].isdigit() else 0
             subcmd = lines[3] if len(lines) >= 4 else ""
         except (OSError, ValueError):
+            observed = False
             dead_files.append(entry.path)
             if cleanup_dead:
                 # own-artifact exempt (see _unlink_own_artifact):
@@ -189,8 +194,15 @@ def has_active_docker_cmds(cleanup_dead: bool = False) -> Dict[str, Any]:
                 cur_lstart = _pid_lstart(pid)
                 if cur_lstart and rec_lstart and cur_lstart == rec_lstart:
                     alive = True
-            except OSError:
+                if not cur_lstart or not rec_lstart:
+                    observed = False
+            except ProcessLookupError:
                 alive = False
+            except OSError:
+                observed = False
+                alive = False
+        else:
+            observed = False
 
         if alive:
             active.append(
@@ -209,6 +221,7 @@ def has_active_docker_cmds(cleanup_dead: bool = False) -> Dict[str, Any]:
                 _unlink_own_artifact(entry.path, allowed_dir=COLIMA_ACTIVE_DIR, suffix=".cmd")
 
     return {
+        "count_observed": observed,
         "active_count": len(active),
         "active_cmds": active,
         "dead_files": dead_files,
@@ -261,8 +274,25 @@ def probe_colima(
     running = False
     containers = 0
     idle_elapsed = -1
-    if os.access(COLIMA_BIN, os.X_OK) and (deep_probe or _colima_has_live_artifacts()):
-        rc_c, _, _ = run_cmd([COLIMA_BIN, "status"], timeout=4.0)
+    executable = os.access(COLIMA_BIN, os.X_OK)
+    observation = "unverified"
+    default_target = not any(os.environ.get(key) for key in ("COLIMA_HOME","LIMA_HOME","COLIMA_PROFILE"))
+    if default_target and not executable:
+        # A known absent configured program is not evidence that all VMs are stopped.
+        try:
+            os.lstat(COLIMA_BIN)
+        except FileNotFoundError:
+            observation = "configured_program_absent"
+        except OSError:
+            pass
+    if executable and (deep_probe or _colima_has_live_artifacts()):
+        rc_c, status_out, status_err = run_cmd([COLIMA_BIN, "status"], timeout=4.0)
+        text = ((status_out or "") + "\n" + (status_err or "")).strip()
+        if (default_target and rc_c == 0
+                and re.search(r"^(?:INFO\[\d+\]\s+)?colima is running using [^\r\n]+$", text, re.MULTILINE)
+                and not re.search(r"(?i)warning|warn\[|error|fatal|denied|timeout", text)):
+            observation = "reported_running"
+        # A nonzero status alone cannot prove stopped; no extra host call here.
         if rc_c == 0:
             running = True
             if os.access(REAL_DOCKER, os.X_OK):
@@ -273,6 +303,8 @@ def probe_colima(
                 idle_elapsed = max(0, now - stamp_epoch)
 
     return {
+        "governor_colima_observation": observation,
+        "governor_tracked_commands_observed": active_info.get("count_observed") is True,
         "running": running,
         "containers_running": containers,
         "idle_seconds": idle_elapsed,

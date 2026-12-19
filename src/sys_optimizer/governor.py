@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import stat
 import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -169,166 +170,280 @@ def recommend_profile(live: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def get_active_profile(
-    ro_conn: Optional[sqlite3.Connection] = None,
-    live: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """Read active Governor profile from SQLite governor_state or runtime file, plus live recommendation."""
-    rows = _ro_query(
-        ro_conn,
-        "SELECT active_profile, mode, updated_epoch, reason, overrides_json FROM governor_state WHERE id = 1",
-    )
-    runtime_vals = _read_runtime_conf()
-
-    active = "balanced"
-    mode = "auto"
-    updated_epoch = 0
-    reason = "default"
-    overrides: Dict[str, Any] = {}
-    source = "default"
-
-    if rows:
-        r = rows[0]
-        resolved = _resolve_profile_name(r["active_profile"]) or "balanced"
-        active = resolved
-        mode = r["mode"] or "manual"
-        updated_epoch = int(r["updated_epoch"] or 0)
-        reason = r["reason"] or "saved"
-        source = "governor_state"
-        try:
-            overrides = json.loads(r["overrides_json"] or "{}")
-        except ValueError:
-            overrides = {}
-    elif runtime_vals.get("GOVERNOR_PROFILE"):
-        resolved = _resolve_profile_name(runtime_vals["GOVERNOR_PROFILE"])
-        if resolved:
-            active = resolved
-            mode = "runtime_file"
-            source = "runtime_conf"
-            reason = "loaded_from_runtime_conf"
-
-    rec = recommend_profile(live) if live is not None else None
-    if source == "default" and rec is not None:
-        active = rec["profile"]
-        reason = f"auto:{rec['reason']}"
-
-    settings = dict(_PROFILES[active])
-    effective_idle = settings["idle_seconds"]
-    effective_heavy = settings["heavy_interval"]
-    if runtime_vals.get("IDLE_SECONDS", "").isdigit():
-        effective_idle = int(runtime_vals["IDLE_SECONDS"])
-        settings["effective_runtime_idle_seconds"] = effective_idle
-    elif source == "default" and live is not None:
-        cfg = live.get("cfg") or {}
-        tel = live.get("telemetry") if "telemetry" in live else live
-        pwr = tel.get("power") or {}
-        if pwr.get("on_battery") and pwr.get("battery_pct") is not None and pwr["battery_pct"] <= 30:
-            if isinstance(cfg.get("LOW_BATT_IDLE_SECONDS"), int):
-                effective_idle = cfg["LOW_BATT_IDLE_SECONDS"]
-        elif active == "balanced" and isinstance(cfg.get("IDLE_SECONDS"), int):
-            effective_idle = cfg["IDLE_SECONDS"]
-    if runtime_vals.get("HEAVY_INTERVAL", "").isdigit():
-        effective_heavy = int(runtime_vals["HEAVY_INTERVAL"])
-        settings["effective_runtime_heavy_interval"] = effective_heavy
-
-    return {
-        "active_profile": active,
-        "profile": active,
-        "mode": mode,
-        "source": source,
-        "updated_epoch": updated_epoch,
-        "reason": reason,
-        "description": settings["description"],
-        "idle_seconds": effective_idle,
-        "heavy_interval": effective_heavy,
-        "overrides": overrides,
-        "settings": settings,
-        "runtime_conf_path": RUNTIME_CONF,
-        "runtime_conf_present": os.path.isfile(RUNTIME_CONF),
-        "recommended": rec,
-    }
+def _profile_values(name):
+    spec = _PROFILES[name]
+    return {"GOVERNOR_PROFILE": name, "IDLE_SECONDS": spec["idle_seconds"],
+            "HEAVY_INTERVAL": spec["heavy_interval"], "QUIET_ALERTS": int(spec["quiet_alerts"]),
+            "AUTO_CLEAN": int(spec["auto_clean"])}
 
 
-def set_profile(
-    rw_conn: sqlite3.Connection,
-    profile_name: str,
-    reason: str = "manual",
-    dry_run: bool = False,
-) -> Dict[str, Any]:
-    """Persist selected Governor profile to governor_state and atomically write ~/.config/sys-optimizer.runtime."""
+def _runtime_image(path, max_bytes=65536):
+    """Bounded snapshot of this application's regular runtime file; never follow links."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as file:
+        st = os.fstat(file.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            raise OSError("runtime file unavailable")
+        data = file.read(max_bytes + 1)
+        if len(data) != st.st_size or os.fstat(file.fileno()).st_mtime_ns != st.st_mtime_ns:
+            raise OSError("runtime file changed")
+        current = os.stat(path, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (st.st_dev, st.st_ino):
+            raise OSError("runtime file replaced")
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, stat.S_IMODE(st.st_mode), data)
+
+
+def switch_policy_block_reason(cfg, requested_profile=None, conf_path=None, env=None):
+    """Only restrict profile writes: current owner off/emergency overrides a planned switch."""
+    switches = frozenset(("ORBIT_GOVERNOR_ENABLED", "PERF_PLUS_GOVERNOR_AUTO"))
+    emergency = frozenset(("ORBIT_EMERGENCY_DISABLE", "PERF_PLUS_EMERGENCY_STOP"))
+    keys = switches | emergency | {"AUTO_CLEAN"}
+    enabling_clean = bool(requested_profile in _PROFILES and _PROFILES[requested_profile]["auto_clean"])
+    def flag(v):
+        if type(v) is bool:
+            return v
+        if type(v) is int and v in (0, 1):
+            return bool(v)
+        if isinstance(v, str):
+            v = v.strip().lower()
+            if v in ("1","on","true","yes"):
+                return True
+            if v in ("0","off","false","no"):
+                return False
+        return None
+    def blocked(key,val):
+        if key in switches and flag(val) is not True:
+            return "disabled_or_unknown"
+        if key in emergency and flag(val) is not False:
+            return "emergency_setting_active_or_unknown"
+        if key == "AUTO_CLEAN" and enabling_clean and flag(val) is not True:
+            return "explicit_cleanup_off_or_unknown"
+        return None
+    env = os.environ if env is None else env
+    # The effective cfg may reflect an existing diagnostic *runtime* value.
+    # Only explicit base/env cleanup preference can veto leaving that profile.
+    for source, relevant in ((cfg, switches | emergency), (env, keys)):
+        for key in relevant:
+            if key in source:
+                reason = blocked(key, source[key])
+                if reason:
+                    return reason
+    try:
+        img = _runtime_image(_core.CONF_FILE if conf_path is None else conf_path)
+        if img is None:
+            return None
+        seen = set()
+        for line in img[4].decode("utf-8").splitlines():
+            keymatch = re.match(r"\s*(?:export\s+)?([A-Z_0-9]+)\b", line)
+            if not keymatch or keymatch.group(1) not in keys:
+                continue
+            key = keymatch.group(1)
+            if key == "AUTO_CLEAN" and not enabling_clean:
+                continue
+            val = re.fullmatch(r"""\s*[A-Z0-9_]+\s*=\s*(?:(["'])([a-zA-Z0-9]+)\1|([a-zA-Z0-9]+))\s*(?:#.*)?""", line)
+            reason = blocked(key, (val.group(2) or val.group(3)) if val and key not in seen else None)
+            if reason:
+                return reason
+            seen.add(key)
+        return None
+    except (OSError,ValueError):
+        return "disabled_or_unknown"
+
+
+def switch_policy_allowed(cfg, conf_path=None, env=None):
+    return switch_policy_block_reason(cfg, conf_path=conf_path, env=env) is None
+
+
+def _runtime_observation():
+    try:
+        image = _runtime_image(RUNTIME_CONF)
+        if image is None:
+            return "not_configured", None
+        raw = _core.load_runtime_config(RUNTIME_CONF)
+        name = _resolve_profile_name(raw.get("GOVERNOR_PROFILE") or "")
+        if name:
+            wanted = _profile_values(name)
+            consumed = _core.load_config(runtime_path=RUNTIME_CONF)
+            if (all(raw.get(k) == str(v) and consumed.get(k) == v for k, v in wanted.items())
+                    and _runtime_image(RUNTIME_CONF) == image):
+                return "observed", name
+        return "unverified", None
+    except (OSError, ValueError, TypeError):
+        return "unavailable", None
+
+
+def get_active_profile(ro_conn=None, live=None):
+    """Never promote an intended DB value or a live recommendation to observed runtime."""
+    row = None
+    db_status = "unavailable"
+    try:
+        if ro_conn is not None:
+            row = ro_conn.execute("SELECT active_profile, mode, updated_epoch, reason, overrides_json "
+                                  "FROM governor_state WHERE id=1").fetchone()
+            db_status = "observed" if row else "absent"
+    except sqlite3.Error:
+        pass
+    recorded = _resolve_profile_name(row[0]) if row and isinstance(row[0], str) else None
+    default_record = bool(row and recorded == "balanced" and row[1] == "auto" and row[3] == "m3_reconcile")
+    status, active = _runtime_observation()
+    if status == "observed":
+        consistency = ("matched" if recorded == active else "drift" if recorded is not None
+                       else "runtime_only" if db_status == "absent" else "database_unavailable")
+    elif status == "not_configured" and (default_record or db_status == "absent"):
+        consistency = "not_configured"
+    elif status == "not_configured" and recorded:
+        consistency = "drift"
+    else:
+        consistency = "unverified"
+    try:
+        overrides = json.loads(row[4] or "{}") if row else {}
+        epoch = int(row[2]) if row else 0
+    except (ValueError, TypeError):
+        overrides, epoch, consistency = {}, 0, "unverified"
+    settings = dict(_PROFILES[active]) if active else {}
+    return {"active_profile": active, "profile": active, "recorded_profile": recorded,
+            "runtime_status": status, "database_status": db_status, "consistency": consistency,
+            "mode": (row[1] if row else "auto"), "source": ("runtime_conf" if active else status),
+            "updated_epoch": epoch, "reason": row[3] if row else status,
+            "description": settings.get("description"), "idle_seconds": settings.get("idle_seconds"),
+            "heavy_interval": settings.get("heavy_interval"), "overrides": overrides, "settings": settings,
+            "runtime_conf_path": RUNTIME_CONF, "runtime_conf_present": status not in ("not_configured", "unavailable"),
+            "recommended": recommend_profile(live) if live is not None else None}
+
+
+def _receipt_matches(db, expected, event_id, event):
+    row = db.execute("SELECT active_profile,mode,updated_epoch,reason FROM governor_state WHERE id=1").fetchone()
+    evt = db.execute("SELECT epoch,ts_iso,domain,kind,severity,summary,detail_json "
+                     "FROM timeline_events WHERE id=?", (event_id,)).fetchone()
+    return bool(row and tuple(row) == expected and evt and tuple(evt) == event)
+
+
+def _undo_runtime_if_same(before, published, requested):
+    """Best effort only on the app-owned image we actually observed, under the writer lock."""
+    try:
+        current = _runtime_image(RUNTIME_CONF)
+        if current == before:
+            return "previous_image_observed"
+        if published is None or current != published or current[4] != requested:
+            return "unconfirmed_or_changed"
+        if before is None:
+            os.unlink(RUNTIME_CONF)
+        else:
+            atomic_write_text(RUNTIME_CONF, before[4].decode("utf-8"), mode=before[3])
+        final = _runtime_image(RUNTIME_CONF)
+        if ((before is None and final is None) or
+                (before is not None and final is not None and before[3:] == final[3:])):
+            return "previous_image_observed"
+    except (OSError, ValueError):
+        pass
+    return "unconfirmed_or_changed"
+
+
+def set_profile(rw_conn, profile_name, reason="manual", dry_run=False, *, admission=None, user_selected=False):
+    """Confirm consumed runtime and an independently committed row/event, not performance.
+
+    SQLite and a configuration file do not share a crash-atomic transaction. Split
+    observations are exposed on read; compensation is never inferred from a failed write.
+    Never commit caller-owned work.
+    """
     canonical = _resolve_profile_name(profile_name)
     if canonical is None:
-        return {
-            "ok": False,
-            "error": f"Unknown profile '{profile_name}'. Supported: {', '.join(_PROFILES.keys())}",
-        }
-
-    spec = dict(_PROFILES[canonical])
-    now = int(time.time())
-    mode = "manual" if reason == "manual" else "auto"
-
-    runtime_content = (
-        "# Managed atomically by ORBIT governor.py\n"
-        f'GOVERNOR_PROFILE="{canonical}"\n'
-        f"IDLE_SECONDS={spec['idle_seconds']}\n"
-        f"HEAVY_INTERVAL={spec['heavy_interval']}\n"
-        f"QUIET_ALERTS={1 if spec['quiet_alerts'] else 0}\n"
-        f"AUTO_CLEAN={1 if spec['auto_clean'] else 0}\n"
-    )
-
+        return {"ok": False, "error": "Unknown profile: {}".format(profile_name)}
+    spec = dict(_PROFILES[canonical]); now = int(time.time())
+    mode = "manual" if user_selected is True or reason == "manual" else "auto"
+    values = _profile_values(canonical)
+    content = ("# Managed atomically by ORBIT governor.py\n" +
+               "".join('{}={}\n'.format(k, '"{}"'.format(v) if k == "GOVERNOR_PROFILE" else v)
+                       for k, v in values.items()))
+    raw = content.encode("utf-8")
+    out = {"ok": False, "requested_profile": canonical, "dry_run": bool(dry_run), "mode": mode,
+           "reason": reason, "runtime_conf_path": RUNTIME_CONF, "settings": spec,
+           "database_receipt": "not_committed", "runtime_write": "not_attempted",
+           "compensation": "not_needed"}
     if dry_run:
-        return {
-            "ok": True,
-            "dry_run": True,
-            "active_profile": canonical,
-            "mode": mode,
-            "reason": reason,
-            "settings": spec,
-            "runtime_conf_path": RUNTIME_CONF,
-            "runtime_preview": runtime_content,
-        }
-
-    if rw_conn is not None:
-        try:
-            rw_conn.execute(
-                """
-                INSERT OR REPLACE INTO governor_state(
-                    id, active_profile, mode, updated_epoch, reason, overrides_json
-                ) VALUES(1, ?, ?, ?, ?, ?)
-                """,
-                (canonical, mode, now, reason, json.dumps({}, separators=(",", ":"))),
-            )
-            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        return dict(out, ok=True, runtime_preview=content)
+    if rw_conn is None or rw_conn.in_transaction:
+        return dict(out, error="caller_transaction_active" if rw_conn is not None else "database_unavailable")
+    tx = committed = attempted = False
+    before = published = reader = None
+    failure = "database_unavailable"
+    try:
+        from pathlib import Path
+        loc = next(r[2] for r in rw_conn.execute("PRAGMA database_list") if r[1] == "main")
+        if not loc:
+            return dict(out, error="independent_database_unavailable")
+        reader = sqlite3.connect(Path(loc).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+        reader.execute("PRAGMA query_only=ON")
+        failure = "runtime_unavailable"
+        before = _runtime_image(RUNTIME_CONF)
+        if before:
+            before[4].decode("utf-8")
+        failure = "database_stage_failed"
+        rw_conn.execute("BEGIN IMMEDIATE"); tx = True
+        expected = (canonical, mode, now, reason)
+        rw_conn.execute("INSERT INTO governor_state(id,active_profile,mode,updated_epoch,reason,overrides_json)"
+                        " VALUES(1,?,?,?,?,'{}') ON CONFLICT(id) DO UPDATE SET"
+                        " active_profile=excluded.active_profile,mode=excluded.mode,"
+                        " updated_epoch=excluded.updated_epoch,reason=excluded.reason", expected)
+        event = (now, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "governor", "profile_change",
+                 "info", "Governor profile set to '{}' ({})".format(canonical, reason),
+                 json.dumps({"profile": canonical, "idle_seconds": spec["idle_seconds"]}, separators=(",", ":")))
+        cursor = rw_conn.execute("INSERT INTO timeline_events(epoch,ts_iso,domain,kind,severity,summary,detail_json)"
+                                 " VALUES(?,?,?,?,?,?,?)", event)
+        eid = cursor.lastrowid
+        if cursor.rowcount != 1 or not _receipt_matches(rw_conn, expected, eid, event):
+            raise ValueError("receipt mismatch")
+        failure = "admission_changed"
+        if admission is not None and admission() is not True:
+            raise ValueError("admission changed")
+        failure = "runtime_changed"
+        if _runtime_image(RUNTIME_CONF) != before:
+            raise ValueError("source changed")
+        attempted = True; out["runtime_write"] = "attempt_unconfirmed"; failure = "runtime_write_failed"
+        atomic_write_text(RUNTIME_CONF, content, mode=before[3] if before is not None else 0o644)
+        failure = "runtime_readback_failed"
+        published = _runtime_image(RUNTIME_CONF)
+        if not published or published[4] != raw or _runtime_observation() != ("observed", canonical):
+            raise ValueError("config not observed")
+        out["runtime_write"] = "observed"
+        failure = "database_commit_failed"
+        rw_conn.execute("COMMIT"); committed = True; tx = False
+        out["database_receipt"] = "commit_returned_unverified"
+        failure = "independent_readback_failed"
+        if not _receipt_matches(reader, expected, eid, event):
+            raise ValueError("committed row or event not observed")
+        out["database_receipt"] = "independently_observed"
+        if _runtime_image(RUNTIME_CONF) != published or _runtime_observation() != ("observed", canonical):
+            failure = "runtime_changed_after_commit"
+            raise ValueError("runtime changed")
+        return dict(out, ok=True, active_profile=canonical, updated_epoch=now)
+    except Exception:
+        # A commit may raise after ending its transaction. Do not invent a rollback.
+        if tx and not rw_conn.in_transaction:
+            out["database_receipt"] = "transaction_outcome_unconfirmed"
+        if tx and rw_conn.in_transaction:
             try:
-                rw_conn.execute(
-                    """
-                    INSERT INTO timeline_events(epoch, ts_iso, domain, kind, severity, summary, detail_json)
-                    VALUES(?, ?, 'governor', 'profile_change', 'info', ?, ?)
-                    """,
-                    (
-                        now,
-                        ts_iso,
-                        f"Governor profile set to '{canonical}' ({reason})",
-                        json.dumps({"profile": canonical, "idle_seconds": spec["idle_seconds"]}, separators=(",", ":")),
-                    ),
-                )
+                rw_conn.execute("ROLLBACK"); tx = False
             except sqlite3.Error:
-                pass
-        except sqlite3.OperationalError as exc:
-            return {"ok": False, "error": f"governor_state table missing: {exc}"}
-
-    atomic_write_text(RUNTIME_CONF, runtime_content, mode=0o644)
-
-    return {
-        "ok": True,
-        "dry_run": False,
-        "active_profile": canonical,
-        "mode": mode,
-        "updated_epoch": now,
-        "reason": reason,
-        "settings": spec,
-        "runtime_conf_path": RUNTIME_CONF,
-    }
+                out["database_receipt"] = "rollback_unconfirmed"
+        if attempted:
+            out["compensation"] = ("not_attempted_after_commit_or_unknown" if committed or tx
+                                   else _undo_runtime_if_same(before, published, raw))
+        status, active = _runtime_observation()
+        return dict(out, error=failure, active_profile=active, runtime_status=status)
+    finally:
+        if tx and rw_conn.in_transaction:
+            try:
+                rw_conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                # The transaction belongs to this operation. Refuse to leave a
+                # partial transaction for a generic caller to commit on close.
+                rw_conn.close()
+        if reader is not None:
+            reader.close()
 
 
 # ---------------------------------------------------------------------------

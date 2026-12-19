@@ -979,12 +979,13 @@ def governor_auto_decision(active: str, recommended: str, state: Dict,
         state["gov_candidate"] = recommended
         state["gov_candidate_count"] = 1
     if emergency or state["gov_candidate_count"] >= GOVERNOR_CONFIRM_TICKS:
-        state["gov_last_switch_epoch"] = int(now)
-        state.pop("gov_candidate", None)
-        state["gov_candidate_count"] = 0
+        applied_state = dict(state)
+        applied_state["gov_last_switch_epoch"] = int(now)
+        applied_state.pop("gov_candidate", None)
+        applied_state["gov_candidate_count"] = 0
         return {"switch": True, "from": active, "to": recommended,
                 "reason": "emergency" if emergency else "confirmed_2_ticks",
-                "state": state}
+                "state": state, "state_if_applied": applied_state}
     return {"switch": False, "reason": "awaiting_confirmation",
             "state": state}
 
