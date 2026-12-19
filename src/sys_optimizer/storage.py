@@ -517,24 +517,36 @@ def _gate_protected_reason(path: str, allow_hard_denylist: bool = False) -> Opti
 
 def _gate_tree_reason(path: str, now: float) -> Optional[str]:
     count = 0
-    for root, dirs, files in os.walk(path, followlinks=False):
-        for name in dirs + files:
-            count += 1
-            if count > _GATE_TREE_MAX_ENTRIES:
-                return "tree_too_large_unverified"
-            if name.endswith((".sock", ".lock", ".pid")) or name.startswith(".s."):
-                return "tree_contains_socket_lock_pid"
-            try:
-                st = os.lstat(os.path.join(root, name))
-            except OSError:
-                return "tree_stat_failed"
-            if stat.S_ISLNK(st.st_mode):
-                continue  # rmtree unlinks the link itself, never follows it
-            if stat.S_ISSOCK(st.st_mode):
-                return "tree_contains_socket"
-            if now - st.st_mtime < _GATE_RECENT_SEC:
-                return "recently_modified_in_tree"
-    return None
+    walk_failed = False
+
+    def onerror(_exc: OSError) -> None:
+        nonlocal walk_failed
+        # os.walk drops unreadable or disappeared entries by default.
+        walk_failed = True
+
+    try:
+        for root, dirs, files in os.walk(path, onerror=onerror, followlinks=False):
+            if walk_failed:
+                return "tree_scan_failed"
+            for name in dirs + files:
+                count += 1
+                if count > _GATE_TREE_MAX_ENTRIES:
+                    return "tree_too_large_unverified"
+                if name.endswith((".sock", ".lock", ".pid")) or name.startswith(".s."):
+                    return "tree_contains_socket_lock_pid"
+                try:
+                    st = os.lstat(os.path.join(root, name))
+                except OSError:
+                    return "tree_stat_failed"
+                if stat.S_ISLNK(st.st_mode):
+                    continue  # rmtree unlinks the link itself, never follows it
+                if stat.S_ISSOCK(st.st_mode):
+                    return "tree_contains_socket"
+                if now - st.st_mtime < _GATE_RECENT_SEC:
+                    return "recently_modified_in_tree"
+    except OSError:
+        return "tree_scan_failed"
+    return "tree_scan_failed" if walk_failed else None
 
 
 def _crosscheck_gate(

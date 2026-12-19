@@ -21,11 +21,11 @@ MONITOR ──▶ DIAGNOSE ──▶ DECIDE ──▶ ACT ──▶ MEASURE ─�
 From the repository root, [build the disk image](scripts/build-release.sh) and check its SHA-256 digest before distributing it.
 
 ```bash
-bash scripts/build-release.sh 2.2.0
+bash scripts/build-release.sh
 (cd dist && shasum -a 256 -c SHA256SUMS.txt)
 ```
 
-The build writes `ORBIT-2.2.0-macOS.dmg` and its checksum into `dist/`. After installation, run `sysopt --daily-selftest` for a read-only check. See [Contributing](CONTRIBUTING.md) for isolated tests with a temporary home directory.
+The build writes `ORBIT-<version>-macOS.dmg` and its checksum into `dist/`. After installation, run `sysopt --daily-selftest` for a read-only check. See [Contributing](CONTRIBUTING.md) for isolated tests with a temporary home directory.
 
 ## Honest Scope
 
@@ -92,7 +92,7 @@ ORBIT is engineered for **real, measurable, Apple-Silicon-safe reliability** —
 
 ### Option 1 — One-Click macOS App (`.dmg`)
 
-1. Download **`ORBIT-2.2.0-macOS.dmg`** from [Releases](https://github.com/AryanChauhan4547/orbit-mac/releases/latest).
+1. Download the version-matched **`ORBIT-<version>-macOS.dmg`** from [Releases](https://github.com/AryanChauhan4547/orbit-mac/releases/latest).
 2. Open the DMG and drag **`ORBIT.app`** to **Applications** (or double-click it directly — right-click → **Open** once if Gatekeeper prompts for an unsigned open-source app).
 3. `ORBIT.app` automatically sets up `~/.local/bin/sysopt`, the 300s LaunchAgent, and opens your live **ORBIT 2.1 Web Dashboard**.
 
@@ -186,7 +186,7 @@ Strictly additive release: nothing existing removed or changed in meaning; log f
 
 **Safety:** no sudo, no RAM purgers, no SIP/Gatekeeper changes, no wholesale cache wiping, no TCP sysctl tweaks, no killing Spotlight. Every auto-action has a budget, cooldown, Trash+undo manifest, and fail-open behaviour (new code can never crash the 5-minute loop).
 
-**Install:** download `Orbit-v2.2.0.dmg` from Releases, open it, run `install.sh` (or drag ORBIT.app to Applications). The DMG is unsigned (no Apple Developer notarization) — first launch: right-click → Open. Verify afterwards with `orbit --status`.
+**Install:** download the version-matched DMG from Releases, open it, run `install.sh` (or drag ORBIT.app to Applications). Check the release notes for Apple signing and notarization status. Do not override macOS security warnings. Verify the installation afterwards with `orbit --status`.
 
 ## ORBIT 2.5.4.1 — Aggressive RAM Guard
 

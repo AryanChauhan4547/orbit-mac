@@ -50,6 +50,24 @@ class GateBase(unittest.TestCase):
 
 
 class TestStorageGate(GateBase):
+    def test_directory_scan_error_blocks_removal_even_with_confirmation(self):
+        root = os.path.dirname(self.mkfile("cache/private/old.bin"))
+        self.age_tree(root)
+
+        def incomplete_walk(path, *, followlinks, onerror=None):
+            self.assertFalse(followlinks)
+            if onerror is not None:
+                onerror(PermissionError("synthetic unreadable cache entry"))
+            yield path, [], []
+
+        with mock.patch.object(storage.os, "walk", side_effect=incomplete_walk), \
+                mock.patch.object(storage.shutil, "rmtree") as remove:
+            ok, reason = storage._gated_remove(root, now=self.now, manual_confirm=True)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "tree_scan_failed")
+        remove.assert_not_called()
+        self.assertTrue(os.path.isdir(root))
+
     def test_safe_file_proceeds_and_gate_invoked(self):
         p = self.mkfile("cache/old.bin")
         with mock.patch.object(perf_plus, "crosscheck_removal",
