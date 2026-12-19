@@ -973,38 +973,58 @@ def run_network_quality_on_demand(
         return {"ok": False, "error": "unsupported_or_malformed_networkQuality_output", "duration_ms": dur_ms, "raw_preview": (out or "")[:200]}
 
     result = {
-        "ok": True,
+        "ok": True,  # The measurement succeeded independently of storage.
+        "measured": True,
+        "saved": False,
         "epoch": now,
         "duration_ms": dur_ms,
         "source": "apple_networkQuality",
         **parsed,
     }
-    if rw_conn is not None:
-        try:
-            import platform as _plat
-            rw_conn.execute(
-                """
-                INSERT INTO benchmark_runs(
-                    epoch, suite, profile, python_version, status, duration_ms,
-                    network_down_mbps, network_up_mbps, network_rpm, metrics_json
-                ) VALUES(?, 'network_quality', ?, ?, 'ok', ?, ?, ?, ?, ?)
-                """,
-                (
-                    now,
-                    str(c.get("ORBIT_NETWORK_PROFILE", "balanced")),
-                    _plat.python_version(),
-                    dur_ms,
-                    parsed.get("download_mbps"),
-                    parsed.get("upload_mbps"),
-                    parsed.get("responsiveness_rpm"),
-                    json.dumps(parsed, separators=(",", ":")),
-                ),
-            )
-            set_cached(rw_conn, _KV_NET_LAST_BENCH_KEY, 604800, {k: v for k, v in result.items() if k != "raw"})
-            rw_conn.commit()
-        except Exception:
-            pass
-    return result
+    if rw_conn is None:
+        return dict(result, save_error="benchmark_storage_unavailable")
+    # The benchmark history row and its cache entry must succeed together.
+    # Never commit or roll back unrelated work in the caller's transaction.
+    started = False
+    try:
+        if rw_conn.in_transaction:
+            return dict(result, save_error="benchmark_storage_has_pending_transaction")
+        rw_conn.execute("BEGIN")
+        started = True
+        import platform as _plat
+        row = rw_conn.execute(
+            """
+            INSERT INTO benchmark_runs(
+                epoch, suite, profile, python_version, status, duration_ms,
+                network_down_mbps, network_up_mbps, network_rpm, metrics_json
+            ) VALUES(?, 'network_quality', ?, ?, 'ok', ?, ?, ?, ?, ?)
+            """,
+            (
+                now,
+                str(c.get("ORBIT_NETWORK_PROFILE", "balanced")),
+                _plat.python_version(),
+                dur_ms,
+                parsed.get("download_mbps"),
+                parsed.get("upload_mbps"),
+                parsed.get("responsiveness_rpm"),
+                json.dumps(parsed, separators=(",", ":")),
+            ),
+        )
+        if row.rowcount != 1 or not rw_conn.execute(
+                "SELECT 1 FROM benchmark_runs WHERE id=? AND suite='network_quality'",
+                (row.lastrowid,)).fetchone():
+            raise sqlite3.DatabaseError("benchmark row not recorded")
+        set_cached(rw_conn, _KV_NET_LAST_BENCH_KEY, 604800,
+                   {**{k: v for k, v in result.items() if k != "raw"}, "saved": True})
+        rw_conn.commit()
+    except (sqlite3.Error, OSError):
+        if started:
+            try:
+                rw_conn.rollback()
+            except sqlite3.Error:
+                pass
+        return dict(result, save_error="benchmark_persistence_failed")
+    return dict(result, saved=True)
 
 
 def get_network_profile(ro_conn: Optional[sqlite3.Connection] = None, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

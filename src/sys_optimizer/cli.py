@@ -2607,11 +2607,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 rw_conn=conn,
                 cfg=cfg,
             )
+            complete = (nq_res.get("ok") is True and nq_res.get("measured") is True
+                        and nq_res.get("saved") is True)
             if opts["json"]:
-                print(json.dumps({"ok": nq_res.get("ok", False), "network_quality": nq_res}, indent=2))
+                print(json.dumps({"ok": complete, "network_quality": nq_res}, indent=2))
             else:
                 print(json.dumps(nq_res, indent=2))
-            return 0 if nq_res.get("ok") else (0 if nq_res.get("confirmation_required") else 2)
+            return 0 if complete or nq_res.get("confirmation_required") else 2
 
         if mode == "network_optimize":
             from sys_optimizer.network import set_network_profile

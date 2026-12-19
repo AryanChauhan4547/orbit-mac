@@ -883,12 +883,18 @@ document.getElementById("btn-resume-banner").onclick = () => confirmEmergencyPau
 document.getElementById("btn-run-nq").onclick = () => {
   openModal(
     "Run Real Apple networkQuality Benchmark?",
-    "This runs 'sysopt --network-quality --confirm' (~15s). It generates real internet download/upload traffic and persists results to the benchmark_runs table.",
+    "This runs 'sysopt --network-quality --confirm' (~15s). It generates real internet download/upload traffic and tries to save the measurement in benchmark history.",
     async () => {
       toast("Running Apple networkQuality (~15s)…");
       try {
         const res = await apiPost("/api/action/network-quality");
-        toast(res.ok ? "networkQuality complete & saved!" : "networkQuality failed: " + (res.stderr || res.rc));
+        if (res.ok === true && res.measured === true && res.saved === true) {
+          toast("Benchmark complete. Result saved.");
+        } else if (res.measured === true) {
+          toast("Benchmark measured, but the result was not saved.");
+        } else {
+          toast("Benchmark not confirmed: " + (res.error || "no measurement reported"));
+        }
       } catch (err) { toast("networkQuality request failed: " + err.message); }
       refreshAll();
     }

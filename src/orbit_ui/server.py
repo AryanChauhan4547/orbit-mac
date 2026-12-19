@@ -716,7 +716,17 @@ def create_server(
                     parsed_out = json.loads(out) if out.strip() else None
                 except ValueError:
                     parsed_out = None
-                self._send_json(200, {"ok": rc == 0, "rc": rc, "result": parsed_out, "stderr": err[:300]})
+                envelope = parsed_out if isinstance(parsed_out, dict) else {}
+                detail = envelope.get("network_quality")
+                detail = detail if isinstance(detail, dict) else {}
+                measured = detail.get("ok") is True and detail.get("measured") is True
+                saved = (measured and detail.get("saved") is True and
+                         envelope.get("ok") is True and rc == 0)
+                error = (None if saved else detail.get("save_error") or detail.get("error")
+                         or err[:300] or "benchmark_result_unconfirmed")
+                self._send_json(200, {"ok": saved, "measured": measured, "saved": saved,
+                                      "rc": rc, "result": parsed_out, "error": error,
+                                      "stderr": err[:300]})
                 return
             if path == "/api/action/shutdown":
                 self._send_json(200, {"ok": True, "message": "shutting_down"})
