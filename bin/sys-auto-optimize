@@ -109,10 +109,10 @@ while (( idx <= argc )); do
         MODE="security"
       fi
       ;;
-    --health|--performance|--storage|--battery|--thermal|--security|--services|--developer|--history|--recommend|--network|--network-diagnose|--privacy|--applications|--app-policies|--compatibility|--docker|--postgres|--backups|--incidents|--timeline|--forecast|--profiles|--governor|--plugins|--copilot|--full-audit|--display|--peripherals|--sleep-wake|--alerts|--approvals|--effectiveness|--twin|--dry-run-optimize|--daily-selftest|--culprit|--dev-cache|--watchdog|--perf-audit|--dup-undo)
+    --health|--performance|--storage|--battery|--thermal|--security|--services|--developer|--history|--recommend|--network|--network-diagnose|--privacy|--applications|--app-policies|--compatibility|--docker|--postgres|--backups|--incidents|--timeline|--forecast|--profiles|--governor|--plugins|--copilot|--full-audit|--display|--peripherals|--sleep-wake|--alerts|--approvals|--effectiveness|--twin|--dry-run-optimize|--daily-selftest|--culprit|--dev-cache|--watchdog|--perf-audit)
       MODE="${${tok#--}//-/_}"
       ;;
-    --self-heal|--network-quality|--network-optimize)
+    --self-heal|--network-quality|--network-optimize|--dup-undo)
       MODE="${${tok#--}//-/_}"
       MANUAL_MODE=1
       ;;
@@ -285,7 +285,7 @@ fi
 IS_MUTATING=0
 if [[ "$DRY_RUN" -eq 0 ]]; then
   case "$MODE" in
-    run|collect|self_heal|backup|rollback)
+    run|collect|self_heal|backup|rollback|dup_undo)
       IS_MUTATING=1
       ;;
     security)
@@ -318,6 +318,14 @@ mkdir -p "$SHARE_DIR"
 : >> "$LOCK_FILE" 2>/dev/null || true
 lfd=""
 if ! zsystem flock -t 0 -f lfd "$LOCK_FILE" 2>/dev/null; then
+  if [[ "$MODE" == "dup_undo" ]]; then
+    if (( HAS_JSON )); then
+      echo '{"ok":false,"ran":false,"reason":"lock_busy","actions":[]}'
+    else
+      echo "sys-auto-optimize: could not acquire the operation lock; nothing restored." >&2
+    fi
+    exit 1
+  fi
   if [[ "$MANUAL_MODE" -eq 1 || -t 1 ]]; then
     echo "sys-auto-optimize: another run is already in progress (lock busy); exiting cleanly."
   fi

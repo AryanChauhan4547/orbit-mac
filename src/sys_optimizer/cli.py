@@ -1,5 +1,6 @@
 """Unified ORBIT CLI router for sys-auto-optimize (sysopt / orbit v3)."""
 
+import errno
 import fcntl
 import json
 import os
@@ -2474,13 +2475,21 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Mutating modes acquire flock when not already held by the zsh entrypoint
     py_lfd: Optional[int] = None
-    if os.environ.get("SYSOPT_FLOCK_HELD") != "1":
+    wrapper_locked = os.environ.get("SYSOPT_FLOCK_HELD") == "1"
+    if not wrapper_locked or mode == "dup_undo":
         os.makedirs(SHARE_DIR, exist_ok=True)
         py_lfd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o644)
         try:
+            if not wrapper_locked:
+                # zsh zsystem flock uses a POSIX record lock; a BSD flock
+                # by itself does not serialize with it on Linux.
+                fcntl.lockf(py_lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Also honor direct older Python clients that use BSD flock.
             fcntl.flock(py_lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        except OSError as exc:
             os.close(py_lfd)
+            if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
             if mode == "dup_undo":
                 print(json.dumps({"ok": False, "ran": False, "reason": "lock_busy", "actions": []}))
                 return 1
@@ -3210,10 +3219,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     finally:
         close_writer_db(conn)
         if py_lfd is not None:
-            try:
-                fcntl.flock(py_lfd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            # Closing the descriptor releases this process's POSIX and BSD locks.
             try:
                 os.close(py_lfd)
             except OSError:

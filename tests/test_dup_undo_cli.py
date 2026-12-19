@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -32,11 +33,11 @@ class DuplicateUndoCliTests(unittest.TestCase):
         self.manifest.write_text(json.dumps({
             "moved": [{"from": str(self.dst), "to": str(self.src)}]}), encoding="utf-8")
 
-    def run_cli(self, *flags):
+    def run_cli(self, *flags, direct=False):
         env = {"HOME": str(self.home), "PATH": os.defpath, "ORBIT_PYTHON": sys.executable,
                "PYTHONPATH": str(ROOT / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
         command = ([shutil.which("zsh"), str(ROOT / "bin/sys-auto-optimize")]
-                   if shutil.which("zsh") else [sys.executable, "-B", "-m", "sys_optimizer.cli"])
+                   if shutil.which("zsh") and not direct else [sys.executable, "-B", "-m", "sys_optimizer.cli"])
         result = subprocess.run([*command, "--dup-undo", "--json", *flags], env=env,
                                 cwd=self.home, capture_output=True, text=True, timeout=20)
         return result.returncode, json.loads(result.stdout)
@@ -97,6 +98,28 @@ class DuplicateUndoCliTests(unittest.TestCase):
             self.assertEqual(out["actions"], [])
         self.assertEqual(self.dst.read_text(), "new original")
         self.assertTrue(self.src.is_file())
+
+    @unittest.skipUnless(shutil.which("zsh"), "requires the production zsh launcher")
+    def test_background_zsh_lock_blocks_wrapper_and_direct_invocation(self):
+        lockfile = self.share / "sys-optimizer.lock"
+        lockfile.touch()
+        hold = ('zmodload zsh/system || exit 2; '
+                'zsystem flock -t 0 -f fd "$1" || exit 3; '
+                'print -r -- READY; read -r line; zsystem flock -u "$fd"')
+        with subprocess.Popen([shutil.which("zsh"), "-fc", hold, "holder", str(lockfile)],
+                              cwd=self.home, env={"HOME": str(self.home), "PATH": os.defpath},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
+            try:
+                self.assertTrue(select.select([holder.stdout], [], [], 4)[0], "lock not ready")
+                self.assertEqual(holder.stdout.readline().strip(), "READY")
+                for direct in (False, True):
+                    rc, out = self.run_cli(direct=direct)
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertEqual(out["reason"], "lock_busy")
+                    self.assertTrue(self.src.is_file())
+                    self.assertFalse(self.dst.exists())
+            finally:
+                holder.communicate(input="release\n", timeout=5)
 
     def test_busy_undo_returns_failure_and_leaves_staged_entry_alone(self):
         lockfile = self.share / "sys-optimizer.lock"
