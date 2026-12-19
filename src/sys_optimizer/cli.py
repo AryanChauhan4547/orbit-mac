@@ -2487,7 +2487,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Mutating modes acquire flock when not already held by the zsh entrypoint
     py_lfd: Optional[int] = None
     wrapper_locked = os.environ.get("SYSOPT_FLOCK_HELD") == "1"
-    if not wrapper_locked or mode == "dup_undo":
+    legacy_linux_lock = sys.platform.startswith("linux")
+    if not wrapper_locked or (mode == "dup_undo" and legacy_linux_lock):
         os.makedirs(SHARE_DIR, exist_ok=True)
         py_lfd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o644)
         try:
@@ -2495,8 +2496,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 # zsh zsystem flock uses a POSIX record lock; a BSD flock
                 # by itself does not serialize with it on Linux.
                 fcntl.lockf(py_lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            # Also honor direct older Python clients that use BSD flock.
-            fcntl.flock(py_lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # On Linux local filesystems the independent BSD lock honors
+            # older direct clients. Darwin shares the lock namespace: never
+            # acquire a second overlapping lock against our own zsh parent.
+            if legacy_linux_lock:
+                fcntl.flock(py_lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             os.close(py_lfd)
             if exc.errno not in (errno.EACCES, errno.EAGAIN):

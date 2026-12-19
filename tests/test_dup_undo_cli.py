@@ -121,6 +121,23 @@ class DuplicateUndoCliTests(unittest.TestCase):
             finally:
                 holder.communicate(input="release\n", timeout=5)
 
+    def test_darwin_uses_a_single_posix_lock_not_a_second_overlapping_lock(self):
+        # macOS merges flock and POSIX record locks; acquiring both could conflict
+        # with our own zsh parent. This dispatch test is not a real macOS lock test.
+        for wrapper in ("0", "1"):
+            with self.subTest(wrapper=wrapper), \
+                    mock.patch.dict(os.environ, {"SYSOPT_FLOCK_HELD": wrapper}), \
+                    mock.patch.object(sys, "platform", "darwin"), \
+                    mock.patch.object(cli, "SHARE_DIR", str(self.share)), \
+                    mock.patch.object(cli, "LOCK_FILE", str(self.share / "sys-optimizer.lock")), \
+                    mock.patch.object(cli, "load_config", return_value={}), \
+                    mock.patch.object(fcntl, "lockf", wraps=fcntl.lockf) as posix, \
+                    mock.patch.object(fcntl, "flock", side_effect=AssertionError("second lock")), \
+                    mock.patch.object(pp, "dup_restore_cycle", return_value={"ok": True}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["--dup-undo", "--json"]), 0)
+                self.assertEqual(posix.call_count, 1 if wrapper == "0" else 0)
+
     def test_busy_undo_returns_failure_and_leaves_staged_entry_alone(self):
         lockfile = self.share / "sys-optimizer.lock"
         with lockfile.open("w") as lock:
