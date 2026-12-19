@@ -236,7 +236,8 @@ def switch_policy_block_reason(cfg, requested_profile=None, conf_path=None, env=
         if img is None:
             return None
         seen = set()
-        for line in img[4].decode("utf-8").splitlines():
+        from sys_optimizer.cleanup_policy import preference_text
+        for line in preference_text(img[4]).splitlines():
             keymatch = re.match(r"\s*(?:export\s+)?([A-Z_0-9]+)\b", line)
             if not keymatch or keymatch.group(1) not in keys:
                 continue

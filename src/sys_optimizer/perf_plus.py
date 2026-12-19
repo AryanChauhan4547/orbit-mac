@@ -40,6 +40,9 @@ DNS_SWITCH_MIN_GAIN_PCT = 20.0
 FREE_SPACE_FLOOR_PCT = 15.0
 
 
+from sys_optimizer import cleanup_policy as _cp
+
+
 def _destructive_blocked(cfg=None):
     """Own fail-closed check for destructive subsystems.
 
@@ -446,7 +449,7 @@ def apply_dev_cache_manifest(manifest, confirm: bool = False,
         if time.monotonic() >= deadline:
             skips.append({"path": path, "reason": "cache_apply_time_budget"})
             break
-        blocked = _destructive_blocked(cfg)
+        blocked = _destructive_blocked(cfg) or (None if _cp.mutation_allowed() else "automatic_cleanup_opt_out")
         if blocked:
             skips.append({"path": path, "reason": "destructive_blocked:" + blocked})
             break
@@ -468,6 +471,9 @@ def apply_dev_cache_manifest(manifest, confirm: bool = False,
                               "checks": gate["checks"]})
                 continue
             identity = gate["file_identity"]
+            if not _cp.mutation_allowed():
+                skips.append({"path":path,"reason":"automatic_cleanup_opt_out"})
+                break
             os.makedirs(trash_dir, exist_ok=True)
             if os.path.islink(trash_dir) or os.stat(trash_dir).st_dev != identity[0]:
                 skips.append({"path": path, "reason": "trash_unverified_or_cross_device"})
@@ -479,7 +485,7 @@ def apply_dev_cache_manifest(manifest, confirm: bool = False,
                      "file_identity": identity}
             journal.append(entry)
             save()
-            blocked = _destructive_blocked(cfg)
+            blocked = _destructive_blocked(cfg) or (None if _cp.mutation_allowed() else "automatic_cleanup_opt_out")
             if not blocked and time.monotonic() >= deadline:
                 blocked = "cache_apply_time_budget"
             if blocked or _path_identity(path) != identity:
@@ -870,9 +876,10 @@ def auto_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
     and Trash+undo all still apply, and the 6h clock restarts."""
     now = time.time() if now is None else now
     cfg = cfg or {}
-    mode_cfg = str(cfg.get("PERF_PLUS_AUTO_CLEAN", "1")).lower()
-    if mode_cfg in ("0", "off", "false"):
-        return {"ran": False, "reason": "disabled_by_config", "actions": []}
+    consent = _cp.Gate(cfg)
+    policy = consent.admission("tier_a")
+    if policy["mode"] == "off":
+        return {"ran":False,"reason":"disabled_by_config","cleanup_policy":policy,"actions":[]}
     state = {}
     try:
         with open(state_path, encoding="utf-8") as fh:
@@ -896,19 +903,23 @@ def auto_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
                     total_bytes=sum(int(i.get("size_bytes") or 0)
                                     for i in tier_a))
     blocked = _destructive_blocked(cfg)
-    report_only = dry_run or mode_cfg == "report" or bool(blocked)
-    result = {"ran": True, "kind": due["kind"] or "dry_run",
+    latest = consent.admission("tier_a")
+    if latest["mode"] == "off":
+        return {"ran":False,"reason":"disabled_by_config","cleanup_policy":latest,"actions":[]}
+    report_only = dry_run or policy["mode"] == "report" or latest["mode"] == "report" or bool(blocked)
+    result = {"ran": True, "kind": due["kind"] or "dry_run", "cleanup_policy":latest,
               "destructive_blocked": blocked,
               "report_only": report_only,
               "disk_pressure_report": due["disk_pressure_report"],
               "manifest": manifest, "actions": []}
     if tier_a and not report_only:
-        if apply_fn is None:
-            applied = apply_dev_cache_manifest(
-                manifest, confirm=True, now=now, cfg=cfg,
-                max_total_bytes=due["budget_bytes"] or AUTO_CLEAN_BUDGET_BYTES)
-        else:
-            applied = apply_fn(manifest, confirm=True, now=now)
+        with _cp.automatic(consent,"tier_a"):
+            if apply_fn is None:
+                applied = apply_dev_cache_manifest(
+                    manifest, confirm=True, now=now, cfg=cfg,
+                    max_total_bytes=due["budget_bytes"] or AUTO_CLEAN_BUDGET_BYTES)
+            else:
+                applied = apply_fn(manifest, confirm=True, now=now)
         # This path only stages cache entries on the same volume. Derive
         # evidence from verified per-item moves, never an old adapter's
         # "freed" field or the estimated size in the proposed manifest.
@@ -923,6 +934,15 @@ def auto_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
         result["actions"].append(
             "auto_clean_report:{}MB".format(
                 manifest["total_bytes"] // (1024 ** 2)))
+    after = consent.admission("tier_a")
+    if after["mode"] != latest["mode"]:
+        result["cleanup_policy_at_start"] = policy
+        result["cleanup_policy"] = after
+        result["policy_changed_during_work"] = True
+        if after["mode"] != "apply":
+            # Don't consume cadence after a late stop. Any already-confirmed
+            # staging remains in its own receipt, never re-labelled reclaimed.
+            return result
     if not dry_run:
         state["last_auto_clean_epoch"] = int(now)
         if due["kind"] == "weekly":
@@ -3107,6 +3127,8 @@ def _stage_exact_candidates(rows, home, trash, undo_dir, now, hash_fn, cfg):
             out["errors"].append({"reason": reason, "error": str(exc)})
         out["actions"].append("dup_stage_blocked:" + reason)
         return out
+    if not _cp.mutation_allowed():
+        return stop("automatic_cleanup_opt_out")
     try:
         undo_dir, trash, home = (os.path.abspath(p) for p in (undo_dir, trash, home))
         pending = os.path.join(undo_dir, DUP_STAGE_PENDING)
@@ -3155,7 +3177,7 @@ def _stage_exact_candidates(rows, home, trash, undo_dir, now, hash_fn, cfg):
             if not gate["ok"]:
                 out["crosscheck_skips"].append({"path": src, "reason": gate["skip_reason"], "checks": gate["checks"]})
                 continue
-            blocked = _destructive_blocked(cfg)
+            blocked = _destructive_blocked(cfg) or (None if _cp.mutation_allowed() else "automatic_cleanup_opt_out")
             if blocked or list(gate["file_identity"]) != entry["file_identity"] or _path_identity(src) != gate["file_identity"]:
                 out["crosscheck_skips"].append({"path": src, "reason": blocked or "identity_changed_before_move"})
                 if blocked:
@@ -3214,11 +3236,10 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
     PERF_PLUS_DUP_CLEAN=0 disables, =report report-only."""
     now = time.time() if now is None else now
     cfg = cfg or {}
-    mode_cfg = str(cfg.get("PERF_PLUS_DUP_CLEAN",
-                           os.environ.get("PERF_PLUS_DUP_CLEAN", "1"))
-                   ).lower()
-    if mode_cfg in ("0", "off", "false"):
-        return {"ran": False, "reason": "disabled_by_config", "actions": []}
+    consent = _cp.Gate(cfg)
+    policy = consent.admission("duplicates")
+    if policy["mode"] == "off":
+        return {"ran":False,"reason":"disabled_by_config","cleanup_policy":policy,"actions":[]}
     state = _load_state(state_path)
     last = float(state.get("last_dup_clean_epoch") or 0)
     if last and now - last < DUP_INTERVAL_SEC and not dry_run:
@@ -3254,7 +3275,10 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
     # similarity. Only exact/independently verified copies can enter staging.
     first_run = not state.get("dup_crosscheck_v1")
     blocked = _destructive_blocked(cfg)
-    report_only = (dry_run or mode_cfg == "report" or first_run or bool(blocked))
+    latest = consent.admission("duplicates")
+    if latest["mode"] == "off":
+        return {"ran":False,"reason":"disabled_by_config","cleanup_policy":latest,"actions":[]}
+    report_only = (dry_run or policy["mode"] == "report" or latest["mode"] == "report" or first_run or bool(blocked))
     img_report = img_remove
     # Audio/video/document similarity: REPORT ONLY, never auto-delete.
     # Wired into the weekly cycle so it is integrated, not standalone.
@@ -3268,7 +3292,14 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
             similar_groups = _sim.find_similar_groups(media_paths)
     except Exception:
         similar_groups = []
-    result = {"ran": True, "report_only": report_only,
+    # Similarity analysis can span a preference change. Never start a
+    # new staging ledger from an earlier permitted state.
+    final_policy = consent.admission("duplicates")
+    if final_policy["mode"] == "off":
+        return {"ran":False,"reason":"disabled_by_config","cleanup_policy":final_policy,"actions":[]}
+    report_only = report_only or final_policy["mode"] == "report"
+    latest = final_policy
+    result = {"ran": True, "report_only": report_only, "cleanup_policy":latest,
               "similar_groups": similar_groups,
               "similar_report_only": True,
               "candidates": len(candidates),
@@ -3285,14 +3316,22 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
         if rows:
             result["actions"].append("dup_plan:{}:{}files:{}bytes".format(kind, len(rows), size))
     if exact_remove and not report_only:
-        staged = _stage_exact_candidates(exact_remove, home, trash_dir or os.path.join(home, ".Trash"),
-                                         undo_dir, now, hash_fn, cfg)
+        with _cp.automatic(consent,"duplicates"):
+            staged = _stage_exact_candidates(exact_remove, home, trash_dir or os.path.join(home, ".Trash"),
+                                             undo_dir, now, hash_fn, cfg)
         for key, value in staged.items():
             if key != "actions":
                 result[key] = value
         result["actions"].extend(staged["actions"])
         if staged["crosscheck_skips"]:
             result["actions"].append("crosscheck_skip:{}".format(len(staged["crosscheck_skips"])))
+        after = consent.admission("duplicates")
+        if after["mode"] != latest["mode"]:
+            result["cleanup_policy_at_start"] = policy
+            result["cleanup_policy"] = after
+            result["policy_changed_during_work"] = True
+            if after["mode"] != "apply":
+                return result  # do not discard a previously verified move
         if not staged["ok"]:
             return result  # failed/unresolved work must not consume the weekly cadence
     if not dry_run:

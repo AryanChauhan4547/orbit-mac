@@ -481,6 +481,14 @@ def load_config(
     prof = rt.get("GOVERNOR_PROFILE", "").strip()
     if prof:
         cfg["GOVERNOR_PROFILE"] = prof
+    # The runtime profile may restrict cleanup but cannot promote a base/env
+    # off or report to mutation. Keep source labels without exposing file paths.
+    from sys_optimizer.cleanup_policy import Gate as _CleanupGate
+    policy = _CleanupGate(conf_path=conf_path,runtime_path=runtime_path).snapshot()
+    cfg["automatic_cleanup_policy"] = policy
+    cfg["AUTO_CLEAN"] = int(policy["global"]["mode"] == "apply")
+    for scope,key in (("tier_a","PERF_PLUS_AUTO_CLEAN"),("duplicates","PERF_PLUS_DUP_CLEAN")):
+        cfg[key] = {"off":"0","report":"report","apply":"1"}[policy[scope]["mode"]]
     return cfg
 
 

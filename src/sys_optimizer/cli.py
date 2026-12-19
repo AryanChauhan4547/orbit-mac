@@ -3188,7 +3188,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif not _paused:
             actions.append(f"defer_idle_warn:{gov_step['state']}")
 
-        auto_clean_allowed = int(cfg.get("AUTO_CLEAN", 1)) != 0
+        from sys_optimizer.cleanup_policy import Gate as _StoragePolicy
+        _cleanup_gate = _StoragePolicy(cfg)
+        def storage_mode(scope):
+            current = _cleanup_gate.snapshot()
+            current[scope] = _cleanup_gate.admission(scope,current[scope])
+            snap["automatic_cleanup_policy"] = current
+            return current[scope]["mode"]
+        storage_mode("global")
         adm_ap = evaluate_admission(
             "app_policy_eval",
             priority="normal",
@@ -3229,7 +3236,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             telemetry_valid=tel_valid,
             now_epoch=tel["epoch"],
         )
-        if not _paused and not _heavy_defer["defer"] and auto_clean_allowed and hk_tier["decision"] == "admit" and hk_tier.get("tier"):
+        if not _paused and not _heavy_defer["defer"] and storage_mode("global") == "apply" and hk_tier["decision"] == "admit" and hk_tier.get("tier"):
             hk_res = run_autonomous_housekeeping(
                 conn,
                 cfg=cfg,
@@ -3282,7 +3289,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     bytes_reclaimed=0,
                     now_epoch=tel["epoch"],
                 )
-        elif auto_clean_allowed and not _paused and not _heavy_defer["defer"]:
+        elif storage_mode("global") == "apply" and not _paused and not _heavy_defer["defer"]:
             actions.append(f"defer_hk:{gov_step['state']}")
 
         adm_clean = evaluate_admission(
@@ -3295,9 +3302,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             task_ledger=gov_step.get("task_ledger"),
             telemetry_valid=tel_valid,
         )
-        if not _paused and not opts["clean"] and auto_clean_allowed and tel["heavy_pass"]["eligible_now"] and adm_clean["decision"] == "defer":
+        if not _paused and not opts["clean"] and storage_mode("global") == "apply" and tel["heavy_pass"]["eligible_now"] and adm_clean["decision"] == "defer":
             actions.append(f"defer_heavy_clean:{gov_step['state']}")
-        elif opts["clean"] or (not _paused and not _heavy_defer["defer"] and auto_clean_allowed and tel["heavy_pass"]["eligible_now"] and adm_clean["decision"] == "admit"):
+        elif opts["clean"] or (not _paused and not _heavy_defer["defer"] and storage_mode("global") == "apply" and tel["heavy_pass"]["eligible_now"] and adm_clean["decision"] == "admit"):
             pre_m = capture_effect_metrics(
                 telemetry=tel, reclaimable_bytes=snap["storage"]["total_reclaimable_bytes"]
             )
@@ -3306,7 +3313,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 cfg,
                 colima_running=col_res["colima"]["running"],
                 deep_clean=opts["deep_clean"],
-                dry_run=False,
+                dry_run=False, automatic=not bool(opts["clean"]),
             )
             el_ms = (time.monotonic() - t_clean) * 1000.0
             actions.extend(hcl["actions"])
@@ -3457,7 +3464,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             _urgent = (_pred.get("status") == "growing"
                        and _pred.get("days_until_full") is not None
                        and float(_pred["days_until_full"]) <= 7)
-            if _heavy_defer["defer"]:
+            if _heavy_defer["defer"] or storage_mode("tier_a") == "off":
                 _ac = {"actions": []}
             else:
                 _ac = _pp_ac.auto_clean_cycle(
@@ -3520,7 +3527,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             # Exact duplicate cleaner + report-only similarities (weekly;
             # hashing deferred with other heavy scans)
             try:
-                if not _heavy_defer["defer"]:
+                if not _heavy_defer["defer"] and storage_mode("duplicates") != "off":
                     _dup = _pp_ac.dup_clean_cycle(now=tel["epoch"], cfg=cfg)
                     actions.extend(_dup.get("actions") or [])
                     from sys_optimizer import duplicate_evidence as _dup_evidence

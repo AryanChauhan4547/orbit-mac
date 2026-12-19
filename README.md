@@ -202,11 +202,11 @@ Additive update on top of Perf-Plus; existing alerts/thresholds unchanged.
 
 ### SSD auto-clean + exact duplicate removal (2.2.1)
 
-- **Tier-A SSD auto-clean** every 6h (2 GB budget, weekly 10 GB): aged (>30d) regenerable caches only — Xcode DerivedData, Homebrew/Yarn/npm/uv/pip caches, old logs, node_modules in clean git projects. Trash + undo manifest, logged `auto_clean:<size>`. Tier B (Docker images, APFS snapshots, old Trash) approval-only. Tier C never: documents, Photos, source, git-dirty, recent, system.
+- **Tier-A SSD auto-clean** every 6h (2 GB budget, weekly 10 GB): aged (>30d) regenerable caches only — Xcode DerivedData, Homebrew/Yarn/npm/uv/pip caches, old logs, node_modules in clean git projects. Trash + undo manifest. A confirmed move is logged as `auto_clean_staged:<bytes>bytes`; it is not freed disk space. Tier B (Docker images, APFS snapshots, old Trash) approval-only. Tier C never: documents, Photos, source, git-dirty, recent, system.
 - **Exact duplicates:** all file types in all non-hidden user folders (Downloads/Desktop/Documents/Pictures/Movies/Music/others), same size + same SHA-256, no minimum size — KB files included. Keep one (Documents > Pictures > Desktop > Movies > Music > Downloads, then oldest), Trash the rest + undo. Weekly deep scan, max 2 GB / 1000 files per run, log `dup_clean:<n>files:<size>`.
 - **Visually similar images:** reported as candidates only. A perceptual match never moves either image. If image decoding is unavailable, exact-file matching remains available.
 - Never: `~/Library`, system, `.app` bundles, `.git`/source repos, Photos Library internals, hidden folders, symlinks, Orbit's own data.
-- Kill-switch: `PERF_PLUS_DUP_CLEAN=0` disables, `=report` report-only. Weekly summary reports RAM-guard alerts/quits + SSD/duplicate GB freed for the 1-week measured performance report.
+- `AUTO_CLEAN=0` stops all four scheduled storage-cleanup paths: housekeeping, heavy cleanup, Tier-A caches and exact duplicates. A later governor profile cannot turn them on over that preference. For only one module, use `PERF_PLUS_AUTO_CLEAN=0` or `PERF_PLUS_DUP_CLEAN=0`; use `report` instead of `0` for read-only candidate reports. A report or a reversible Trash move is **not** evidence of disk space reclaimed. Explicit manual cleanup and undo are separate.
 
 ## ORBIT 2.5.4.2 — Security Guard (all-category scan)
 

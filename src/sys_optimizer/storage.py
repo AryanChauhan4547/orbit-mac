@@ -8,6 +8,7 @@ import subprocess
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from sys_optimizer import cleanup_policy as _cp
 from sys_optimizer.core import (
     DETERMINISTIC_PATH,
     HEAVY_STAMP,
@@ -634,6 +635,8 @@ def _gated_remove(path: str, is_dir: bool = False, **gate_kw: Any) -> Tuple[bool
     gate = _crosscheck_gate(path, **gate_kw)
     if not gate.get("ok"):
         return False, gate.get("skip_reason") or "gate_failed"
+    if not _cp.mutation_allowed():
+        return False, "automatic_cleanup_opt_out"
     try:
         if is_dir:
             shutil.rmtree(path)
@@ -657,6 +660,8 @@ def _gated_tool_prune(root: str, argv: List[str], timeout: float, now: float) ->
     gate = _crosscheck_gate(root, now=now, manual_confirm=True, tree_scan=False)
     if not gate.get("ok"):
         return -1, gate.get("skip_reason") or "gate_failed"
+    if not _cp.mutation_allowed():
+        return -1, "automatic_cleanup_opt_out"
     rc, _, _ = run_cmd(argv, timeout=timeout)
     if rc == 0 and not os.path.isdir(root):
         return rc, "postcheck_root_missing"
@@ -664,6 +669,30 @@ def _gated_tool_prune(root: str, argv: List[str], timeout: float, now: float) ->
 
 
 def perform_heavy_cleanup(
+    cfg: Dict[str, int],
+    colima_running: bool,
+    deep_clean: bool = False,
+    dry_run: bool = False,
+    *, automatic: bool = False,
+) -> Dict[str, Any]:
+    """Existing manual path is unchanged; scheduled work must honor current owner opt-outs."""
+    if not automatic or dry_run:
+        return _perform_heavy_cleanup(cfg,colima_running,deep_clean,dry_run)
+    gate = _cp.Gate(cfg)
+    with _cp.automatic(gate,"global"):
+        policy = gate.admission("global")
+        if policy["mode"] != "apply":
+            return {"skipped":"automatic_cleanup_opt_out","cleanup_policy":policy,
+                    "actions":[],"events":[],"messages":[],"dry_run":False,
+                    "tmp_count":0,"log_count":0,"pg_rotated":0,"cache_count":0,"pm_pruned":0,
+                    "eligible_bytes":None,"eligible_bytes_human":None,
+                    "bytes_reclaimed":0,"bytes_reclaimed_human":format_bytes(0)}
+        out = _perform_heavy_cleanup(cfg,colima_running,deep_clean,dry_run)
+        out["cleanup_policy"] = gate.admission("global")
+        return out
+
+
+def _perform_heavy_cleanup(
     cfg: Dict[str, int],
     colima_running: bool,
     deep_clean: bool = False,
@@ -896,6 +925,8 @@ def perform_heavy_cleanup(
                                 with open(entry.path, "r+b") as f:
                                     f.seek(-tail_keep, os.SEEK_END)
                                     tail_data = f.read(tail_keep)
+                                    if not _cp.mutation_allowed():
+                                        continue
                                     f.seek(0)
                                     f.write(tail_data)
                                     f.truncate()
@@ -1149,7 +1180,8 @@ def perform_heavy_cleanup(
         if pm_pruned > 0:
             actions.append(f"pm_prune_{pm_pruned}")
         try:
-            atomic_write_text(HEAVY_STAMP, f"{now}\n", mode=0o600)
+            if _cp.mutation_allowed():
+                atomic_write_text(HEAVY_STAMP, f"{now}\n", mode=0o600)
         except OSError:
             pass
 
@@ -1451,6 +1483,8 @@ def _rotate_launchd_stderr_log(log_path: str = _LAUNCHD_STDERR_LOG, dry_run: boo
         with open(log_path, "r+b") as f:
             f.seek(-_LAUNCHD_STDERR_KEEP_BYTES, os.SEEK_END)
             tail_data = f.read(_LAUNCHD_STDERR_KEEP_BYTES)
+            if not _cp.mutation_allowed():
+                return {"rotated":False,"reason":"automatic_cleanup_opt_out","bytes_reclaimed":0}
             f.seek(0)
             f.write(tail_data)
             f.truncate()
@@ -1608,6 +1642,35 @@ def run_autonomous_housekeeping(
     tier: str = "deep",
     dev_cache_specs: Optional[Tuple[Tuple[str, int, str], ...]] = None,
 ) -> Dict[str, Any]:
+    """A global off or unknown policy returns before even enumerating cleanup targets."""
+    args=(rw_conn,cfg,snapshot,allowlist,dry_run,min_age_sec,now_epoch,include_dev_caches,tier,dev_cache_specs)
+    if dry_run:  # an explicit preview with the established non-removal semantics
+        return _run_autonomous_housekeeping(*args)
+    gate=_cp.Gate(cfg)
+    with _cp.automatic(gate,"global"):
+        policy=gate.admission("global")
+        if policy["mode"] != "apply":
+            return {"ok":True,"dry_run":False,"tier":tier,"skipped":"automatic_cleanup_opt_out",
+                    "cleanup_policy":policy,"files_deleted":0,"bytes_reclaimed":0,
+                    "skipped_count":0,"errors":[],"target_scope":[],
+                    "memory_optimization":{"ok":True,"kv_cache_expired_pruned":0,"gc_collected":0}}
+        out=_run_autonomous_housekeeping(*args)
+        out["cleanup_policy"]=gate.admission("global")
+        return out
+
+
+def _run_autonomous_housekeeping(
+    rw_conn: Any = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    snapshot: Optional[Dict[str, Any]] = None,
+    allowlist: Optional[Tuple[str, ...]] = None,
+    dry_run: bool = False,
+    min_age_sec: int = 3600,
+    now_epoch: Optional[int] = None,
+    include_dev_caches: bool = False,
+    tier: str = "deep",
+    dev_cache_specs: Optional[Tuple[Tuple[str, int, str], ...]] = None,
+) -> Dict[str, Any]:
     """Bounded, TOCTOU-safe autonomous cleanup of ORBIT-owned & safe regenerable dev caches + memory optimization."""
     from sys_optimizer.core import is_emergency_disabled
     from sys_optimizer.governor import is_circuit_open
@@ -1670,7 +1733,8 @@ def run_autonomous_housekeeping(
     if rw_conn is not None and not dry_run:
         last_ts = get_cached(rw_conn, interval_kv_key)
         if isinstance(last_ts, (int, float)) and (now - int(last_ts)) < min_interval:
-            mem_opt = optimize_orbit_memory(rw_conn=rw_conn, now_epoch=now)
+            mem_opt = (optimize_orbit_memory(rw_conn=rw_conn, now_epoch=now)
+                       if _cp.mutation_allowed() else {"ok":True,"kv_cache_expired_pruned":0,"gc_collected":0})
             return {
                 "ok": True,
                 "profile": profile,
@@ -1843,7 +1907,8 @@ def run_autonomous_housekeeping(
                 if len(errors) < 10:
                     errors.append(f"{scope_tag}:{os.path.basename(fp)}:{exc.strerror or exc}")
 
-    mem_opt = optimize_orbit_memory(rw_conn=rw_conn if not dry_run else None, now_epoch=now)
+    mem_opt = (optimize_orbit_memory(rw_conn=rw_conn if not dry_run else None, now_epoch=now)
+               if _cp.mutation_allowed() else {"ok":True,"kv_cache_expired_pruned":0,"gc_collected":0})
     free_after: Optional[int] = None
     try:
         free_after = int(shutil.disk_usage(HOME).free)
@@ -1851,7 +1916,7 @@ def run_autonomous_housekeeping(
         pass
     dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
-    if rw_conn is not None and not dry_run:
+    if rw_conn is not None and not dry_run and (_cp.mutation_allowed() or deleted_files):
         try:
             set_cached(rw_conn, interval_kv_key, 86400, now)
             ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
@@ -1868,7 +1933,7 @@ def run_autonomous_housekeeping(
                     rule_tag,
                     f"{len(deleted_files)} files",
                     int(bytes_reclaimed),
-                    "applied" if not errors else "partial",
+                    "applied" if not errors and _cp.mutation_allowed() else "partial",
                     _json.dumps(
                         {
                             "profile": profile,
