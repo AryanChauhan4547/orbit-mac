@@ -2895,13 +2895,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     hk_tier["task"],
                     "unlink_allowlisted",
                     {
-                        "value": hk_res.get("free_disk_before_bytes"),
+                        "metric": "disk_free_bytes", "value": hk_res.get("free_disk_before_bytes"),
                         "files_deleted": hk_res.get("files_deleted", 0),
                         "tier": hk_tier["tier"],
                         "target_scope": hk_res.get("target_scope", []),
                     },
                     {
-                        "value": hk_res.get("free_disk_after_bytes"),
+                        "metric": "disk_free_bytes", "value": hk_res.get("free_disk_after_bytes"),
                         "duration_ms": hk_res.get("duration_ms"),
                         "bytes_reclaimed": int(hk_res.get("bytes_reclaimed") or 0),
                     },

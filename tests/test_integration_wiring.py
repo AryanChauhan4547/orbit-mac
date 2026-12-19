@@ -50,7 +50,7 @@ class LoopHarness(unittest.TestCase):
     def run_cycle(self, argv=(), emergency=False, safe=False,
                   journal_recovered=0, security_result=None, journal_error=None,
                   writer=None, persist_fn=None, snapshot_fn=None, cfg=None,
-                  telemetry_valid=True):
+                  telemetry_valid=True, housekeeping_result=None):
         self.order = []
         self.log_lines = []
         self.lifecycle = []
@@ -133,7 +133,7 @@ class LoopHarness(unittest.TestCase):
             mock.patch.object(resources, "_get_frontmost_app_name",
                               return_value=""),
             mock.patch.object(storage, "run_autonomous_housekeeping",
-                              side_effect=mark("housekeeping", {
+                              side_effect=mark("housekeeping", housekeeping_result or {
                                   "files_deleted": 0, "bytes_reclaimed": 0,
                                   "memory_optimization": {}})),
             mock.patch.object(storage, "perform_heavy_cleanup",
@@ -263,6 +263,15 @@ class LoopHarness(unittest.TestCase):
         journal = self.lifecycle[0]["crosscheck"]["journal_recovery"]
         self.assertEqual(journal["status"], "unavailable")
         self.assertGreater(journal["unresolved"], 0)
+
+    def test_housekeeping_tags_its_actual_free_disk_observations(self):
+        self.run_cycle(housekeeping_result={"files_deleted": 1, "bytes_reclaimed": 50,
+                                            "free_disk_before_bytes": 150,
+                                            "free_disk_after_bytes": 100,
+                                            "memory_optimization": {}})
+        obs = resources.record_m5_effectiveness.call_args.args
+        self.assertEqual((obs[3]["metric"], obs[3]["value"]), ("disk_free_bytes", 150))
+        self.assertEqual((obs[4]["metric"], obs[4]["value"]), ("disk_free_bytes", 100))
 
     def test_manual_clean_still_runs_when_paused(self):
         # Explicit --clean is a manual invocation, not automatic.

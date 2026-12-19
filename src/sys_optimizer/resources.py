@@ -1,6 +1,7 @@
 """Process coalition intelligence, CPU usage deltas, orphan sweep, and alerts."""
 
 import json
+import math
 import os
 import re
 import signal
@@ -1195,9 +1196,14 @@ def record_m5_effectiveness(
     now = int(time.time()) if now_epoch is None else int(now_epoch)
     pre_v = pre_metric.get("value")
     post_v = post_metric.get("value")
-    if isinstance(pre_v, (int, float)) and isinstance(post_v, (int, float)):
-        delta = round(float(post_v) - float(pre_v), 3)
-        verdict = "improved" if delta < 0 else ("regression" if delta > 0 else "no_change")
+    metric = pre_metric.get("metric")
+    # Existing latency/count metrics use lower-is-better; scheduled disk capacity
+    # is explicitly named, since a drop in available bytes is a regression.
+    comparable = metric == post_metric.get("metric") and metric in (None, "disk_free_bytes")
+    if comparable and all(type(v) in (int, float) and math.isfinite(v) for v in (pre_v, post_v)):
+        delta = round(post_v - pre_v, 3)
+        favorable = delta > 0 if metric == "disk_free_bytes" else delta < 0
+        verdict = "no_change" if delta == 0 else "improved" if favorable else "regression"
     else:
         delta = None
         verdict = "insufficient_evidence"
