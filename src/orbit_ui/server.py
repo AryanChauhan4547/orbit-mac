@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
@@ -326,13 +327,14 @@ def collect_live_snapshot(db_path: str = DB_PATH, emergency_file: str = EMERGENC
     snap_like = dict(status_d) if isinstance(status_d, dict) else {}
     snap_like.setdefault("governor", gov_obj)
     snap_like.setdefault("network", net_obj)
-    snap_like["emergency_paused"] = os.path.exists(emergency_file)
+    emergency_paused = read_emergency_pause(emergency_file)
+    snap_like["emergency_paused"] = emergency_paused
     adaptive = build_adaptive_section(snap_like, hist_24h)
 
     return {
         "ts_epoch": now,
         "ts_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
-        "emergency_paused": os.path.exists(emergency_file),
+        "emergency_paused": emergency_paused,
         "adaptive": adaptive,
         "launchagent": {**la_d, "next_tick_sec": next_tick_sec},
         "status": status_d,
@@ -452,16 +454,47 @@ def build_adaptive_section(snapshot: Optional[Dict[str, Any]] = None,
                 "reason": "adaptive builder failed: {}".format(exc)}
 
 
+def read_emergency_pause(emergency_file: str = EMERGENCY_FILE) -> Optional[bool]:
+    """Report sentinel presence, without treating read errors as permission to act."""
+    try:
+        os.lstat(emergency_file)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def set_emergency_pause(paused: bool, emergency_file: str = EMERGENCY_FILE) -> Dict[str, Any]:
+    """Set the requested pause state; a repeated request cannot reverse it."""
+    if paused:
+        os.makedirs(os.path.dirname(os.path.abspath(emergency_file)), exist_ok=True)
+        try:
+            fd = os.open(emergency_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass  # Preserve an existing pause marker without following or modifying it.
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(f"paused_by_orbit_ui={int(time.time())}\n")
+    else:
+        try:
+            marker = os.lstat(emergency_file)
+            if not stat.S_ISREG(marker.st_mode) or marker.st_uid != os.getuid():
+                raise OSError("The pause marker is not a regular file owned by this user.")
+            os.unlink(emergency_file)
+        except FileNotFoundError:
+            pass
+    if read_emergency_pause(emergency_file) is not paused:
+        raise OSError("Unable to verify the requested emergency pause state.")
+    return {"ok": True, "emergency_paused": paused, "action": "paused" if paused else "resumed"}
+
+
 def toggle_emergency_pause(emergency_file: str = EMERGENCY_FILE) -> Dict[str, Any]:
-    """Safely toggle ONLY the emergency-disable sentinel file; never edits sys-optimizer.conf."""
-    if os.path.exists(emergency_file):
-        os.unlink(emergency_file)
-        return {"ok": True, "emergency_paused": False, "action": "resumed"}
-    os.makedirs(os.path.dirname(os.path.abspath(emergency_file)), exist_ok=True)
-    with open(emergency_file, "w", encoding="utf-8") as f:
-        f.write(f"paused_by_orbit_ui={int(time.time())}\n")
-    os.chmod(emergency_file, 0o600)
-    return {"ok": True, "emergency_paused": True, "action": "paused"}
+    """Retain the legacy API for clients without an explicit desired state."""
+    paused = read_emergency_pause(emergency_file)
+    if paused is None:
+        raise OSError("Unable to verify the current emergency pause state.")
+    return set_emergency_pause(not paused, emergency_file)
 
 
 def create_server(
@@ -477,6 +510,7 @@ def create_server(
 
     # Stale-While-Revalidate (SWR) in-memory cache (exists ONLY while UI server runs)
     cache_lock = threading.Lock()
+    emergency_lock = threading.Lock()
     snap_state: Dict[str, Any] = {"data": None, "ts": 0.0, "refreshing": False}
     hist_state: Dict[str, Dict[str, Any]] = {}
     SNAP_TTL_SEC = 10.0
@@ -617,7 +651,21 @@ def create_server(
             if path == "/api/snapshot":
                 try:
                     force_q = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
-                    self._send_json(200, _get_snapshot_swr(force=force_q))
+                    snapshot = _get_snapshot_swr(force=force_q)
+                    # A cached telemetry snapshot may predate a pause set by
+                    # this UI or by the terminal. Read the safety marker now.
+                    paused = read_emergency_pause(emergency_file)
+                    snapshot["emergency_paused"] = paused
+                    adaptive = snapshot.get("adaptive") or {}
+                    protection = adaptive.get("protection") or {}
+                    if "emergency_paused" in protection:
+                        emergency = {"kind": "observed" if paused is not None else "unavailable",
+                                     "value": paused}
+                        snapshot["adaptive"] = {**adaptive, "protection": {
+                            **protection,
+                            "emergency_paused": emergency,
+                        }}
+                    self._send_json(200, snapshot)
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return
@@ -638,11 +686,20 @@ def create_server(
             if not self._check_token():
                 self._send_json(403, {"ok": False, "error": "invalid_or_missing_token"})
                 return
-            path = urllib.parse.urlparse(self.path).path
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
             if path == "/api/action/emergency-pause":
+                states = urllib.parse.parse_qs(parsed.query, keep_blank_values=True).get("state")
+                if states is not None and states not in (["paused"], ["resumed"]):
+                    self._send_json(400, {"ok": False, "error": "invalid_emergency_state"})
+                    return
                 try:
-                    res = toggle_emergency_pause(emergency_file=emergency_file)
-                    _invalidate_caches()
+                    with emergency_lock:
+                        if states is None:
+                            res = toggle_emergency_pause(emergency_file=emergency_file)
+                        else:
+                            res = set_emergency_pause(states == ["paused"], emergency_file)
+                        _invalidate_caches()
                     self._send_json(200, res)
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})

@@ -239,17 +239,18 @@
     <div class="card">
       <div class="card-hdr">
         <span class="card-title">System Telemetry (Free RAM %; Load ×10 scaled)</span>
-        <div class="seg" id="range-seg">
-          <button data-range="1h">1h</button>
-          <button data-range="6h">6h</button>
-          <button data-range="24h" class="active">24h</button>
-          <button data-range="all">All</button>
+        <div class="seg" id="range-seg" role="group" aria-label="Chart time range">
+          <button data-range="1h" aria-pressed="false">1h</button>
+          <button data-range="6h" aria-pressed="false">6h</button>
+          <button data-range="24h" class="active" aria-pressed="true">24h</button>
+          <button data-range="all" aria-pressed="false">All</button>
         </div>
       </div>
       <div class="chart-wrap">
         <svg id="chart-tel" class="chart" viewBox="0 0 600 185" preserveAspectRatio="none"></svg>
         <div id="tip-tel" class="tooltip"></div>
       </div>
+      <p id="history-status" class="sub mono" role="status">Loading history…</p>
     </div>
 
     <div class="card">
@@ -356,6 +357,9 @@ let lastSnap = null;
 let lastHist = null;
 let pendingConfirmFn = null;
 let nextTickRem = null;
+let snapshotRequest = 0;
+let historyRequest = 0;
+let pauseRequestPending = false;
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
@@ -496,7 +500,8 @@ function renderSnapshot(s) {
   const statusTel = (s.status || {}).telemetry || {};
   const disk = statusTel.disk || {};
 
-  document.getElementById("hdr-sub").textContent = `127.0.0.1 • Read-only SQLite${db.schema_version != null ? " V" + db.schema_version : ""} • Updated ${fmtEpoch(s.ts_epoch)}`;
+  const snapshotLabel = s.cache_status === "stale" ? "Stale snapshot" : "Snapshot";
+  document.getElementById("hdr-sub").textContent = `127.0.0.1 • Read-only SQLite${db.schema_version != null ? " V" + db.schema_version : ""} • ${snapshotLabel} ${fmtEpoch(s.ts_epoch)}`;
   const pill = document.getElementById("gov-pill");
   pill.className = "pill" + (st ? " st-" + st : "");
   document.getElementById("gov-pill-txt").textContent = st || UNAVAIL;
@@ -504,9 +509,7 @@ function renderSnapshot(s) {
   nextTickRem = la.next_tick_sec;
   updateCountdownPill();
 
-  const em = Boolean(s.emergency_paused);
-  document.getElementById("em-banner").classList.toggle("show", em);
-  document.getElementById("btn-pause").textContent = em ? "Resume ORBIT" : "Emergency Pause";
+  renderEmergencyPause(s.emergency_paused);
 
   // Card 1: Governor & Self-Budget
   document.querySelectorAll("#gov-pipeline .pipe-step").forEach(el => {
@@ -758,19 +761,40 @@ async function fetchJson(url) {
   if (!r.ok) throw new Error((data && data.error) || ("HTTP " + r.status));
   return data;
 }
-async function refreshAll(force = false) {
+async function refreshSnapshot(force = false) {
+  const request = ++snapshotRequest;
   try {
-    const qForce = force ? "?force=1" : "";
-    const [s, h] = await Promise.all([
-      fetchJson("/api/snapshot" + qForce),
-      fetchJson("/api/history?range=" + encodeURIComponent(currentRange) + (force ? "&force=1" : "")),
-    ]);
-    renderSnapshot(s);
-    renderHistory(h);
+    const s = await fetchJson("/api/snapshot" + (force ? "?force=1" : ""));
+    if (request === snapshotRequest) renderSnapshot(s);
   } catch (err) {
-    toast("Refresh failed — showing last data (may be stale): " + err.message);
-    document.getElementById("hdr-sub").textContent = "Refresh failed: " + err.message + " • data below may be stale";
+    if (request !== snapshotRequest) return;
+    toast("Snapshot refresh failed (existing values may be stale): " + err.message);
+    document.getElementById("hdr-sub").textContent = "Snapshot refresh failed: " + err.message + " • existing values may be stale";
   }
+}
+
+async function refreshHistory(force = false) {
+  const range = currentRange;
+  const request = ++historyRequest;
+  const status = document.getElementById("history-status");
+  const previous = lastHist ? " • showing previous " + lastHist.range + " data" : "";
+  status.textContent = "Loading " + range + " history…" + previous;
+  try {
+    const h = await fetchJson("/api/history?range=" + encodeURIComponent(range) + (force ? "&force=1" : ""));
+    if (request !== historyRequest) return;
+    if (!h || h.range !== range) throw new Error("History range did not match the request.");
+    renderHistory(h);
+    status.textContent = "Chart range: " + range;
+  } catch (err) {
+    if (request !== historyRequest) return;
+    status.textContent = "Could not load " + range + " history" +
+      (previous ? previous + " (may be stale)" : " • no history to show");
+    toast("History refresh failed: " + err.message);
+  }
+}
+
+function refreshAll(force = false) {
+  return Promise.all([refreshSnapshot(force), refreshHistory(force)]);
 }
 
 window.copyCmd = async function(txt) {
@@ -791,12 +815,46 @@ window.copyCmd = async function(txt) {
   }
 };
 
-async function doToggleEmergency() {
+function renderEmergencyPause(paused) {
+  const button = document.getElementById("btn-pause");
+  button.disabled = pauseRequestPending;
+  button.textContent = paused === true ? "Resume ORBIT" : "Emergency Pause";
+  button.title = paused == null ? "Pause file status unavailable. You can still request a pause." : "";
+  document.getElementById("em-banner").classList.toggle("show", paused === true);
+  document.getElementById("btn-resume-banner").disabled = pauseRequestPending;
+}
+
+async function doSetEmergencyPause(paused) {
+  if (pauseRequestPending) return;
+  pauseRequestPending = true;
+  renderEmergencyPause(lastSnap?.emergency_paused);
   try {
-    const res = await apiPost("/api/action/emergency-pause");
-    toast(res.emergency_paused ? "ORBIT Emergency Pause ENABLED" : "ORBIT Emergency Pause CLEARED");
-    refreshAll();
-  } catch (err) { toast("Emergency pause toggle failed: " + err.message); }
+    const res = await apiPost("/api/action/emergency-pause?state=" + (paused ? "paused" : "resumed"));
+    if (res.ok !== true || res.emergency_paused !== paused) {
+      throw new Error("The requested pause file state was not confirmed.");
+    }
+    ++snapshotRequest; // Do not repaint the control from a snapshot requested before this action.
+    lastSnap = { ...lastSnap, emergency_paused: paused };
+    toast(paused ? "ORBIT emergency pause is active." : "Pause file cleared. Other safety checks still apply.");
+    refreshSnapshot();
+  } catch (err) {
+    toast("Could not verify the emergency pause action: " + err.message);
+    refreshSnapshot();
+  } finally {
+    pauseRequestPending = false;
+    renderEmergencyPause(lastSnap?.emergency_paused);
+  }
+}
+
+function confirmEmergencyPause(paused) {
+  if (pauseRequestPending) return;
+  openModal(
+    paused ? "Enable ORBIT Emergency Pause?" : "Clear ORBIT Emergency Pause?",
+    paused
+      ? "This creates ~/.config/sys-optimizer.emergency-disable to defer noncritical cleanup and background optimizations without modifying sys-optimizer.conf."
+      : "This removes ~/.config/sys-optimizer.emergency-disable. It does not override other ORBIT safety checks.",
+    () => doSetEmergencyPause(paused)
+  );
 }
 
 async function runDoctorDrawer() {
@@ -819,17 +877,8 @@ document.getElementById("drawer-close").onclick = () => document.getElementById(
 document.getElementById("modal-cancel").onclick = closeModal;
 document.getElementById("modal-ok").onclick = async () => { const fn = pendingConfirmFn; closeModal(); if (fn) await fn(); };
 
-document.getElementById("btn-pause").onclick = () => {
-  const paused = lastSnap && lastSnap.emergency_paused;
-  openModal(
-    paused ? "Resume ORBIT Automatic Optimization?" : "Enable ORBIT Emergency Pause?",
-    paused
-      ? "This removes ~/.config/sys-optimizer.emergency-disable so normal M3 governor scheduling resumes."
-      : "This creates ~/.config/sys-optimizer.emergency-disable to defer all noncritical cleanup and background optimizations without modifying sys-optimizer.conf.",
-    doToggleEmergency
-  );
-};
-document.getElementById("btn-resume-banner").onclick = doToggleEmergency;
+document.getElementById("btn-pause").onclick = () => confirmEmergencyPause(lastSnap?.emergency_paused !== true);
+document.getElementById("btn-resume-banner").onclick = () => confirmEmergencyPause(false);
 
 document.getElementById("btn-run-nq").onclick = () => {
   openModal(
@@ -877,11 +926,12 @@ document.getElementById("btn-help").onclick = () => {
 document.getElementById("range-seg").onclick = ev => {
   const b = ev.target.closest("button");
   if (!b) return;
-  document.querySelectorAll("#range-seg button").forEach(x => x.classList.remove("active"));
-  b.classList.add("active");
+  document.querySelectorAll("#range-seg button").forEach(x => {
+    x.classList.toggle("active", x === b);
+    x.setAttribute("aria-pressed", String(x === b));
+  });
   currentRange = b.dataset.range;
-  fetchJson("/api/history?range=" + encodeURIComponent(currentRange)).then(renderHistory)
-    .catch(err => toast("History refresh failed (chart may be stale): " + err.message));
+  refreshHistory();
 };
 
 document.getElementById("ev-tabs").onclick = ev => {
