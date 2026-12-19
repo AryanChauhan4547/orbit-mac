@@ -14,6 +14,7 @@ import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 from sys_optimizer import perf_plus as pp
+from idle_guard_fixture import freeze, history, sample
 
 NOW = 1_800_000_000.0
 CLEAN_PROBE = {"children": [], "established_connections": 0,
@@ -25,7 +26,7 @@ def row(name="Safari.app", key="coalition:safari:1", mb=1800.0,
     r = {"name": name, "coalition_key": key,
          "phys_footprint_mb": mb, "cpu_pct": 0.5, "category": category}
     r.update(extra)
-    return r
+    return sample(r,NOW)
 
 
 class AssessProtectionTests(unittest.TestCase):
@@ -139,8 +140,9 @@ class AssessProtectionTests(unittest.TestCase):
 
 
 class SelectProtectionTests(unittest.TestCase):
+    def setUp(self):freeze(self,NOW)
     def idle(self, *keys):
-        return {k: {"idle_since": NOW - 1200} for k in keys}
+        return {k:history(k,NOW) for k in keys}
 
     def test_blocked_candidate_skipped_for_next_safe(self):
         procs = {"top_coalitions": [
@@ -163,6 +165,7 @@ class SelectProtectionTests(unittest.TestCase):
 
 
 class CycleProtectionTests(unittest.TestCase):
+    def setUp(self):freeze(self,NOW)
     def cycle(self, tmp, **kw):
         notes, quits = [], []
         defaults = dict(
@@ -177,7 +180,7 @@ class CycleProtectionTests(unittest.TestCase):
         defaults.update(kw)
         with open(defaults["idle_state_path"], "w") as fh:
             json.dump({"coalition:safari:1":
-                       {"idle_since": NOW - 1200}}, fh)
+                       history("coalition:safari:1",NOW)}, fh)
         return pp.ram_guard_cycle(**defaults), notes, quits
 
     def test_clean_probe_still_quits(self):
@@ -254,7 +257,7 @@ class LiveProbeTests(unittest.TestCase):
         def run(argv, timeout=6.0):
             prog = os.path.basename(argv[0])
             if prog == "ps":
-                return ps_rc, ps_out
+                return ps_rc, ("1 0 0 /sbin/launchd\n{} 1 0 /fixture/runner\n".format(os.getpid()) + ps_out if ps_out else "")
             if prog == "lsof":
                 return lsof_rc, lsof_out
             if prog == "osascript":

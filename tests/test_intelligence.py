@@ -136,7 +136,7 @@ class DashboardTest(unittest.TestCase):
 
 class ProtectedAppsTest(unittest.TestCase):
     def test_protected_never_quit_candidate(self):
-        allow = pp.load_ram_guard_allowlist("/nonexistent.json")
+        allow = pp.load_ram_guard_allowlist("/nonexistent.json", create_default=False)
         for name in ("Codex", "ChatGPT", "Cursor", "Antigravity", "Muse"):
             row = {"name": name, "phys_footprint_mb": 4000, "idle_seconds": 9999}
             self.assertTrue(pp._is_protected(row), name)

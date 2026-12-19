@@ -52,7 +52,7 @@ class LoopHarness(unittest.TestCase):
                   writer=None, persist_fn=None, snapshot_fn=None, cfg=None,
                   telemetry_valid=True, housekeeping_result=None, legacy_writer=None,
                   lifecycle_writer=None, expected_rc=0, quiet_actions=False, weekly_fn=None,
-                  legacy_recover_fn=None, hardening_fn=None):
+                  legacy_recover_fn=None, hardening_fn=None, ram_fn=None):
         self.order = []
         self.log_lines = []
         self.lifecycle = []
@@ -146,7 +146,7 @@ class LoopHarness(unittest.TestCase):
                               "dispatch_app_advisory_notifications",
                               side_effect=mark("app_notify", {"sent": []})),
             mock.patch.object(resources, "record_m5_effectiveness"),
-            mock.patch.object(resources, "_send_macos_notification"),
+            mock.patch.object(resources, "_send_macos_notification", return_value=True),
             mock.patch.object(resources, "_get_frontmost_app_name",
                               return_value=""),
             mock.patch.object(storage, "run_autonomous_housekeeping",
@@ -180,7 +180,7 @@ class LoopHarness(unittest.TestCase):
             mock.patch.object(perf_plus, "weekly_summary_cycle",
                               side_effect=weekly_fn or weekly),
             mock.patch.object(perf_plus, "ram_guard_cycle",
-                              side_effect=mark("ram_guard",
+                              side_effect=ram_fn or mark("ram_guard",
                                                {"actions": []})),
             mock.patch.object(perf_plus, "dup_clean_cycle",
                               side_effect=mark("dup", {"actions": []})),
@@ -248,6 +248,15 @@ class LoopHarness(unittest.TestCase):
     AUTO = ("colima", "orphan", "pressure", "idle", "app_policy",
             "housekeeping", "heavy", "selftest", "daily_lat",
             "auto_clean", "ram_guard", "dup", "security", "intelligence")
+
+    def test_immediate_ram_view_uses_actual_readback_time_not_earlier_telemetry_epoch(self):
+        snapshot=_snapshot()
+        report={"schema":2,"epoch":EPOCH,"mode":"notify","rows":[],"allowlist":"configured",
+            "followup":{"app":"Fixture","state":"recorded_pids_absent","scope":"original_recorded_pids_only",
+                        "request_epoch":EPOCH-300,"observed_epoch":EPOCH+2}}
+        with mock.patch.object(cli.time,'time',return_value=EPOCH+3):
+            self.run_cycle(snapshot_fn=lambda:snapshot,ram_fn=lambda **kwargs:{'decision_report':report,'actions':[]})
+        view=snapshot['ram_guard_decisions'];self.assertEqual(view['status'],'recent');self.assertEqual(view['followup'],report['followup']);self.assertEqual(view['epoch'],EPOCH)
 
     def test_emergency_stop_pauses_all_auto_actions(self):
         line = self.run_cycle(emergency=True)
@@ -336,7 +345,7 @@ class LoopHarness(unittest.TestCase):
                 json.dump({"epoch": EPOCH, "moved": moved}, fh)
             line = self.run_cycle(security_result={
                 "actions": ["sec_quarantine:evil:reverse_shell"],
-                "quarantined": [{"name": "evil",
+                "quarantined": [{"name": "evil", "tier":"high",
                                  "reason": "reverse_shell"}],
                 "alerts": [], "moved": moved,
                 "undo_manifest": manifest})
@@ -362,7 +371,7 @@ class HelperTest(unittest.TestCase):
             clock = [1000.0]
             notify = cli._deduped_notify_fn(
                 "ram_guard", "high",
-                send_fn=lambda t, b: sent.append((t, b)),
+                send_fn=lambda t, b: sent.append((t, b)) or True,
                 state_path=state, now_fn=lambda: clock[0])
             self.assertTrue(notify("Orbit", "Safari using 900MB"))
             clock[0] += 300  # next 5-min cycle, number changed
@@ -375,13 +384,13 @@ class HelperTest(unittest.TestCase):
             clock[0] += 60
             notify2 = cli._deduped_notify_fn(
                 "ram_guard", "high",
-                send_fn=lambda t, b: sent.append((t, b)),
+                send_fn=lambda t, b: sent.append((t, b)) or True,
                 state_path=state, now_fn=lambda: clock[0])
             self.assertFalse(notify2("Orbit", "Safari using 999MB"))
             # Critical always sends.
             crit = cli._deduped_notify_fn(
                 "ram_guard", "critical",
-                send_fn=lambda t, b: sent.append((t, b)),
+                send_fn=lambda t, b: sent.append((t, b)) or True,
                 state_path=state, now_fn=lambda: clock[0])
             self.assertTrue(crit("Orbit", "Safari using 999MB"))
             self.assertTrue(crit("Orbit", "Safari using 999MB"))
@@ -394,7 +403,7 @@ class HelperTest(unittest.TestCase):
             sent = []
             notify = cli._deduped_notify_fn(
                 "security", "high",
-                send_fn=lambda t, b: sent.append(b), state_path=state)
+                send_fn=lambda t, b: sent.append(b) or True, state_path=state)
             self.assertTrue(notify("Orbit Security", "new item"))
             self.assertEqual(len(sent), 1)
 

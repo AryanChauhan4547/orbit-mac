@@ -333,21 +333,25 @@ class AutonomyTests(unittest.TestCase):
 class RamGuardTests(unittest.TestCase):
     NOW = 1_800_000_000.0
 
+    def setUp(self):
+        from idle_guard_fixture import freeze
+        freeze(self,self.NOW)
+
     def procs(self, rows=None):
-        return {"top_coalitions": rows if rows is not None else [
+        from idle_guard_fixture import sample
+        values = rows if rows is not None else [
             {"name": "Safari.app", "coalition_key": "coalition:safari:1",
              "phys_footprint_mb": 1800.0, "cpu_pct": 0.5,
              "category": "browser"},
             {"name": "Cursor", "coalition_key": "coalition:cursor:2",
              "phys_footprint_mb": 3000.0, "cpu_pct": 0.5,
              "category": "dev"},
-        ]}
+        ]
+        return {"top_coalitions":[sample(r,self.NOW) for r in values]}
 
     def idle(self, ago=1200):
-        return {"coalition:safari:1": {"idle_since": self.NOW - ago,
-                                       "last_notified": 0},
-                "coalition:cursor:2": {"idle_since": self.NOW - ago,
-                                       "last_notified": 0}}
+        from idle_guard_fixture import history
+        return {k:history(k,self.NOW,ago) for k in ("coalition:safari:1","coalition:cursor:2")}
 
     def cycle(self, tmp, **kw):
         notes, quits = [], []
@@ -793,7 +797,9 @@ class SecurityGuardTests(unittest.TestCase):
         return pp.security_guard_cycle(
             now=now or self.now, cfg=cfg or {}, snapshot=snapshot,
             baseline_path=self.baseline,
-            notify_fn=lambda t, b: self.notes.append((t, b)),
+            # This harness models an accepted native submission; explicit
+            # rejected/unknown retries are verified in test_notice_evidence.
+            notify_fn=lambda t, b: self.notes.append((t, b)) or True,
             trash_dir=self.trash, undo_dir=self.undo,
             kill_fn=lambda pid, sig: self.kills.append((pid, sig)) or True,
             alive_fn=lambda pid: False, home=self.home)

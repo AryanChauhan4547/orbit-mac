@@ -10,6 +10,7 @@ no auto DNS switch, no wholesale cache wiping.
 """
 
 import json
+import math
 import os
 import re
 import shutil
@@ -1307,22 +1308,11 @@ def ram_guard_mode(cfg: Optional[Dict] = None) -> str:
 
 def should_ram_guard_alert(pressure: Any, free_pct: Any,
                            swap_delta_bytes: Any = 0) -> bool:
-    try:
-        if int(pressure) >= PRESSURE_TRIGGER:
-            return True
-    except (TypeError, ValueError):
-        pass
-    try:
-        if float(free_pct) < RAM_GUARD_FREE_PCT_TRIGGER:
-            return True
-    except (TypeError, ValueError):
-        pass
-    try:
-        if int(swap_delta_bytes or 0) >= RAM_GUARD_SWAP_GROWTH_BYTES:
-            return True
-    except (TypeError, ValueError):
-        pass
-    return False
+    free, level = _valid_ram_metrics(free_pct, pressure)
+    swap = _finite_ram_number(swap_delta_bytes)
+    return bool((level is not None and level >= PRESSURE_TRIGGER) or
+                (free is not None and free < RAM_GUARD_FREE_PCT_TRIGGER) or
+                (swap is not None and swap >= RAM_GUARD_SWAP_GROWTH_BYTES))
 
 
 def _norm_app(name: Any) -> str:
@@ -1332,36 +1322,57 @@ def _norm_app(name: Any) -> str:
     return s.strip().lower()
 
 
+def _ram_allowlist_record(path, *, create_default):
+    """A missing preference is not the same as unreadable user consent. Never replace existing bytes."""
+    def unambiguous(pairs):
+        obj = {}
+        for key,value in pairs:
+            if key in obj:
+                raise ValueError("ambiguous preference")
+            obj[key] = value
+        return obj
+    def read_existing():
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(path,flags)
+        with os.fdopen(fd,"r",encoding="utf-8") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 128*1024:
+                return [], "unavailable"
+            data = json.load(fh,object_pairs_hook=unambiguous)
+        values = data.get("allowlist") if isinstance(data,dict) else data
+        # A mixed or unexpected shape cannot authorize even its plausible-looking entries.
+        if not isinstance(values,list) or len(values)>512 or any(type(v) is not str or not v.strip() or
+                len(v)>128 or not v.isprintable() for v in values):
+            return [], "unavailable"
+        return [v.strip() for v in values], ("configured" if values else "explicit_empty")
+    try:
+        return read_existing()
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError, RecursionError):
+        return [], "unavailable"
+    if not create_default:
+        return list(RAM_GUARD_DEFAULT_ALLOWLIST), "not_initialized"
+    try:
+        os.makedirs(os.path.dirname(path) or ".",exist_ok=True)
+        # A competing writer owns its preference. Never replace or truncate it.
+        with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),"w",encoding="utf-8") as fh:
+            json.dump({"allowlist":RAM_GUARD_DEFAULT_ALLOWLIST,
+                       "note":"Only qualifying idle apps can receive a graceful quit request under memory pressure. Protected apps are never closed; an empty list disables requests."},fh,indent=2)
+            fh.flush(); os.fsync(fh.fileno())
+    except FileExistsError:
+        pass
+    except (OSError,ValueError):
+        return [], "unavailable"
+    try:
+        return read_existing()
+    except (OSError,ValueError,TypeError,RecursionError):
+        return [], "unavailable"
+
+
 def load_ram_guard_allowlist(path: str = RAM_GUARD_ALLOWLIST_FILE,
                              create_default: bool = True) -> List[str]:
-    """Allowlist JSON: list, or {"allowlist": [...]}. Empty list disables
-    auto-quit. Missing file -> default written (Aryan can edit)."""
-    try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-        items = data.get("allowlist") if isinstance(data, dict) else data
-        if isinstance(items, list):
-            return [str(i) for i in items if str(i).strip()]
-        return []
-    except (OSError, ValueError):
-        pass
-    if create_default:
-        try:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({
-                    "allowlist": RAM_GUARD_DEFAULT_ALLOWLIST,
-                    "note": "Apps Orbit may gracefully quit when idle "
-                            ">=15m, >500MB, RAM tight. Empty list = "
-                            "auto-quit disabled. Protected apps "
-                            "(Cursor/Xcode/Terminal/etc.) are never quit "
-                            "even if listed here.",
-                }, fh, indent=2)
-            os.replace(tmp, path)
-        except OSError:
-            pass
-    return list(RAM_GUARD_DEFAULT_ALLOWLIST)
+    return _ram_allowlist_record(path,create_default=create_default)[0]
 
 
 def _is_allowlisted(row: Dict[str, Any], allowlist: Sequence[str]) -> bool:
@@ -1616,7 +1627,7 @@ def assess_app_quit_protection(
             add_uncertain("network_unknown")
 
     established = None
-    for key in ("established_connections", "established_count",
+    for key in ("established_processes", "established_connections", "established_count",
                 "tcp_established"):
         if merged.get(key) is not None:
             try:
@@ -1625,7 +1636,7 @@ def assess_app_quit_protection(
                 add_uncertain("network_unknown")
             break
     if established is not None:
-        signals["established_connections"] = established
+        signals["established_processes" if merged.get("established_processes") is not None else "established_connections"] = established
         # Browsers hold idle keep-alive connections for background
         # tabs; that alone is not activity (downloads are caught by
         # partial-file/child signals). For media/terminal/dev/custom
@@ -1650,15 +1661,15 @@ def probe_app_quit_protection(
         now: Optional[float] = None) -> Dict[str, Any]:
     """Live macOS protection probe for one quit candidate.
 
-    Injectable ``runner(argv, timeout=...) -> (rc, output)`` for tests
-    (defaults to the module's bounded subprocess runner). Every probe
-    failure is recorded under ``uncertain`` -- the caller must notify
-    instead of quit -- except unsaved-work detection, which is only
-    attempted where documents are detectable; elsewhere it is a
-    recorded signal because graceful quit prompts and never forces.
+    Keep stdout separate from diagnostics. Timed-out/denied/partially
+    readable input is unknown, never evidence of no work. For a non-document
+    app the document probe is explicitly not applicable, not proof of no work.
     """
     now = time.time() if now is None else float(now)
-    run = runner or _sec_run
+    if runner is None:
+        from sys_optimizer.core import run_cmd as run
+    else:
+        run = runner
     probe: Dict[str, Any] = {"uncertain": [], "signals": {}}
     name = _norm_app(candidate.get("display_name")
                      or candidate.get("name"))
@@ -1666,27 +1677,41 @@ def probe_app_quit_protection(
 
     def call(argv, timeout=4.0):
         try:
-            rc, out = run(argv, timeout=timeout)
-            return int(rc), out or ""
+            result = run(argv,timeout=timeout)
+            # Two-tuples are supported for explicitly injected inert/legacy adapters.
+            if not isinstance(result,(list,tuple)) or len(result) not in (2,3):
+                return None,"","invalid_result"
+            rc,out = result[:2];err = result[2] if len(result)==3 else ""
+            if type(rc) is not int or not isinstance(out,str) or not isinstance(err,str):
+                return None,"","invalid_result"
+            return rc,out,err
         except Exception:
-            return 1, ""
+            return None,"","probe_unavailable"
 
     # 1. Descendant processes via one ps snapshot.
     all_pids: List[int] = []
-    rc, out = call(["ps", "-axo", "pid=,ppid=,pcpu=,command="])
+    rc, out, err = call(["ps", "-axo", "pid=,ppid=,pcpu=,command="])
     procs: Dict[int, Dict[str, Any]] = {}
-    if rc == 0 and out.strip():
+    malformed = False
+    if rc == 0 and not err.strip() and out.strip():
         for line in out.splitlines():
             parts = line.strip().split(None, 3)
             if len(parts) < 4:
+                malformed = True
                 continue
             try:
                 pid, ppid = int(parts[0]), int(parts[1])
                 cpu = float(parts[2])
-            except ValueError:
+            except (ValueError,OverflowError):
+                malformed = True
+                continue
+            if pid <= 0 or ppid < 0 or pid in procs or not math.isfinite(cpu) or cpu < 0:
+                malformed = True
                 continue
             procs[pid] = {"ppid": ppid, "cpu_pct": cpu,
                           "command": parts[3]}
+    if malformed or 1 not in procs or os.getpid() not in procs:
+        probe["uncertain"].append("process_census_incomplete")
     if not procs:
         probe["uncertain"].extend(
             ["child_processes_unknown", "network_unknown"])
@@ -1704,6 +1729,9 @@ def probe_app_quit_protection(
             if app_marker in low or (bundle and bundle in low) or (
                     name == "safari" and "com.apple.webkit" in low):
                 roots.add(pid)
+        recorded = candidate.get("pids")
+        if (not isinstance(recorded,list) or not recorded or any(type(p) is not int or p<=1 or p not in procs for p in recorded)):
+            probe["uncertain"].append("recorded_processes_unverified")
         if not roots:
             probe["uncertain"].append("app_process_not_found")
         children_map: Dict[int, List[int]] = {}
@@ -1745,18 +1773,31 @@ def probe_app_quit_protection(
                     "cpu_pct": procs[pid]["cpu_pct"]})
         probe["children"] = descendants
         probe["signals"]["descendant_count"] = len(descendants)
-        all_pids = sorted(seen)[:200]
+        if len(seen) > 200:
+            probe["uncertain"].append("process_scope_truncated")
+        else:
+            all_pids = sorted(seen)
 
     # 2. Established TCP connections for the app + descendants.
     if all_pids:
-        rc, out = call(
+        rc, out, err = call(
             ["lsof", "-nP", "-a",
              "-p", ",".join(str(p) for p in all_pids),
              "-iTCP", "-sTCP:ESTABLISHED", "-F", "p"], timeout=5.0)
-        if rc in (0, 1):
-            probe["established_connections"] = sum(
-                1 for ln in out.splitlines()
-                if len(ln) > 1 and ln[0] == "p" and ln[1:].isdigit())
+        fields = out.splitlines()
+        pids_with_matches = set()
+        valid = bool(fields) and rc == 0 and not err.strip()
+        for field in fields:
+            if re.fullmatch(r"p[1-9][0-9]{0,9}",field) and int(field[1:]) in all_pids:
+                pids_with_matches.add(int(field[1:]))
+            elif pids_with_matches and re.fullmatch(r"f[0-9]+[urw]?",field):
+                pass  # optional descriptor field; PID records are not socket counts
+            else:
+                valid = False
+        if rc == 1 and not out.strip() and not err.strip():
+            probe["established_processes"] = 0  # a clean no-match from this selected lsof query only
+        elif valid and pids_with_matches:
+            probe["established_processes"] = len(pids_with_matches)
         else:
             probe["uncertain"].append("network_unknown")
 
@@ -1764,7 +1805,10 @@ def probe_app_quit_protection(
     if name in _RAM_GUARD_DOWNLOAD_CAPABLE:
         downloads = os.path.join(home, "Downloads")
         try:
-            entries = sorted(os.listdir(downloads))[:500]
+            listing = os.listdir(downloads)
+            if len(listing) > 500:
+                probe["uncertain"].append("download_scope_truncated")
+            entries = sorted(listing)[:500]
         except FileNotFoundError:
             entries = []
         except OSError:
@@ -1777,11 +1821,15 @@ def probe_app_quit_protection(
                 mtime = os.path.getmtime(
                     os.path.join(downloads, entry))
             except OSError:
+                probe["uncertain"].append("download_unknown")
+                continue
+            if not math.isfinite(mtime) or mtime>now+60:
+                probe["uncertain"].append("download_unknown")
                 continue
             if now - RAM_GUARD_PARTIAL_DOWNLOAD_RECENT_SEC \
                     <= mtime <= now + 60:
                 probe["partial_download_active"] = True
-                probe["signals"]["partial_download_file"] = entry
+                probe["signals"]["recent_partial_download"] = True
                 break
 
     # 4. Unsaved documents where detectable via AppleScript.
@@ -1789,20 +1837,157 @@ def probe_app_quit_protection(
         disp = str(candidate.get("display_name")
                    or candidate.get("name") or "")
         safe = disp.replace("\\", "\\\\").replace('"', '\\"')
-        rc, out = call(
-            ["/usr/bin/osascript", "-e",
-             'tell application "{}" to get modified of every '
-             'document'.format(safe)], timeout=3.0)
-        if rc == 0:
-            tokens = [t.strip().lower()
-                      for t in out.replace("\n", ",").split(",")]
+        script = ('tell application "{}" to set orbitFlags to modified of every document\n'
+                  'if (count of orbitFlags) is 0 then return "orbit-no-documents"\nreturn orbitFlags').format(safe)
+        rc,out,err = call(["/usr/bin/osascript","-e",script],timeout=3.0)
+        value = out.strip().lower()
+        tokens = [part.strip() for part in value.replace("\n",",").split(",")]
+        good = (rc==0 and not err.strip() and (value=="orbit-no-documents" or all(flag in ("true","false") for flag in tokens)))
+        probe["signals"]["unsaved_detectable"] = good
+        if good:
             probe["has_unsaved_changes"] = "true" in tokens
-            probe["signals"]["unsaved_detectable"] = True
         else:
-            probe["signals"]["unsaved_detectable"] = False
+            probe["uncertain"].append("unsaved_work_unknown")
     else:
         probe["signals"]["unsaved_detectable"] = False
+        probe["signals"]["document_probe"] = "not_applicable"
     return probe
+
+
+# Evidence from the actual guard tick, never a new decision/control surface.
+_RAM_REASONS = frozenset((
+    "foreground_context_changed", "idle_identity_unavailable", "idle_history_unverified", "idle_observation_window_short",
+    "action_gate_changed", "allowlist_unavailable", "not_in_ranked_sample", "memory_gate_not_met", "memory_evidence_incomplete",
+    "protected_notify_only", "frontmost", "not_allowlisted", "footprint_below_gate",
+    "cpu_above_gate", "measurement_unavailable", "idle_timer_missing", "idle_timer_short",
+    "candidate_not_selected", "cooldown", "protection_blocked", "safety_unknown",
+    "preview_only", "request_not_accepted", "request_accepted_exit_unverified",
+    "notify_only", "action_gate_denied", "disabled_by_config",
+))
+_RAM_PROTECTIONS = frozenset(("unsaved_work", "download_task", "build_task", "agent_task",
+    "active_child_process", "network_activity", "media_playback", "frontmost", "protected_app",
+    "frontmost_unknown", "probe_failed", "probe_invalid", "protection_uncertain", "network_unknown",
+    "child_processes_unknown", "process_census_incomplete", "recorded_processes_unverified", "process_scope_truncated",
+    "download_unknown", "download_scope_truncated", "unsaved_work_unknown", "app_process_not_found",
+    "children_unknown", "process_tree_unknown", "socket_probe_unavailable", "safety_unknown"))
+
+
+_RAM_REASON_LABELS = {
+    "foreground_context_changed":"Foreground context changed during the checks. No quit was sent.",
+    "idle_identity_unavailable":"No fresh, attributable app-instance sample. No quit.",
+    "idle_history_unverified":"Recent samples could not be tied to this app instance. No quit.",
+    "idle_observation_window_short":"This app instance has not been sampled as idle across the required window.",
+    "action_gate_changed":"Automatic actions were paused before the request. No quit was sent.",
+    "allowlist_unavailable":"Allowlist could not be read safely. No automatic quit.",
+    "not_in_ranked_sample":"Not in the limited app sample; running state unknown.",
+    "memory_gate_not_met":"Memory was not tight enough to request a quit.",
+    "memory_evidence_incomplete":"Memory gate did not pass; the pressure evidence was incomplete.",
+    "protected_notify_only":"Protected app; no automatic quit.", "frontmost":"Foreground app; no quit.",
+    "footprint_below_gate":"Memory footprint did not exceed the app’s cutoff.",
+    "cpu_above_gate":"CPU was at or above the idle cutoff.",
+    "measurement_unavailable":"An app measurement was unavailable.",
+    "idle_timer_missing":"No usable tracked idle timer.",
+    "idle_timer_short":"Tracked idle timer was below the cutoff.",
+    "not_allowlisted":"Not in this guard’s allowlist; no quit.",
+    "candidate_not_selected":"This candidate was not selected for a request in this tick.",
+    "cooldown":"The guard was within its quit cooldown.", "protection_blocked":"A workload or protection check blocked quitting.",
+    "safety_unknown":"A safety check could not be confirmed; no quit.", "preview_only":"Preview only; no request sent.",
+    "request_not_accepted":"The graceful quit request did not return success; exit not verified.",
+    "request_accepted_exit_unverified":"Graceful quit request accepted; exit and memory gain not verified.",
+    "notify_only":"Guard was in notify-only mode; no quit.", "action_gate_denied":"Safety gate restricted the guard to notifications.",
+}
+
+
+def _ram_display(name):
+    # Never publish paths, commands, PIDs or opaque probe payloads from local state.
+    if not isinstance(name, str):
+        return None
+    name = name.strip().removesuffix(".app")
+    return name if 0 < len(name) <= 64 and re.fullmatch(r"[\w .()+'-]+", name) else None
+
+
+def _finite_ram_number(value):
+    if type(value) not in (int,float,str):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _valid_ram_metrics(free_pct, pressure):
+    free, level = _finite_ram_number(free_pct), _finite_ram_number(pressure)
+    return (free if free is not None and 0 <= free <= 100 else None,
+            int(level) if level in (1,2,4) else None)
+
+
+def _ram_gate_from_metrics(free_pct, pressure):
+    free, level = _valid_ram_metrics(free_pct,pressure)
+    tight = bool((free is not None and free < RAM_GUARD_QUIT_FREE_PCT) or
+                 (level is not None and level >= PRESSURE_TRIGGER))
+    return tight, ("memory_gate_not_met" if free is not None and level is not None else "memory_evidence_incomplete")
+
+
+def _ram_note(reasons, name, reason, details=()):
+    name = _ram_display(name)
+    if reasons is None or not name or reason not in _RAM_REASONS:
+        return
+    key = _norm_app(name)
+    if len(reasons) >= 24 and key not in reasons:
+        return
+    allowed = list(dict.fromkeys(d if d in _RAM_PROTECTIONS else "safety_unknown"
+                                 for d in details if isinstance(d, str)))[:6]
+    reasons[key] = {"app": name, "reason": reason, "details": allowed}
+
+
+def read_ram_guard_decisions(now=None, state_path=None, report=None):
+    """Read bounded, historical facts only. Absence of a row never establishes app exit."""
+    now = time.time() if now is None else now
+    source = "disk_readback" if report is None else "in_process_not_a_disk_receipt"
+    if report is None:
+        state = _load_state(state_path or RAM_GUARD_STATE_FILE)
+        report = state.get("last_decisions") if isinstance(state, dict) else None
+    out = {"scope": "last_evaluated_ram_guard_tick", "source":source, "status": "unavailable", "epoch": None,
+           "mode": None, "rows": [], "followup": None}
+    if not isinstance(report,dict) or type(report.get("schema")) is not int or report["schema"] != 2:
+        return out  # old untimed projections do not establish these claims
+    ts,mode = report.get("epoch"),report.get("mode")
+    if type(ts) is not int or ts<=0 or ts>now or mode not in ("off","notify","full"):
+        return out
+    raw_rows, allow = report.get("rows"),report.get("allowlist")
+    if not isinstance(raw_rows,list) or len(raw_rows)>24 or allow not in ("configured","explicit_empty","unavailable","not_initialized","not_evaluated"):
+        return out
+    if (mode=="off" and (raw_rows or report.get("followup") or allow!="not_evaluated")) or (mode!="off" and allow=="not_evaluated"):
+        return out
+    mode_reasons = {"notify_only","action_gate_denied","protected_notify_only"}
+    rows={}; attempts=0
+    for row in raw_rows:
+        if not isinstance(row, dict):return out
+        app,reason,details = _ram_display(row.get("app")),row.get("reason"),row.get("details")
+        if (not app or _norm_app(app) in rows or type(reason) is not str or reason not in _RAM_REASONS or
+                not isinstance(details,list) or len(details)>6 or any(type(x) is not str or x not in _RAM_PROTECTIONS for x in details) or
+                (mode=="notify" and reason not in mode_reasons) or (mode=="full" and reason in ("notify_only","action_gate_denied"))):
+            return out
+        if reason in ("request_accepted_exit_unverified","request_not_accepted"):
+            attempts+=1
+            if attempts>1 or mode!="full" or allow!="configured":return out
+        _ram_note(rows,app,reason,details)
+    prior=report.get("followup"); follow=None
+    if prior is not None:
+        if not isinstance(prior,dict) or not _ram_display(prior.get("app")):return out
+        phase=prior.get("state")
+        if phase in ("recorded_pids_absent","matching_process_seen"):
+            when,asked = prior.get("observed_epoch"),prior.get("request_epoch")
+            expected = ("original_recorded_pids_only" if phase=="recorded_pids_absent" else "matching_user_process_only")
+            if (prior.get("scope")!=expected or type(when) is not int or type(asked) is not int or
+                    not 0<asked<when<=now or not -15<=ts-when<=300):return out
+            follow={"app":_ram_display(prior["app"]),"state":phase,"scope":expected,"request_epoch":asked,"observed_epoch":when}
+        elif phase=="exit_unverified":follow={"app":_ram_display(prior["app"]),"state":phase}
+        else:return out
+    out.update(epoch=ts,mode=mode,allowlist=allow,status="recent" if now-ts<=600 else "historical",followup=follow,
+               rows=[dict(r,explanation=_RAM_REASON_LABELS.get(r["reason"],"Not evaluated.")) for r in rows.values()])
+    return out
 
 
 def _select_ram_guard_candidates(
@@ -1810,7 +1995,7 @@ def _select_ram_guard_candidates(
         now: float, allowlist: Sequence[str], frontmost: str = "",
         free_pct: Any = None, pressure: Any = None,
         idle_sec: int = RAM_GUARD_IDLE_SEC,
-        min_mb: float = RAM_GUARD_MIN_MB):
+        min_mb: float = RAM_GUARD_MIN_MB, reasons=None):
     """(biggest safe candidate, biggest protection-blocked candidate).
 
     A blocked candidate passed every eligibility gate (allowlisted,
@@ -1818,43 +2003,62 @@ def _select_ram_guard_candidates(
     definite row-level protection signal; the caller notifies about it
     instead of quitting when no safe candidate exists.
     """
-    try:
-        tight = float(free_pct) < RAM_GUARD_QUIT_FREE_PCT
-    except (TypeError, ValueError):
-        tight = False
-    try:
-        tight = tight or int(pressure) >= PRESSURE_TRIGGER
-    except (TypeError, ValueError):
-        pass
+    tight, pressure_reason = _ram_gate_from_metrics(free_pct, pressure)
+    if reasons is not None:
+        # Missing from a limited ranking means unobserved, not that an app exited.
+        for name in allowlist:
+            if not str(name).lower().startswith(("com.", "org.", "net.", "io.")):
+                _ram_note(reasons, name, "not_in_ranked_sample")
+        for row in (processes or {}).get("top_coalitions") or []:
+            if not isinstance(row,dict):
+                continue
+            listed = _is_allowlisted(row, allowlist)
+            normally_tracked = _is_allowlisted(row, RAM_GUARD_DEFAULT_ALLOWLIST) or _norm_app(row.get("name")) in RAM_GUARD_NOTIFY_ONLY
+            if listed or normally_tracked:
+                if _is_protected(row):
+                    _ram_note(reasons, row.get("name"), "protected_notify_only")
+                elif not listed:
+                    _ram_note(reasons, row.get("name"), "not_allowlisted")
+                elif not tight:
+                    _ram_note(reasons, row.get("name"), pressure_reason)
     if not tight or not allowlist:
         return None, None
     idle_state = idle_state or {}
     best = None
     best_blocked = None
     for row in (processes or {}).get("top_coalitions") or []:
-        if _is_protected(row) or _is_frontmost(row, frontmost):
+        if _is_protected(row):
+            continue
+        if _is_frontmost(row, frontmost):
+            if _is_allowlisted(row, allowlist):
+                _ram_note(reasons, row.get("name"), "frontmost")
             continue
         if not _is_allowlisted(row, allowlist):
             continue
-        try:
-            mb = float(row.get("phys_footprint_mb") or 0)
-            cpu = float(row.get("cpu_pct") or 0)
-        except (TypeError, ValueError):
+        mb = _finite_ram_number(row.get("phys_footprint_mb"))
+        cpu = _finite_ram_number(row.get("cpu_pct"))
+        if mb is None or cpu is None or mb < 0 or cpu < 0:
+            _ram_note(reasons, row.get("name"), "measurement_unavailable")
             continue
         app_min_mb = RAM_GUARD_MIN_MB_BY_APP.get(
             _norm_app(row.get("name")), min_mb)
         if mb <= app_min_mb or cpu >= RAM_GUARD_MAX_CPU_PCT:
+            _ram_note(reasons, row.get("name"), "measurement_unavailable" if row.get("phys_footprint_mb") is None else
+                      "footprint_below_gate" if mb <= app_min_mb else "cpu_above_gate")
             continue
         key = str(row.get("coalition_key") or row.get("name") or "")
         entry = idle_state.get(key) or {}
         idle_since = entry.get("idle_since")
         if idle_since is None:
+            _ram_note(reasons, row.get("name"), "idle_timer_missing")
             continue
-        try:
-            idle_for = now - float(idle_since)
-        except (TypeError, ValueError):
+        since = _finite_ram_number(idle_since)
+        if since is None or not 0 < since <= now:
+            _ram_note(reasons, row.get("name"), "idle_timer_missing")
             continue
+        idle_for = now - since
         if idle_for < idle_sec:
+            _ram_note(reasons, row.get("name"), "idle_timer_short")
             continue
         cand = {"name": str(row.get("name") or "unknown"),
                 "display_name": str(row.get("name") or "unknown"),
@@ -1874,10 +2078,17 @@ def _select_ram_guard_candidates(
         cand["display_name"] = disp
         assessment = assess_app_quit_protection(row, frontmost=frontmost)
         if assessment["reasons"]:
+            _ram_note(reasons, cand["name"], "protection_blocked", assessment["reasons"])
             cand["protection_reasons"] = assessment["reasons"]
             if best_blocked is None \
                     or mb > best_blocked["phys_footprint_mb"]:
                 best_blocked = cand
+            continue
+        _ram_note(reasons, cand["name"], "candidate_not_selected")
+        from sys_optimizer.resources import ram_idle_evidence_reason
+        evidence_reason = ram_idle_evidence_reason(row,entry,now,idle_sec)
+        if evidence_reason:
+            _ram_note(reasons,cand["name"],evidence_reason)
             continue
         if best is None or mb > best["phys_footprint_mb"]:
             best = cand
@@ -1954,8 +2165,23 @@ def ram_guard_cycle(now: Optional[float] = None,
     now = time.time() if now is None else now
     cfg = cfg or {}
     mode = ram_guard_mode(cfg)
+    decision_rows = {}
+    allowlist_state = "not_evaluated"
+    def decision_payload(followup=None):
+        f = None
+        if isinstance(followup, dict) and _ram_display(followup.get("name")):
+            f = {"app":_ram_display(followup["name"]),"state":"exit_unverified"}
+            source,when,asked = followup.get("source"),followup.get("observed_epoch"),followup.get("request_epoch")
+            if (type(asked) is int and type(when) is int and 0<asked<when and -15<=now-when<=300):
+                if (followup.get("state")=="exit_observed" and source=="ps_absence_and_original_pids_confirmed_gone" and
+                        followup.get("verified_scope")=="recorded_processes_at_observation_only"):
+                    f.update(state="recorded_pids_absent",scope="original_recorded_pids_only",request_epoch=asked,observed_epoch=when)
+                elif followup.get("state")=="still_running" and source=="observed_current_user_process":
+                    f.update(state="matching_process_seen",scope="matching_user_process_only",request_epoch=asked,observed_epoch=when)
+        return {"schema":2, "epoch":int(now), "mode":mode, "rows":list(decision_rows.values()), "followup":f,"allowlist":allowlist_state}
+
     if mode == "off":
-        return {"ran": False, "reason": "disabled_by_config", "actions": []}
+        return {"decision_report":decision_payload(), "ran": False, "reason": "disabled_by_config", "actions": []}
     blocked = _destructive_blocked(cfg)
     if blocked and mode == "full":
         mode = "notify"  # fail-closed: alert, never quit
@@ -1987,7 +2213,10 @@ def ram_guard_cycle(now: Optional[float] = None,
     if prev_swap is not None and swap_used_bytes is not None:
         swap_delta = int(swap_used_bytes) - prev_swap
     alert = should_ram_guard_alert(pressure, free_pct, swap_delta)
-    culprit = culprit_payload(processes)
+    observed_rows = [r for r in (processes or {}).get("top_coalitions") or [] if isinstance(r,dict)
+                     and _finite_ram_number(r.get("phys_footprint_mb")) is not None
+                     and _finite_ram_number(r.get("cpu_pct")) is not None]
+    culprit = culprit_payload({"top_coalitions":observed_rows})
 
     # Idle auto-quit candidate (full mode only)
     candidate = None
@@ -1995,15 +2224,19 @@ def ram_guard_cycle(now: Optional[float] = None,
     protection = None
     if mode == "full":
         idle_state = _load_state(idle_state_path)
-        allowlist = load_ram_guard_allowlist(
-            allowlist_path, create_default=not dry_run)
+        allowlist, allowlist_state = _ram_allowlist_record(allowlist_path,create_default=not dry_run)
         candidate, blocked_candidate = _select_ram_guard_candidates(
             processes, idle_state, now, allowlist, frontmost=frontmost,
-            free_pct=free_pct, pressure=pressure)
+            free_pct=free_pct, pressure=pressure, reasons=decision_rows)
+        if allowlist_state == "unavailable":
+            for evidence in list(decision_rows.values()):
+                if evidence["reason"] == "not_allowlisted":
+                    _ram_note(decision_rows,evidence["app"],"allowlist_unavailable")
         last_quit = float(state.get("last_quit_epoch") or 0)
         if candidate and now - last_quit < RAM_GUARD_QUIT_COOLDOWN_SEC:
             # 30-min cooldown between quits; no protection notify
             # either -- one quit/notify action per cooldown window.
+            _ram_note(decision_rows, candidate["name"], "cooldown")
             candidate = None
             blocked_candidate = None
         if candidate:
@@ -2019,6 +2252,22 @@ def ram_guard_cycle(now: Optional[float] = None,
                         runner=protection_runner, home=home, now=now)
             except Exception:
                 probe = {"uncertain": ["probe_failed"]}
+            if not isinstance(probe,dict):
+                probe = {"uncertain":["probe_invalid"]}
+            else:
+                probe = dict(probe)
+                gaps = []
+                if not isinstance(probe.get("children"),list):
+                    gaps.append("child_processes_unknown")
+                measured = next((probe[k] for k in ("established_processes","established_connections","established_count","tcp_established") if k in probe),None)
+                if type(measured) is not int or measured<0:
+                    gaps.append("network_unknown")
+                if (_norm_app(candidate.get("name")) not in _RAM_GUARD_NO_DOC_PROBE and
+                        type(probe.get("has_unsaved_changes")) is not bool):
+                    gaps.append("unsaved_work_unknown")
+                if gaps:
+                    previous = probe.get("uncertain",[])
+                    probe["uncertain"] = list(previous) + gaps if isinstance(previous,(tuple,list)) else ["probe_invalid"]+gaps
             protection = assess_app_quit_protection(
                 candidate, frontmost=frontmost, probe=probe,
                 require_known_frontmost=True)
@@ -2026,16 +2275,69 @@ def ram_guard_cycle(now: Optional[float] = None,
                 blocked_candidate = candidate
                 blocked_candidate["protection_reasons"] = (
                     protection["reasons"] + protection["uncertain"])
+                _ram_note(decision_rows, candidate["name"], "protection_blocked" if protection["reasons"] else "safety_unknown",
+                          blocked_candidate["protection_reasons"])
                 candidate = None  # notify instead of quit
         elif blocked_candidate:
             protection = assess_app_quit_protection(
                 blocked_candidate, frontmost=frontmost,
                 require_known_frontmost=True)
 
+    else:
+        display_allowlist, allowlist_state = _ram_allowlist_record(allowlist_path,create_default=False)
+        for row in (processes or {}).get("top_coalitions") or []:
+            if isinstance(row,dict) and _is_allowlisted(row, display_allowlist + RAM_GUARD_DEFAULT_ALLOWLIST + list(RAM_GUARD_NOTIFY_ONLY)):
+                _ram_note(decision_rows, row.get("name"), "action_gate_denied" if blocked else "notify_only")
+
+    if candidate and not dry_run:
+        # The early foreground reading may have changed while the checks ran. This
+        # second lookup can only veto the existing request; it cannot authorize one.
+        try:
+            from sys_optimizer.resources import _get_frontmost_app_name
+            fresh_front = _get_frontmost_app_name(strict=True)
+        except Exception:
+            fresh_front = ""
+        if not _ram_display(fresh_front):
+            _ram_note(decision_rows,candidate["name"],"safety_unknown",["frontmost_unknown"])
+            candidate = None
+        elif _is_frontmost(candidate,fresh_front):
+            _ram_note(decision_rows,candidate["name"],"frontmost")
+            candidate = None
+        elif _norm_app(frontmost) != _norm_app(fresh_front):
+            _ram_note(decision_rows,candidate["name"],"foreground_context_changed")
+            candidate = None
+
+    if candidate and not dry_run:
+        # Existing security checks/probes can take seconds. A late revocation/unknown
+        # consent or pause must veto the request, even if the earlier check passed.
+        final_allowlist, allowlist_state = _ram_allowlist_record(allowlist_path, create_default=False)
+        if allowlist_state not in ("configured","explicit_empty"):
+            _ram_note(decision_rows,candidate["name"],"allowlist_unavailable")
+            candidate = None
+        elif not _is_allowlisted(candidate,final_allowlist):
+            _ram_note(decision_rows,candidate["name"],"not_allowlisted")
+            candidate = None
+        elif ram_guard_mode(cfg) != "full" or _destructive_blocked(cfg):
+            _ram_note(decision_rows,candidate["name"],"action_gate_changed")
+            candidate = None
+        else:
+            from sys_optimizer.resources import ram_idle_evidence_reason
+            # No second census/extra process query. Re-check that the original
+            # observation and its receipt have not aged out during safety probes.
+            matching = [r for r in (processes or {}).get("top_coalitions") or [] if isinstance(r,dict) and
+                        (r.get("coalition_key") or r.get("name")) == candidate["coalition_key"]]
+            final_idle = _load_state(idle_state_path)
+            entry = final_idle.get(candidate["coalition_key"]) if isinstance(final_idle,dict) else None
+            why = ram_idle_evidence_reason(matching[0],entry,now,RAM_GUARD_IDLE_SEC) if len(matching)==1 else "idle_identity_unavailable"
+            if why:
+                _ram_note(decision_rows,candidate["name"],why)
+                candidate=None
+
     quit_done = None
     if candidate and not dry_run:
         runner = quit_runner or _default_quit_runner
         rc = runner(build_quit_argv(candidate["display_name"]))
+        _ram_note(decision_rows, candidate["name"], "request_accepted_exit_unverified" if rc == 0 else "request_not_accepted")
         if rc != 0:
             # App may prompt (unsaved changes / running processes).
             # Log and back off; never force-kill.
@@ -2058,6 +2360,7 @@ def ram_guard_cycle(now: Optional[float] = None,
                 _clean_name(candidate["display_name"]),
                 int(round(candidate["phys_footprint_mb"]))))
     elif candidate and dry_run:
+        _ram_note(decision_rows, candidate["name"], "preview_only")
         actions.append("ram_guard_would_quit:{}:{}MB".format(
             _clean_name(candidate["display_name"]),
             int(round(candidate["phys_footprint_mb"]))))
@@ -2113,19 +2416,18 @@ def ram_guard_cycle(now: Optional[float] = None,
     last_alert = float(state.get("last_alert_epoch") or 0)
     alert_due = alert and (now - last_alert >= RAM_GUARD_ALERT_COOLDOWN_SEC)
     if alert_due:
-        try:
-            free_int = int(round(float(free_pct)))
-        except (TypeError, ValueError):
-            free_int = -1
-        actions.append("ram_guard_alert:{}%".format(free_int))
+        measured_free, measured_pressure = _valid_ram_metrics(free_pct,pressure)
+        free_int = int(round(measured_free)) if measured_free is not None else None
+        actions.append("ram_guard_alert:{}".format("{}%".format(free_int) if free_int is not None else "unavailable"))
         state["last_alert_epoch"] = int(now)
         culprit_txt = ""
         if culprit:
             culprit_txt = " Top: {} ({} MB).".format(
                 culprit["display_name"],
                 int(round(culprit["phys_footprint_mb"])))
-        body = "Free RAM {}%, pressure p={}.{}".format(
-            free_int, pressure, culprit_txt)
+        body = "Free RAM {}, pressure p={}.{}".format(
+            "{}%".format(free_int) if free_int is not None else "unavailable",
+            measured_pressure if measured_pressure is not None else "unavailable", culprit_txt)
         if quit_done:
             body += " {}: graceful quit requested; exit and memory gain not yet verified.".format(
                 quit_done["display_name"])
@@ -2143,9 +2445,11 @@ def ram_guard_cycle(now: Optional[float] = None,
         for body in notes:
             notify_fn("Orbit RAM Guard", body)
 
+    report = decision_payload(followup)
     if not dry_run:
+        state["last_decisions"] = report
         _save_state(state_path, state)
-    return {"ran": True, "mode": mode, "alert": alert,
+    return {"decision_report":report, "ran": True, "mode": mode, "alert": alert,
             "alert_due": bool(alert_due), "candidate": candidate,
             "blocked_candidate": blocked_candidate,
             "protection": protection,
@@ -3776,6 +4080,66 @@ def _sec_open_by_other(path: str, pid: Optional[int],
     return False
 
 
+_SEC_RECEIPT_RANK = {"low":0, "medium":1, "high":2, "verified":3}
+_SEC_NOTICE_STATUS = ("accepted_by_notifier", "not_confirmed", "suppressed_cooldown", "not_configured")
+
+
+def _security_observation_notice(notify, item, conf, identity, *, review_only=False):
+    """Reporting only. A notice, even one the OS accepts, is not an action or a malware verdict."""
+    tier = conf["tier"]
+    name = _ram_display(item.get("name"))
+    evidence = [sig.replace("_", " ") for sig in conf.get("signals") or []
+                if sig in SEC_MEDIUM_SIGNALS or sig in SEC_HARD_SIGNALS]
+    subject = name or {"dns_servers":"DNS settings", "app_unsigned":"Unsigned app",
+                       "proxy_config":"Proxy settings", "etc_hosts":"Hosts configuration"}.get(item.get("kind"),"Unnamed item")
+    title = "Orbit Security: " + {"medium":"medium observation", "high":"high-confidence observation; review needed",
+                                  "verified":"multiple signals; review needed"}.get(tier,"review needed")
+    body = "{}: {}. {}".format(subject, "; ".join(evidence[:4]) or "new observation",
+             "Review only. This is not a malware verdict. Nothing was blocked or removed."
+             if tier == "medium" or review_only else "Review the evidence. No containment is claimed by this notice.")
+    level = "critical" if tier == "verified" else tier
+    if notify is None:
+        return {"status":"not_configured","severity":level}
+    try:
+        sender = getattr(notify,"receipt",None)
+        if callable(sender):
+            result=sender(title,body,event_key=identity,event_severity=level)
+            if isinstance(result,dict) and result.get("status") in _SEC_NOTICE_STATUS:
+                return {"status":result["status"],"severity":level}
+        else:
+            if notify(title,body) is True:
+                return {"status":"accepted_by_notifier","severity":level}
+    except Exception:
+        pass
+    return {"status":"not_confirmed","severity":level}
+
+
+def _valid_notice_receipt(row, now):
+    if (not isinstance(row,dict) or type(row.get("tier")) is not str or row["tier"] not in _SEC_RECEIPT_RANK or
+            row.get("status") not in _SEC_NOTICE_STATUS or _finite_ram_number(now) is None):
+        return False
+    last,start,attempts = row.get("last_attempt_epoch"),row.get("window_epoch"),row.get("attempts")
+    return (all(type(v) is int for v in (last,start,attempts)) and 0<=start<=last<=int(now) and 1<=attempts<=3)
+
+
+def _notice_admission(prior, tier, now, *, baseline_only):
+    if not _valid_notice_receipt(prior,now):
+        return True
+    if _SEC_RECEIPT_RANK[tier] > _SEC_RECEIPT_RANK[prior["tier"]]:
+        return True
+    if tier != prior["tier"]:
+        return False
+    last = prior.get("last_attempt_epoch")
+    start = prior.get("window_epoch")
+    attempts = prior.get("attempts")
+    if not all(type(i) is int and i>=0 for i in (last,start,attempts)):
+        return False
+    if prior.get("status") in ("accepted_by_notifier", "suppressed_cooldown"):
+        return not baseline_only and now-last >= SEC_ALERT_COOLDOWN_SEC
+    # Unconfirmed OS submissions have their own bounded retry budget, not the delivery cooldown.
+    return now-last >= 300 and (attempts < 3 or now-start >= SEC_ALERT_COOLDOWN_SEC)
+
+
 def security_guard_cycle(now: Optional[float] = None,
                          cfg: Optional[Dict] = None,
                          snapshot: Optional[List[Dict[str, Any]]] = None,
@@ -3824,6 +4188,9 @@ def security_guard_cycle(now: Optional[float] = None,
                 "actions": ["sec_baseline:{}".format(len(items))]}
     known = set(baseline.get("items") or [])
     alerted = dict(baseline.get("alerted") or {})
+    raw_receipts = baseline.get("notice_receipts")
+    receipts = {k:v for k,v in raw_receipts.items() if (isinstance(k,str) and re.fullmatch(r"[0-9a-f]{64}",k)
+                and isinstance(v,dict))} if isinstance(raw_receipts,dict) else {}
     pending: Dict[str, Dict[str, Any]] = {}
     for entry in baseline.get("pending_approvals") or []:
         if isinstance(entry, dict) and entry.get("key"):
@@ -3832,6 +4199,38 @@ def security_guard_cycle(now: Optional[float] = None,
     approvals, records, tiers = [], [], []
     snapshot_keys = set()
     kill = kill_fn or _default_kill
+
+    def report_notice(identity, it, name, conf, *, baseline_only=False):
+        tier = conf["tier"]
+        previous = receipts.get(identity,{})
+        if not _valid_notice_receipt(previous,now):
+            previous = {}
+        if previous.get("tier") in _SEC_RECEIPT_RANK and _SEC_RECEIPT_RANK[tier] < _SEC_RECEIPT_RANK[previous["tier"]]:
+            return None
+        evidence = sorted(set(conf.get("signals") or []) & (set(SEC_MEDIUM_SIGNALS) | set(SEC_HARD_SIGNALS)))
+        signature = _hashlib.sha256(json.dumps([tier,evidence],separators=(",",":")).encode()).hexdigest()
+        raw_variants = previous.get("evidence_receipts")
+        variants = ({k:v for k,v in raw_variants.items() if isinstance(k,str) and re.fullmatch(r"[0-9a-f]{64}",k)
+                     and _valid_notice_receipt(v,now)} if isinstance(raw_variants, dict) else {})
+        prior = variants.get(signature,{})
+        if not _notice_admission(prior,tier,now,baseline_only=baseline_only):
+            return None
+        receipt = _security_observation_notice(notify_fn,it,conf,identity+":"+signature,review_only=baseline_only)
+        same_window = (prior.get("tier") == tier and type(prior.get("window_epoch")) is int
+                       and 0 <= now-prior["window_epoch"] < SEC_ALERT_COOLDOWN_SEC and type(prior.get("attempts")) is int)
+        attempt = {"tier":tier,"status":receipt["status"],"last_attempt_epoch":int(now),
+                   "window_epoch":prior["window_epoch"] if same_window else int(now),
+                   "attempts":prior["attempts"]+1 if same_window else 1}
+        variants[signature] = attempt
+        variants = dict(sorted(variants.items(),key=lambda kv: kv[1].get("last_attempt_epoch",0)
+                             if type(kv[1].get("last_attempt_epoch")) is int else 0)[-16:])
+        receipts[identity] = dict(attempt, evidence_receipts=variants)
+        row = {"name":name,"kind":it.get("kind"),"reason":conf["reason"] or "new_item", "reasons":conf["reasons"],
+               "tier":tier,"signals":conf["signals"],"path":_sec_path(it.get("path")),"notification":receipt,
+               "advisory_only":baseline_only or tier == "medium"}
+        alerts.append(row)
+        actions.append("sec_alert:{}:{}".format(it.get("kind"),name))
+        return row
 
     def record_approval(key, it, name, conf, why):
         entry = pending.get(key) or {
@@ -3854,12 +4253,19 @@ def security_guard_cycle(now: Optional[float] = None,
     for it in items:
         key = _sec_item_key(it)
         snapshot_keys.add(key)
-        if key in known:
+        identity = _hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
+        if key in known and identity not in receipts:
             continue
         name = _clean_name(it.get("name") or
                            os.path.basename(_sec_path(it.get("path"))))
         conf = sec_confidence(it, home)
         reason, tier = conf["reason"], conf["tier"]
+        if key in known:
+            # Already baselined: re-check prior observation notices ONLY. Never pass known
+            # identities into approval, process/file action, or other enforcement paths.
+            if not conf["suppressed"] and tier in ("medium","high","verified"):
+                report_notice(identity,it,name,conf,baseline_only=True)
+            continue
         tiers.append({"name": name, "kind": it.get("kind"),
                       "reason": reason, "reasons": conf["reasons"],
                       "tier": tier, "action": conf["action"],
@@ -4036,33 +4442,16 @@ def security_guard_cycle(now: Optional[float] = None,
         if reason or net_unknown or tier in ("medium", "high",
                                              "verified") or \
                 it.get("kind") not in ("listening", "outbound"):
-            last = float(alerted.get(key) or 0)
-            if now - last >= SEC_ALERT_COOLDOWN_SEC:
-                alerted[key] = int(now)
-                alert = {"name": name, "kind": it.get("kind"),
-                         "reason": reason or "new_item",
-                         "reasons": conf["reasons"], "tier": tier,
-                         "signals": conf["signals"],
-                         "path": _sec_path(it.get("path"))}
-                alerts.append(alert)
-                if tier == "low":
-                    records.append(alert)
-                actions.append("sec_alert:{}:{}".format(
-                    it.get("kind"), name))
-                # Low = record only; medium/high/verified notify.
-                if notify_fn and tier != "low":
-                    notify_fn(
-                        "Orbit Security",
-                        "Suspicious/new cheez mili jo tumne shayad "
-                        "nahi dali: {} ({}) path={}{} tier={}{}.".format(
-                            name, it.get("kind"),
-                            _sec_path(it.get("path")) or
-                            _sec_path(it.get("program")),
-                            " reason=" + reason if reason else "",
-                            tier,
-                            " Approval pending hai, kuch remove/kill "
-                            "nahi kiya." if tier in ("high", "verified")
-                            else ""))
+            if tier == "low":
+                row = {"name":name,"kind":it.get("kind"),"reason":reason or "new_item", "reasons":conf["reasons"],
+                       "tier":tier,"signals":conf["signals"],"path":_sec_path(it.get("path")),
+                       "notification":{"status":"record_only"}, "advisory_only":True}
+                records.append(row); alerts.append(row)
+                actions.append("sec_alert:{}:{}".format(it.get("kind"),name))
+            else:
+                row = report_notice(identity,it,name,conf)
+                if row and row["notification"]["status"] == "accepted_by_notifier":
+                    alerted[key] = int(now)
         if tier in ("low", "medium"):
             known.add(key)
             pending.pop(key, None)
@@ -4088,6 +4477,7 @@ def security_guard_cycle(now: Optional[float] = None,
         except OSError:
             undo_path = None
     baseline["items"] = sorted(known)
+    baseline["notice_receipts"] = dict(sorted(receipts.items(),key=lambda e: e[1].get("last_attempt_epoch",0) if type(e[1].get("last_attempt_epoch")) is int else 0)[-512:])
     baseline["alerted"] = alerted
     baseline["pending_approvals"] = pending_list
     if heavy:

@@ -427,7 +427,7 @@ class NotificationDedupExercise(SyntheticBase):
             # the persisted state file carries dedup memory.
             return cli._deduped_notify_fn(
                 "ram_guard", severity,
-                send_fn=lambda t, b: sent.append((t, b)),
+                send_fn=lambda t, b: sent.append((t, b)) or True,
                 state_path=state, now_fn=lambda: clock[0],
                 cooldown_sec=1800)
         self.assertTrue(notify()("Orbit", "Safari using 2290 MB"))
@@ -446,7 +446,7 @@ class NotificationDedupExercise(SyntheticBase):
         sent = []
         notify = cli._deduped_notify_fn(
             "security", "high",
-            send_fn=lambda t, b: sent.append((t, b)), state_path=state,
+            send_fn=lambda t, b: sent.append((t, b)) or True, state_path=state,
             now_fn=lambda: 50_000.0)
         self.assertTrue(notify("Orbit", "hard signal"))
         self.assertEqual(len(sent), 1)

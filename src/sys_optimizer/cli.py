@@ -155,6 +155,16 @@ def _auto_actions_paused(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
     return state
 
 
+def _ram_guard_view(cfg, *, now=None, report=None):
+    """Separate current read-only policy state from evidence of an actual past tick."""
+    from sys_optimizer import perf_plus as pp
+    receipt = pp.read_ram_guard_decisions(now=now, report=report)
+    pause = _auto_actions_paused(cfg)
+    receipt["configured_mode"] = pp.ram_guard_mode(cfg)
+    receipt["current_pause"] = pause.get("reason") if pause.get("paused") is True else None
+    return receipt
+
+
 def _heavy_scan_deferral(snap: Dict[str, Any],
                          cfg: Optional[Dict[str, Any]] = None,
                          manual: bool = False) -> Dict[str, Any]:
@@ -195,66 +205,60 @@ def _heavy_scan_deferral(snap: Dict[str, Any],
 def _deduped_notify_fn(category: str, severity: str = "medium",
                        send_fn=None, state_path: Optional[str] = None,
                        now_fn=None, cooldown_sec: float = 1800):
-    """Notification sender routed through hardening.NotificationDeduper.
+    """Group only successful submissions, never claiming display or user acknowledgment."""
+    import hashlib
+    from sys_optimizer.core import atomic_write_text
+    from sys_optimizer.hardening import NotificationDeduper
 
-    The deduper is in-memory, but the loop is a one-shot process every
-    5 minutes, so seen/count state is persisted (bounded) in SHARE_DIR
-    and reloaded per notification. Key = category + title + body with
-    digits stripped, so the same culprit/item with a changed MB count
-    still dedupes while different items do not. Critical severity
-    always sends (deduper rule). Fail-open: any error sends as before.
-    Returns notify(title, body) -> bool (True if actually sent).
-    """
-    def _notify(title, body) -> bool:
+    def receipt(title, body, *, event_key=None, event_severity=None):
+        level = event_severity or severity
+        if level not in ("low", "medium", "high", "critical"):
+            level = severity if severity in ("low", "medium", "high", "critical") else "medium"
+        # Only fluctuate measured quantities; digits in names/identities stay significant.
+        ident = (str(event_key) if event_key is not None else str(title) + "|" +
+                 re.sub(r"(?<![\w.])\d+(?:\.\d+)?\s*(MiB|GiB|MB|GB|%)", r"#\1", str(body), flags=re.I))
+        key = hashlib.sha256(json.dumps([category, level, ident],ensure_ascii=True).encode()).hexdigest()
+        path = state_path or _NOTIFY_DEDUP_STATE
+        now = float(now_fn() if now_fn else time.time())
+        deduper = NotificationDeduper(cooldown_sec=cooldown_sec)
         try:
-            from sys_optimizer import hardening as _hard
-
-            path = state_path or _NOTIFY_DEDUP_STATE
-            now = float(now_fn() if now_fn else time.time())
-            deduper = _hard.NotificationDeduper(cooldown_sec=cooldown_sec)
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    saved = json.load(fh)
-                if isinstance(saved, dict):
-                    deduper._seen = {str(k): float(v) for k, v in
-                                     (saved.get("seen") or {}).items()}
-                    deduper._counts = {str(k): int(v) for k, v in
-                                       (saved.get("counts") or {}).items()}
-            except (OSError, ValueError, AttributeError):
-                pass
-            key = "{}|{}|{}".format(
-                category, title, re.sub(r"\d+", "#", str(body)))[:300]
-            decision = deduper.should_send(key, severity, now)
-            try:
-                seen = {k: v for k, v in deduper._seen.items()
-                        if now - v < 7 * 86400}
-                counts = {k: deduper._counts[k] for k in seen
-                          if k in deduper._counts}
-                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-                tmp = path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump({"seen": seen, "counts": counts}, fh)
-                os.replace(tmp, path)
-            except (OSError, AttributeError):
-                pass
-            if not decision.get("send"):
-                return False
-        except Exception:
-            pass  # fail-open: fall through and send
-        try:
-            if send_fn is not None:
-                send_fn(title, body)
-            else:
-                from sys_optimizer.resources import (
-                    _send_macos_notification,
-                )
-
-                _send_macos_notification(title, body)
-        except Exception:
+            with open(path,encoding="utf-8") as fh:
+                data = json.load(fh)
+            # Pre-v2 data included raw, ambiguously normalized text. Never write it back.
+            if isinstance(data, dict) and data.get("schema") == 2:
+                deduper._seen = {k:float(v) for k,v in data.get("seen",{}).items()
+                                 if re.fullmatch(r"[0-9a-f]{64}",k) and type(v) in (int,float) and 0 <= now-v < 7*86400}
+                deduper._counts = {k:int(v) for k,v in data.get("counts",{}).items()
+                                   if k in deduper._seen and type(v) is int and v >= 0}
+        except (OSError, ValueError, AttributeError, TypeError, OverflowError):
             pass
-        return True
+        decision = deduper.should_send(key, level, now)
+        if not decision.get("send"):
+            return {"status":"suppressed_cooldown", "severity":level}
+        try:
+            if send_fn is None:
+                from sys_optimizer.resources import _send_macos_notification as sender
+            else:
+                sender = send_fn
+            accepted = sender(title, body) is True
+        except Exception:
+            accepted = False
+        if not accepted:
+            return {"status":"not_confirmed", "severity":level}
+        try:
+            keys = sorted(deduper._seen, key=deduper._seen.get, reverse=True)[:512]
+            os.makedirs(os.path.dirname(path) or ".",exist_ok=True)
+            atomic_write_text(path,json.dumps({"schema":2,"seen":{k:deduper._seen[k] for k in keys},
+                "counts":{k:deduper._counts[k] for k in keys if k in deduper._counts}}),mode=0o600)
+            persisted = True
+        except OSError:
+            persisted = False
+        return {"status":"accepted_by_notifier", "severity":level,"cooldown_recorded":persisted}
 
-    return _notify
+    def notify(title, body):
+        return receipt(title, body)["status"] == "accepted_by_notifier"
+    notify.receipt = receipt
+    return notify
 
 
 # perf_plus sec_hard_signal reasons -> intelligence confidence signals.
@@ -296,6 +300,18 @@ def _security_tier_for(reason: Optional[str],
     tier["reason"] = reason
     tier["kind"] = kind
     return tier
+
+
+def _reported_security_tier(row):
+    """Preserve the actual classifier's decision; missing data is not a lower-confidence verdict."""
+    tier = row.get("tier")
+    valid = tier in ("low", "medium", "high", "verified")
+    receipt = row.get("notification") if isinstance(row.get("notification"), dict) else {}
+    return {"name":row.get("name"), "kind":row.get("kind"), "reason":row.get("reason"),
+            "tier":tier if valid else "unavailable", "source":"security_guard" if valid else "unavailable",
+            "signals":list(row.get("signals") or []) if valid else [],
+            "notification":receipt.get("status", "not_recorded"),
+            "observed_effect":"no_containment_attempt" if tier in ("medium", "low") or row.get("advisory_only") else "not_asserted_here"}
 
 
 def _quarantine_security_moves(sec_res: Optional[Dict[str, Any]],
@@ -1301,6 +1317,7 @@ def build_snapshot(
         from sys_optimizer.core import get_cached
         from sys_optimizer.resources import evaluate_app_policies
 
+        snapshot["ram_guard_decisions"] = _ram_guard_view(cfg)
         cached_ap = get_cached(ro_conn, "orbit_m5_app_policies") if ro_conn is not None else None
         if isinstance(cached_ap, dict) and mode == "status":
             snapshot["app_policies"] = cached_ap
@@ -1889,6 +1906,19 @@ def _print_section_text(mode: str, snapshot: Dict[str, Any], extra: Dict[str, An
         if not (ap.get("advisories") or []):
             print("  (no sustained application resource advisories)")
 
+        guard = snapshot.get("ram_guard_decisions") or {}
+        print("\nRAM Guard | Last evaluated tick, not a prediction")
+        print(f"  Receipt: {guard.get('status', 'unavailable')}; last tick epoch: {guard.get('epoch') or 'unavailable'}; current setting: {guard.get('configured_mode') or 'unknown'}; source: {guard.get('source') or 'unavailable'}")
+        print(f"  Allowlist at the last tick: {guard.get('allowlist') or 'unavailable'}")
+        if guard.get("current_pause"):
+            print(f"  Current action pause: {guard['current_pause']}")
+        for row in guard.get("rows") or []:
+            extra = ", ".join(row.get("details") or [])
+            print(f"  {row['app']}: {row['explanation']}" + (f" ({extra})" if extra else ""))
+        if guard.get("followup"):
+            f = guard["followup"]
+            print(f"  Prior request: {f['app']}: {f['state']} (no memory gain attributed).")
+
     elif mode == "governor":
         gm = snapshot.get("governor_m3") or {}
         print("=== ORBIT M3 Adaptive Smoothness-First Governor ===")
@@ -2235,6 +2265,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "epoch": ep,
                     "processes": procs,
                     "app_policies": ap,
+                    "ram_guard_decisions": _ram_guard_view(cfg, now=ep),
                 }
                 if opts["json"]:
                     print(json.dumps(fast_snap, indent=2))
@@ -3313,6 +3344,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     prev_log_line=(_prev_rg[0] if _prev_rg else ""),
                     cfg=cfg, frontmost=_front, notify_fn=_rg_notify)
                 actions.extend(_rg.get("actions") or [])
+                if isinstance(_rg.get("decision_report"), dict):
+                    snap["ram_guard_decisions"] = _ram_guard_view(cfg, report=_rg["decision_report"])
             except Exception:
                 pass
             # Exact duplicate cleaner + report-only similarities (weekly;
@@ -3333,14 +3366,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 # Confidence tiers for every alert/quarantine + vault
                 # isolation for quarantined files (fail-open).
                 for _q in _sec.get("quarantined") or []:
-                    _t = _security_tier_for(_q.get("reason"))
+                    _t = _reported_security_tier(_q)
                     _t["name"] = _q.get("name")
                     _sec_tiers.append(_t)
                     actions.append("sec_tier:{}:{}".format(
                         _t["tier"], _q.get("name")))
                 for _a in _sec.get("alerts") or []:
-                    _t = _security_tier_for(_a.get("reason"),
-                                            _a.get("kind"))
+                    _t = _reported_security_tier(_a)
                     _t["name"] = _a.get("name")
                     _sec_tiers.append(_t)
                     actions.append("sec_tier:{}:{}".format(

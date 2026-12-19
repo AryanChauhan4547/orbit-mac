@@ -1137,6 +1137,11 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
               </table>
             </div>
           </div>
+          <div class="card col-12">
+            <h2>RAM Guard decisions</h2>
+            <p class="kpi-sub">The M5 advisory never closes apps. These are the RAM Guard’s recorded decisions, not a live safety check or proof of memory saved.</p>
+            <div id="ram-guard-decisions"></div>
+          </div>
           <div class="card col-6">
             <h2>Top I/O &amp; Energy Coalitions</h2>
             <div id="proc-io-energy"></div>
@@ -1752,6 +1757,16 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       <td class="mono">${Number(p.phys_footprint_mb || 0).toFixed(1)} MiB</td><td class="mono">${Number(p.rss_mb || 0).toFixed(1)} MiB</td><td class="mono">${Number(p.cpu_pct || 0).toFixed(1)}%</td></tr>
     `).join("");
 
+    const guard = s.ram_guard_decisions || {};
+    const guardTime = Number.isInteger(guard.epoch) ? new Date(guard.epoch*1000).toLocaleString() : UNAVAIL;
+    const follow = guard.followup || {};
+    const followLabel = {recorded_pids_absent:"Original tracked processes absent (not an entire-app or memory-gain measurement).",
+      matching_process_seen:"Matching app process observed; original process continuity not established.", exit_unverified:"Exit could not be verified."};
+    document.getElementById("ram-guard-decisions").innerHTML = kv("Last evaluated tick", guardTime) +
+      kv("Evidence at snapshot creation", guard.status || "unavailable") + kv("Evidence source", guard.source || "unavailable") + kv("Configured guard", guard.configured_mode || UNAVAIL) + kv("Allowlist at the last tick",guard.allowlist || UNAVAIL) +
+      (guard.current_pause ? kv("Action pause at snapshot creation",guard.current_pause) : "") +
+      (guard.rows || []).map(r=>kv(r.app, r.explanation + ((r.details || []).length ? " ("+r.details.join(", ")+")" : ""))).join("") +
+      (follow.app ? kv("Previous request: " + follow.app, followLabel[follow.state] || UNAVAIL) : "");
     const post = sec.posture || {};
     document.getElementById("ov-srv-sec").innerHTML =
       kv("LaunchAgent", (srv.launch_agent || {}).loaded == null ? UNAVAIL : (srv.launch_agent.loaded ? `loaded (runs=${showV(srv.launch_agent.runs)})` : "not loaded")) +

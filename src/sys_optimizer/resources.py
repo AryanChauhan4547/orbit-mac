@@ -1,6 +1,7 @@
 """Process coalition intelligence, CPU usage deltas, orphan sweep, and alerts."""
 
 import errno
+import hashlib
 import json
 import math
 import os
@@ -133,9 +134,9 @@ def compute_cpu_usage(
 
 def _parse_lsappinfo() -> Dict[int, Dict[str, Any]]:
     """Map PID -> {coalition_id, display_name, bundle_id} via lsappinfo list."""
-    rc, out, _ = run_cmd(["lsappinfo", "list"], timeout=3.0)
+    rc, out, err = run_cmd(["lsappinfo", "list"], timeout=3.0)
     pid_map: Dict[int, Dict[str, Any]] = {}
-    if rc != 0 or not out:
+    if rc != 0 or not out or not isinstance(err,str) or err.strip():
         return pid_map
 
     blocks = re.split(r"(?=^\s*\d+\)\s+\")", out, flags=re.M)
@@ -161,6 +162,7 @@ def _parse_lsappinfo() -> Dict[int, Dict[str, Any]]:
 
         info = {
             "coalition_id": coal_id,
+            "lead_pid": lead_pid,
             "display_name": display_name,
             "bundle_id": bundle_id,
         }
@@ -401,7 +403,7 @@ def collect_processes(limit: int = 15, *, observe_quit: bool = False) -> Dict[st
 
     # Stamp the actual census acquisition, not subsequent per-process work:
     # a delayed render or expensive rusage sweep cannot make an old sample fresh.
-    census_epoch, census_mono = (int(time.time()), time.monotonic()) if observe_quit else (None, None)
+    census_epoch, census_mono = int(time.time()), time.monotonic()
     rc, out, probe_err = run_cmd(
         ["ps", "-axo", "pid=,ppid=,uid=,pcpu=,pmem=,rss=,etime=,state=,comm="],
         timeout=4.0,
@@ -505,6 +507,15 @@ def collect_processes(limit: int = 15, *, observe_quit: bool = False) -> Dict[st
                     "pids": [],
                 }
                 groups[ckey] = grp
+            # Use only the already collected native process-start identity for the
+            # current owner's LaunchServices-identified leader; helpers/names/PIDs
+            # alone cannot tie two runs to the same app instance.
+            start = (rusage or {}).get("proc_start_abstime")
+            if (uid == my_uid and coal and coal.get("lead_pid") == pid and bid
+                    and type(start) is int and start > 0 and pid > 1):
+                seed = json.dumps([uid,bid,pid,start],separators=(",",":"))
+                token = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+                grp["guard_leader_token"] = token if "guard_leader_token" not in grp else None
             grp["procs"] += 1
             grp["rss_bytes"] += rss_bytes
             grp["phys_footprint_bytes"] += phys_bytes
@@ -520,6 +531,13 @@ def collect_processes(limit: int = 15, *, observe_quit: bool = False) -> Dict[st
             grp["cpu_pct"] = round(grp["cpu_pct"] + pcpu, 1)
             grp["pids"].append(pid)
 
+    observed_ids = {r["pid"] for r in raw_procs}
+    # Partial legacy dashboards may still render available rows; an incomplete or
+    # diagnostic-bearing census cannot establish an identity for automatic action.
+    guard_sample_ok = (rc == 0 and isinstance(probe_err,str) and not probe_err.strip() and 1 in observed_ids
+            and any(r["pid"]==os.getpid() and r["uid"]==my_uid for r in raw_procs)
+            and len(out.splitlines()) == len(raw_procs) == len(observed_ids)
+            and all(r["pid"]>0 and r["ppid"]>=0 and math.isfinite(r["cpu_pct"]) and r["cpu_pct"]>=0 for r in raw_procs))
     ranked = sorted(
         groups.values(),
         key=lambda g: (g["phys_footprint_bytes"], g["rss_bytes"], g["cpu_pct"]),
@@ -528,7 +546,7 @@ def collect_processes(limit: int = 15, *, observe_quit: bool = False) -> Dict[st
 
     top_coalitions: List[Dict[str, Any]] = []
     for g in ranked[:limit]:
-        top_coalitions.append(
+        top_coalitions.append(_GuardAppRow(
             {
                 "name": g["name"],
                 "coalition_key": g["coalition_key"],
@@ -549,8 +567,8 @@ def collect_processes(limit: int = 15, *, observe_quit: bool = False) -> Dict[st
                 "instructions": g["instructions"],
                 "cycles": g["cycles"],
                 "pids": g["pids"][:25],
-            }
-        )
+            }, token=(g.get("guard_leader_token") if guard_sample_ok else None), epoch=census_epoch, mono=census_mono
+        ))
 
     top_cpu = sorted(ranked, key=lambda g: g["cpu_pct"], reverse=True)[:8]
     top_cpu_list = [
@@ -897,16 +915,93 @@ _IDLE_APP_SKIP_NAMES = {
 }
 
 
-def _get_frontmost_app_name() -> str:
-    """Return the currently frontmost GUI app name via lsappinfo without activating apps."""
-    rc, out, _ = run_cmd(["lsappinfo", "front"], timeout=2.0)
-    if rc != 0 or not out.strip():
+def _get_frontmost_app_name(*, strict=False) -> str:
+    """Existing read-only foreground lookup. A final veto never accepts ambiguous output."""
+    rc, out, err = run_cmd(["lsappinfo", "front"], timeout=2.0)
+    if rc != 0 or not isinstance(out,str) or not out.strip():
         return ""
     asn = out.strip().splitlines()[0].strip()
-    rc2, info, _ = run_cmd(["lsappinfo", "info", "-only", "name", asn], timeout=2.0)
-    if rc2 == 0 and "=" in info:
-        return info.split("=", 1)[1].strip().strip('"')
-    return ""
+    if strict and (not isinstance(err,str) or err.strip() or len(out.strip().splitlines()) != 1 or
+                   not re.fullmatch(r"ASN:0x[0-9a-fA-F]+-0x[0-9a-fA-F]+:?",asn)):
+        return ""
+    rc2, info, err = run_cmd(["lsappinfo", "info", "-only", "name", asn], timeout=2.0)
+    if rc2 != 0 or not isinstance(info,str):
+        return ""
+    if strict:
+        if not isinstance(err,str) or err.strip() or len(info.strip().splitlines()) != 1:
+            return ""
+        m = re.fullmatch(r'(?P<quote>"?)(?:LSDisplayName|CFBundleDisplayName|name)(?P=quote)\s*=\s*"(?P<app>[^"\r\n]{1,128})"',info.strip(),re.I)
+        return m.group("app").strip() if m and m.group("app").isprintable() else ""
+    return info.split("=",1)[1].strip().strip('"') if "=" in info else ""
+
+
+class _GuardAppRow(dict):
+    """Private, live generation evidence. JSON/DB/read-only replay can never authorize quits."""
+    __slots__ = ("_guard_token","_guard_epoch","_guard_mono")
+    def __init__(self, public, *, token, epoch, mono):
+        super().__init__(public)
+        self._guard_token, self._guard_epoch, self._guard_mono = token, epoch, mono
+
+
+_GUARD_MAX_SAMPLE_GAP = 390  # nominal five-minute tick plus scheduling jitter; a missed tick resets
+
+def _guard_number(v):
+    try:
+        return type(v) in (int,float) and math.isfinite(v) and v >= 0
+    except OverflowError:
+        return False
+
+
+def _guard_sample(row, now):
+    if not isinstance(row,_GuardAppRow) or not isinstance(row._guard_token,str) or not re.fullmatch(r"[0-9a-f]{64}",row._guard_token):
+        return None
+    epoch,mono = row._guard_epoch,row._guard_mono
+    if not all(_guard_number(v) for v in (epoch,mono,now)) or not -15 <= now-epoch <= 300:
+        return None
+    if not 0 <= time.time()-epoch <= 300 or not 0 <= time.monotonic()-mono <= 300:
+        return None
+    return row._guard_token,epoch,mono
+
+
+def _valid_idle_evidence(prior):
+    if not isinstance(prior,dict) or not isinstance(prior.get("token"),str) or not re.fullmatch(r"[0-9a-f]{64}",prior["token"]):
+        return False
+    if not all(_guard_number(prior.get(k)) for k in ("first","last","first_mono","last_mono")):
+        return False
+    count = prior.get("samples")
+    wall = prior["last"]-prior["first"]
+    mono = prior["last_mono"]-prior["first_mono"]
+    return (type(count) is int and 1 <= count <= 10000000 and 0 <= wall <= (count-1)*_GUARD_MAX_SAMPLE_GAP
+            and 0 <= mono <= (count-1)*_GUARD_MAX_SAMPLE_GAP and abs(wall-mono)<=10)
+
+
+def _next_idle_evidence(row, prior, now):
+    sample = _guard_sample(row,now)
+    if sample is None:
+        return None
+    token,epoch,mono = sample
+    base = {"token":token,"first":epoch,"last":epoch,"first_mono":mono,"last_mono":mono,"samples":1}
+    if not _valid_idle_evidence(prior) or prior["token"] != token:
+        return base
+    dw,dm=epoch-prior["last"],mono-prior["last_mono"]
+    if dw==dm==0:
+        return dict(prior)  # rereading the identical census cannot buy another sample
+    if not (0<dw<=_GUARD_MAX_SAMPLE_GAP and 0<dm<=_GUARD_MAX_SAMPLE_GAP and abs(dw-dm)<=10):
+        return base
+    result = dict(prior,last=epoch,last_mono=mono,samples=prior["samples"]+1)
+    return result if _valid_idle_evidence(result) else base
+
+
+def ram_idle_evidence_reason(row, entry, now, minimum):
+    sample = _guard_sample(row,now)
+    if sample is None:
+        return "idle_identity_unavailable"
+    proof = entry.get("guard_samples") if isinstance(entry,dict) else None
+    if not _valid_idle_evidence(proof) or (proof["token"],proof["last"],proof["last_mono"]) != sample:
+        return "idle_history_unverified"
+    if proof["samples"] < 4 or min(proof["last"]-proof["first"],proof["last_mono"]-proof["first_mono"]) < minimum:
+        return "idle_observation_window_short"
+    return None
 
 
 def perform_idle_app_warning(
@@ -940,8 +1035,10 @@ def perform_idle_app_warning(
     for c in coalitions:
         name = str(c.get("name") or "")
         cat = str(c.get("category") or "")
-        fp_mb = float(c.get("phys_footprint_mb") or 0.0)
-        cpu = float(c.get("cpu_pct") or 0.0)
+        fp_mb = c.get("phys_footprint_mb")
+        cpu = c.get("cpu_pct")
+        if not _guard_number(fp_mb) or not _guard_number(cpu):
+            continue
         if not name or name in _IDLE_APP_SKIP_NAMES or cat == "system":
             continue
         if front_app and (front_app in name.lower() or name.lower() in front_app):
@@ -951,7 +1048,20 @@ def perform_idle_app_warning(
 
         key = str(c.get("coalition_key") or name)
         active_keys.add(key)
-        entry = state.get(key) or {"idle_since": ts_now, "last_notified": 0}
+        entry = state.get(key) if isinstance(state.get(key),dict) else {}
+        if not _guard_number(entry.get("idle_since")) or not _guard_number(entry.get("last_notified")):
+            entry = {"idle_since":ts_now,"last_notified":0}
+        # A separate advisory timer is not evidence of uninterrupted observation.
+        guarded = None
+        if front_app and isinstance(c, _GuardAppRow):
+            from sys_optimizer.perf_plus import assess_app_quit_protection
+            assessed = assess_app_quit_protection(c, frontmost=front_app, require_known_frontmost=True)
+            if assessed.get("safe_to_quit") is True:
+                guarded = _next_idle_evidence(c,entry.get("guard_samples"),ts_now)
+        if guarded is None:
+            entry.pop("guard_samples",None)
+        else:
+            entry["guard_samples"] = guarded
         idle_since = int(entry.get("idle_since", ts_now))
         last_notified = int(entry.get("last_notified", 0))
 

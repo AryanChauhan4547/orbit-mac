@@ -204,6 +204,7 @@ def get_proc_rusage(pid: int) -> Optional[Dict[str, int]]:
         numer, denom = get_mach_timebase()
         return {
             "phys_footprint": int(ru.ri_phys_footprint),
+            "proc_start_abstime": int(ru.ri_proc_start_abstime),
             "resident_size": int(ru.ri_resident_size),
             "wired_size": int(ru.ri_wired_size),
             "user_ns": int((ru.ri_user_time * numer) // denom),
