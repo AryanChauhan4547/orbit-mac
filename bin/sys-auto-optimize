@@ -49,6 +49,8 @@ HAS_WHAT_IF=0
 HAS_VERIFY_PLUGINS=0
 HAS_CONFIRM=0
 HAS_PLUGIN_ID=0
+HAS_BATCH=0
+BATCH_ID=""
 
 argv_copy=("$@")
 idx=1
@@ -91,6 +93,16 @@ while (( idx <= argc )); do
       MODE="serve"
       ;;
     --no-open|--verify-hashes|--deep)
+      ;;
+    --batch)
+      pattern='^dup-undo-Orbit-dup-[A-Za-z0-9_-]{1,64}\.json$'
+      if (( HAS_BATCH || idx + 1 > argc )) || ! [[ "${argv_copy[$((idx + 1))]}" =~ "$pattern" ]]; then
+        echo "sys-auto-optimize: --batch requires one generated exact-copy batch ID, not a path" >&2
+        exit 2
+      fi
+      HAS_BATCH=1
+      BATCH_ID="${argv_copy[$((idx + 1))]}"
+      (( idx++ ))
       ;;
     --confirm)
       HAS_CONFIRM=1
@@ -229,6 +241,22 @@ while (( idx <= argc )); do
 done
 
 # Reject orphan sub-flags before any directory creation, lock, or Python startup
+if (( HAS_BATCH )); then
+  if [[ "$MODE" != "dup_undo" ]]; then
+    echo "sys-auto-optimize: --batch requires --dup-undo" >&2
+    exit 2
+  fi
+  batch_modes=0
+  for t in "${argv_copy[@]}"; do
+    case "$t" in
+      --dup-undo) (( batch_modes++ ));;
+      --batch|--confirm|--dry-run|--json|"$BATCH_ID") ;;
+      *) echo "sys-auto-optimize: selected batch does not accept other operations" >&2; exit 2;;
+    esac
+  done
+  (( batch_modes == 1 )) || exit 2
+  (( HAS_CONFIRM )) || DRY_RUN=1
+fi
 if (( HAS_RULE )) && [[ "$MODE" != "self_heal" ]]; then
   echo "sys-auto-optimize: --rule requires --self-heal" >&2
   exit 2

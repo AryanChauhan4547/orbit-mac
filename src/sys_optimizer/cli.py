@@ -456,6 +456,7 @@ Command Center, Telemetry & Forensics (100% Read-Only unless --accept-baseline /
   sysopt --dry-run-optimize       Preview ORBIT 2.1 dev-cache, DNS self-heal & notifications (read-only)
   sysopt --daily-selftest         Run 8-point live working self-test (strictly read-only)
   sysopt --culprit                Top memory coalition by phys_footprint (read-only)
+  sysopt --dup-undo --batch ID    Preview one committed exact-copy batch; add --confirm to restore it
   sysopt --dev-cache              Dev-cache dry-run manifest; --confirm = Trash+undo
   sysopt --watchdog               Alert once if Orbit log silent >15 min (stamp only)
   sysopt --perf-audit             Measured login/DNS/pmset/disk/heavy audit (read-only)
@@ -522,6 +523,7 @@ def parse_args(argv: List[str]) -> Dict[str, Any]:
         "rule": None,
         "reason": "manual",
         "rollback_id": None,
+        "dup_batch_id": None,
         "profile_name": None,
         "plugin_id": None,
         "verify_plugins": False,
@@ -638,6 +640,13 @@ def parse_args(argv: List[str]) -> Dict[str, Any]:
             i += 1
         elif tok == "--verify-hashes":
             opts["verify_hashes"] = True
+        elif tok == "--batch":
+            from sys_optimizer.perf_plus import DUP_BATCH_NAME
+            if (opts["dup_batch_id"] is not None or i + 1 >= n
+                    or not DUP_BATCH_NAME.fullmatch(argv[i + 1])):
+                raise ValueError("--batch requires one generated dup-undo-Orbit-dup-….json batch ID, not a path")
+            opts["dup_batch_id"] = argv[i + 1]
+            i += 1
         elif tok == "--confirm":
             opts["confirm"] = True
         elif tok == "--accept-baseline":
@@ -768,6 +777,12 @@ def parse_args(argv: List[str]) -> Dict[str, Any]:
     elif opts["mode"] == "run" and opts["dry_run"] and not opts["clean"]:
         opts["mode"] = "dry_run"
 
+    if opts["dup_batch_id"] is not None:
+        permitted = {"--dup-undo","--batch","--confirm","--dry-run","--json",opts["dup_batch_id"]}
+        if opts["mode"] != "dup_undo" or argv.count("--dup-undo") != 1 or any(arg not in permitted for arg in argv):
+            raise ValueError("a selected --batch is only valid with --dup-undo and optional --dry-run/--json/--confirm")
+        if not opts["confirm"]:
+            opts["dry_run"] = True
     return opts
 
 
@@ -1988,8 +2003,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Duplicate undo preview must not take a lock, create a DB or mutate a journal.
     if mode == "dup_undo" and opts["dry_run"]:
-        from sys_optimizer.perf_plus import dup_restore_cycle
-        out = dup_restore_cycle(dry_run=True)
+        from sys_optimizer.perf_plus import dup_restore_cycle, restore_selected_dup_batch
+        out = (restore_selected_dup_batch(opts["dup_batch_id"]) if opts["dup_batch_id"]
+               else dup_restore_cycle(dry_run=True))
         print(json.dumps(out, indent=2))
         return 0 if out["ok"] else 1
 
@@ -2547,8 +2563,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         # Only restore the requested incident entries under the normal single-writer
         # lock. Never fall through to unrelated recovery, scans or optimization.
         if mode == "dup_undo":
-            from sys_optimizer.perf_plus import dup_restore_cycle
-            out = dup_restore_cycle()
+            from sys_optimizer.perf_plus import dup_restore_cycle, restore_selected_dup_batch
+            out = (restore_selected_dup_batch(opts["dup_batch_id"],confirm=bool(opts["confirm"]),cfg=cfg)
+                   if opts["dup_batch_id"] else dup_restore_cycle())
             print(json.dumps(out, indent=2))
             return 0 if out["ok"] else 1
 

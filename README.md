@@ -269,7 +269,12 @@ Legacy `PERF_PLUS_DUP_VISUAL=1` cannot enable removal. Only a verified,
 byte-exact duplicate with a distinct readable retained copy may be staged in Trash.
 The original identity and private Trash destination are journaled before any move.
 If a batch is interrupted, Orbit checks the pending record before new automatic
-work. It never overwrites a recreated original; uncertain entries remain pending. The
+work. It never overwrites a recreated original; uncertain entries remain pending.
+For a completed batch, copy its `dup_undo_batch:` ID from the activity log.
+`orbit --dup-undo --batch <batch-id> --json` previews just that batch without
+writing anything. Add `--confirm` only to restore the exact recorded moves.
+A path, symlink, changed folder, occupied original, or unsettled staging journal
+cannot authorize a restore. This does not undo other batches. The
 incident files are auto-restored from Trash by Orbit itself
 (`orbit --dup-undo`, also runs in the loop; log `dup_restore:<n>files`)
 — no manual Put Back needed.

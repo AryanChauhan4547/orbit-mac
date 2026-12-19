@@ -2528,6 +2528,8 @@ def _published_stage_matches(data):
         if not isinstance(row, dict):
             return False
         src, dst = row.get("from"), row.get("to")
+        if not isinstance(src, str) or not isinstance(dst, str):
+            return False
         known = planned.get(src)
         if (not known or src in seen or recorded.get(str(index)) != known.get("file_identity")
                 or any(row.get(k) != known.get(k)
@@ -2605,6 +2607,39 @@ def _clean_dup_path(path, root):
     return os.path.realpath(parent) == os.path.normpath(os.path.join(os.path.realpath(base), os.path.relpath(parent, base)))
 
 
+DUP_BATCH_NAME = re.compile(r"dup-undo-Orbit-dup-[A-Za-z0-9_-]{1,64}\.json")
+
+
+def _dup_parent_identity(path):
+    try:
+        st = os.lstat(os.path.dirname(path))
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return [st.st_dev, st.st_ino, st.st_uid]
+
+
+def _bound_dup_rename(src, dst, source_parent, target_parent, source_root, target_root):
+    """Use verified, non-symlink parent directory handles for the atomic rename."""
+    if not _clean_dup_path(src, source_root) or not _clean_dup_path(dst, target_root):
+        raise ValueError("outside_verified_scope")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    a = os.open(os.path.dirname(src), flags)
+    try:
+        b = os.open(os.path.dirname(dst), flags)
+        try:
+            for fd, path, expected in ((a, src, source_parent), (b, dst, target_parent)):
+                st = os.fstat(fd)
+                if [st.st_dev, st.st_ino, st.st_uid] != expected or _dup_parent_identity(path) != expected:
+                    raise ValueError("parent_directory_changed")
+            _rename_dup_restore_exclusive(src, dst, dir_fds=(a,b))
+        finally:
+            os.close(b)
+    finally:
+        os.close(a)
+
+
 def _read_dup_intent(path, home, trash):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "r", encoding="utf-8") as fh:
@@ -2633,6 +2668,9 @@ def _read_dup_intent(path, home, trash):
                 or not all(type(n) is int for n in identity) or not stat.S_ISREG(identity[2])
                 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
             raise ValueError("unverified entry")
+        if (_dup_parent_identity(src) != row.get("original_parent") or not row.get("original_parent")
+                or _dup_parent_identity(dst) != row.get("trash_parent") or not row.get("trash_parent")):
+            raise ValueError("parent_directory_changed")
         seen.add(src)
     return data
 
@@ -2704,7 +2742,7 @@ def recover_pending_dup_stage(undo_dir=UNDO_DIR, home=HOME, trash_dir=None, dry_
             blocked = _duplicate_restore_blocked(cfg)
             if blocked:
                 raise ValueError("recovery_paused:" + str(blocked))
-            _rename_dup_restore_exclusive(stage, orig)
+            _bound_dup_rename(stage, orig, row["trash_parent"], row["original_parent"], trash, home)
             if (_path_identity(orig) != expected or _sha256_file(orig) != row["sha256"]
                     or os.path.lexists(stage)):
                 raise ValueError("restore_unverified")
@@ -2764,7 +2802,9 @@ def _stage_exact_candidates(rows, home, trash, undo_dir, now, hash_fn, cfg):
                     or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
                 out["crosscheck_skips"].append({"path": src, "reason": "plan_unverified"})
                 continue
-            planned.append({"from": src, "to": os.path.join(slot, "{}-{}".format(len(planned), os.path.basename(src))),
+            stage_path = os.path.join(slot, "{}-{}".format(len(planned), os.path.basename(src)))
+            planned.append({"from": src, "to": stage_path,
+                            "original_parent": _dup_parent_identity(src), "trash_parent": _dup_parent_identity(stage_path),
                             "keep_path": keeper, "file_identity": list(identity), "sha256": digest,
                             "size_bytes": r.get("size_bytes"), "kind": "exact"})
         if not planned:
@@ -2792,12 +2832,14 @@ def _stage_exact_candidates(rows, home, trash, undo_dir, now, hash_fn, cfg):
                     break
                 continue
             try:
-                _rename_dup_restore_exclusive(src, dst)
+                _bound_dup_rename(src, dst, entry["original_parent"], entry["trash_parent"], home, trash)
             except FileExistsError:
                 out["crosscheck_skips"].append({"path": src, "reason": "trash_destination_occupied"})
                 continue
             post = crosscheck_postcheck(dst, src, keep, expected_identity=gate["file_identity"],
-                                        expected_hash=entry["sha256"], keep_hash=entry["sha256"], hash_fn=hash_fn)
+                                        expected_hash=entry["sha256"], keep_hash=entry["sha256"], hash_fn=hash_fn,
+                                        rollback_move=lambda a, b: _bound_dup_rename(
+                                            a, b, entry["trash_parent"], entry["original_parent"], trash, home))
             if not post["ok"]:
                 return stop("postcheck_failed_recovery_pending")
             out["moved"].append(dict(entry, crosscheck=gate["checks"], postcheck=post))
@@ -2817,12 +2859,14 @@ def _stage_exact_candidates(rows, home, trash, undo_dir, now, hash_fn, cfg):
     except OSError as exc:
         return stop("final_journal_unconfirmed", exc)
     clean = _retire_dup_marker(pending, final)
-    out.update(ok=True, undo_manifest=final, journal_complete=True, committed_staged_bytes=out["staged_bytes"],
+    out.update(ok=True, undo_manifest=final, undo_batch=os.path.basename(final),
+               journal_complete=True, committed_staged_bytes=out["staged_bytes"],
                marker_cleanup_verified=clean)
     if not clean:
         out["actions"].append("dup_stage_marker_cleanup_unconfirmed")
     if out["moved"]:
         out["actions"].append("dup_staged:exact:{}files:{}bytes".format(len(out["moved"]), out["staged_bytes"]))
+        out["actions"].append("dup_undo_batch:" + os.path.basename(final))
     return out
 
 
@@ -4565,7 +4609,7 @@ def crosscheck_removal(path: str, expected_size=None, expected_hash=None,
 def crosscheck_postcheck(trash_dest: str, original: str,
                          keep_path: Optional[str] = None,
                          expected_identity=None, expected_hash=None,
-                         keep_hash=None, hash_fn=None) -> Dict[str, Any]:
+                         keep_hash=None, hash_fn=None, rollback_move=None) -> Dict[str, Any]:
     """Verify the actual staged entry and never overwrite a live original."""
     hash_fn = hash_fn or _sha256_file
     staged_identity = _path_identity(trash_dest)
@@ -4587,7 +4631,7 @@ def crosscheck_postcheck(trash_dest: str, original: str,
             # Do not recreate it or replace a new original.
             if (os.path.isdir(os.path.dirname(original)) and
                     _path_identity(trash_dest) == staged_identity):
-                _rename_dup_restore_exclusive(trash_dest, original)
+                (rollback_move or _rename_dup_restore_exclusive)(trash_dest, original)
                 restored = (_path_identity(original) == staged_identity and
                             not os.path.lexists(trash_dest) and
                             (not expected_hash or hash_fn(original) == expected_hash))
@@ -4598,7 +4642,7 @@ def crosscheck_postcheck(trash_dest: str, original: str,
             "identity_ok": identity_ok, "content_ok": content_ok}
 
 
-def _rename_dup_restore_exclusive(src: str, dst: str) -> None:
+def _rename_dup_restore_exclusive(src: str, dst: str, *, dir_fds=None) -> None:
     """Restore on the same volume without replacing a destination entry.
 
     Python's POSIX os.rename and shutil.move may replace a file that appears
@@ -4610,7 +4654,18 @@ def _rename_dup_restore_exclusive(src: str, dst: str) -> None:
 
     libc = ctypes.CDLL(None, use_errno=True)
     try:
-        if sys.platform == "darwin":
+        if dir_fds is not None:
+            # Darwin XNU syscalls.master: renameatx_np(fromfd, from, tofd, to, flags).
+            # Anchoring filenames avoids following an exchanged destination parent.
+            if sys.platform == "darwin":
+                rename, flags = libc.renameatx_np, 0x00000004
+            elif sys.platform.startswith("linux"):
+                rename, flags = libc.renameat2, 1
+            else:
+                raise AttributeError("exclusive directory-relative rename unsupported")
+            rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            args = (dir_fds[0], os.fsencode(os.path.basename(src)), dir_fds[1], os.fsencode(os.path.basename(dst)), flags)
+        elif sys.platform == "darwin":
             rename = libc.renamex_np
             rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
             args = (os.fsencode(src), os.fsencode(dst), 0x00000004)  # RENAME_EXCL
@@ -4630,12 +4685,127 @@ def _rename_dup_restore_exclusive(src: str, dst: str) -> None:
         raise OSError(error, os.strerror(error), dst)
 
 
+def restore_selected_dup_batch(batch, *, home=HOME, confirm=False, cfg=None):
+    """Read-only by default. One app-owned committed exact-copy batch, never a supplied path."""
+    empty = {"ok": False, "dry_run": not confirm, "restored": [], "actions": [], "pending": 0}
+    def stop(why, **extra):
+        return dict(empty, reason=why, **extra)
+    if not isinstance(batch, str) or not DUP_BATCH_NAME.fullmatch(batch):
+        return stop("invalid_batch_id")
+    undo_dir = os.path.join(home, ".local", "share", "sys-optimizer", "dev-cache-undo")
+    trash = os.path.join(home, ".Trash")
+    path = os.path.join(undo_dir, batch)
+    if not _clean_dup_path(path, home) or not _clean_dup_path(os.path.join(trash,"item"), home):
+        return stop("batch_scope_unverified")
+    try:
+        folder = os.lstat(undo_dir)
+        if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid() or folder.st_mode & 0o022:
+            return stop("batch_directory_unverified")
+        try:
+            os.lstat(os.path.join(undo_dir, DUP_STAGE_PENDING))
+        except FileNotFoundError:
+            pass
+        else:
+            return stop("staging_journal_unsettled")
+        receipt_stat = os.lstat(path)
+        if not stat.S_ISREG(receipt_stat.st_mode) or receipt_stat.st_nlink != 1:
+            return stop("batch_receipt_aliased_or_unverified")
+        data = _read_dup_intent(path, home, trash)
+        if (data.get("stage_status") != "verified" or batch != "dup-undo-" + data["batch"] + ".json"):
+            return stop("batch_not_committed")
+        plans = {row["from"]: row for row in data["planned"]}
+        moved, expected = data.get("moved"), data.get("restore_expected")
+        if not isinstance(moved, list) or not isinstance(expected, dict) or len(expected) != len(moved):
+            return stop("batch_receipt_unverified")
+        seen = set()
+        for index, row in enumerate(moved):
+            known = plans.get(row["from"]) if isinstance(row, dict) and isinstance(row.get("from"),str) else None
+            if (not known or row["from"] in seen or expected.get(str(index)) != known.get("file_identity")
+                    or any(row.get(k) != v for k,v in known.items())
+                    or (row.get("postcheck") or {}).get("ok") is not True):
+                return stop("batch_receipt_unverified")
+            seen.add(row["from"])
+        for src, known in plans.items():
+            if (src not in seen and _path_identity(known["to"]) == tuple(known["file_identity"])):
+                return stop("batch_receipt_unverified")
+    except (OSError, TypeError, ValueError, KeyError):
+        return stop("batch_scope_or_receipt_unverified")
+
+    def inspect(row):
+        orig, staged = row["from"], row["to"]
+        expected_id = tuple(row["file_identity"])
+        if (not _clean_dup_path(orig, home) or not _clean_dup_path(staged, trash)
+                or _protected_parent_hit(orig, home)
+                or _dup_parent_identity(orig) != row["original_parent"]
+                or _dup_parent_identity(staged) != row["trash_parent"]):
+            return "parent_directory_changed"
+        if _path_identity(orig) == expected_id and not os.path.lexists(staged) and _sha256_file(orig) == row["sha256"]:
+            return "at_original"
+        if os.path.lexists(orig):
+            return "original_occupied"
+        if _path_identity(staged) != expected_id or _sha256_file(staged) != row["sha256"]:
+            return "staged_item_unverified"
+        return "eligible"
+
+    states = [inspect(row) for row in moved]
+    blocked = [{"index": i, "reason": st} for i,st in enumerate(states) if st not in ("eligible","at_original")]
+    ready = [i for i,st in enumerate(states) if st == "eligible"]
+    out = dict(empty, batch=batch, restored=[], blocked=blocked, eligible=len(ready), pending=len(blocked)+len(ready),
+               at_original=states.count("at_original"))
+    if blocked:
+        return dict(out, reason="batch_incomplete")
+    if not confirm:
+        return dict(out, ok=True, reason="batch_preview")
+    from sys_optimizer import hardening
+    if os.path.lexists(hardening.JOURNAL_FILE) or _duplicate_restore_blocked(cfg):
+        return dict(out, reason="recovery_or_safety_gate")
+    if data.get("selected_undo",{}).get("state") == "complete" and not ready:
+        # The receipt rename may be visible even when its final directory
+        # barrier failed. A confirmed retry must repair that barrier; the
+        # preceding preview branch deliberately performs no writes or fsync.
+        try:
+            _sync_dup_move_directories(moved,trash)
+            _fsync_folder(undo_dir)
+        except OSError as exc:
+            return dict(out, reason="batch_restore_unconfirmed", error=str(exc))
+        return dict(out, ok=True, reason="already_restored")
+    try:
+        # The known exact file identities are preserved through every status
+        # write, so interrupted user-approved undo is safely retryable.
+        data["selected_undo"] = {"state":"in_progress", "epoch":int(time.time())}
+        _write_cache_undo(path, data)
+        _fsync_folder(undo_dir)
+        for i in ready:
+            row = moved[i]
+            if _duplicate_restore_blocked(cfg) or inspect(row) != "eligible":
+                raise ValueError("restore_recheck_failed")
+            _bound_dup_rename(row["to"],row["from"],row["trash_parent"],row["original_parent"],trash,home)
+            if inspect(row) != "at_original":
+                raise ValueError("restore_unverified")
+            out["restored"].append({"from":row["from"],"to":row["to"]})
+        if any(inspect(row) != "at_original" for row in moved):
+            raise ValueError("restore_unverified")
+        _sync_dup_move_directories(moved,trash)
+        data["selected_undo"] = {"state":"complete", "epoch":int(time.time()),"confirmed_at_original":len(moved)}
+        _write_cache_undo(path,data)
+        _fsync_folder(undo_dir)
+    except (OSError,ValueError,TypeError) as exc:
+        return dict(out, reason="batch_restore_unconfirmed", error=str(exc))
+    return dict(out, ok=True, reason="restored", pending=0, actions=(
+        ["dup_restore:{}files".format(len(out["restored"]))] if out["restored"] else []))
+
+
 def restore_dup_manifest(manifest_path: str,
                          notify_fn: Optional[Callable] = None,
-                         dry_run: bool = False
+                         dry_run: bool = False, home: str = HOME, cfg=None
                          ) -> Dict[str, Any]:
-    """Restore staged items without replacement; retain transient failures for retry."""
+    """Legacy incident recovery; generated batch receipts always use strict scope."""
     manifest_path = os.path.abspath(manifest_path)
+    name = os.path.basename(manifest_path)
+    if DUP_BATCH_NAME.fullmatch(name):
+        if manifest_path != os.path.join(home,".local","share","sys-optimizer","dev-cache-undo",name):
+            return {"ok":False,"reason":"batch_scope_unverified","restored":[],"actions":[],"pending":0}
+        return restore_selected_dup_batch(name,home=home,confirm=not dry_run,cfg=cfg)
     empty = {"restored": [], "reconciled": [], "skipped": [], "actions": []}
     try:
         if not stat.S_ISREG(os.lstat(manifest_path).st_mode):
@@ -4646,7 +4816,8 @@ def restore_dup_manifest(manifest_path: str,
         return {"ok": False, "reason": "manifest_unreadable", **empty}
     if not isinstance(data, dict):
         return {"ok": False, "reason": "manifest_invalid", **empty}
-    exact_stage = data.get("format") == DUP_STAGE_FORMAT
+    if data.get("format") == DUP_STAGE_FORMAT:  # renamed receipts cannot opt into the legacy route
+        return {"ok": False, "reason": "batch_scope_unverified", **empty}
     history = data.get("restore_result")
     history = history if isinstance(history, dict) else {}
     prior_restored = history.get("restored", [])
@@ -4719,8 +4890,7 @@ def restore_dup_manifest(manifest_path: str,
             staged = os.lstat(src)
         except FileNotFoundError:
             if recorded is not None:
-                if (_path_identity(dst) == recorded and
-                        (not exact_stage or _sha256_file(dst) == entry.get("sha256"))):
+                if _path_identity(dst) == recorded:
                     reconciled.append({"from": dst, "to": src})
                 else:
                     queue_retry(idx, dst, "previous_move_unverified")
@@ -4740,34 +4910,20 @@ def restore_dup_manifest(manifest_path: str,
         if recorded is None or _path_identity(src) != recorded:
             queue_retry(idx, dst, "staged_identity_changed")
             continue
-        if exact_stage and _sha256_file(src) != entry.get("sha256"):
-            queue_retry(idx, dst, "staged_content_changed")
-            continue
         if os.path.lexists(dst):
-            if exact_stage:
-                queue_retry(idx, dst, "original_exists")
-            else:
-                skipped.append({"from": dst, "reason": "original_exists"})
+            skipped.append({"from": dst, "reason": "original_exists"})
             continue
         try:
-            if exact_stage and not os.path.isdir(os.path.dirname(dst)):
-                queue_retry(idx, dst, "original_parent_missing")
-                continue
-            if not exact_stage:
-                os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+            os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
             if _path_identity(src) != recorded:
                 queue_retry(idx, dst, "staged_identity_changed")
                 continue
             try:
                 _rename_dup_restore_exclusive(src, dst)
             except FileExistsError:
-                if exact_stage:
-                    queue_retry(idx, dst, "original_exists")
-                else:
-                    skipped.append({"from": dst, "reason": "original_exists"})
+                skipped.append({"from": dst, "reason": "original_exists"})
                 continue
-            if (_path_identity(dst) != recorded or os.path.lexists(src)
-                    or (exact_stage and _sha256_file(dst) != entry.get("sha256"))):
+            if _path_identity(dst) != recorded or os.path.lexists(src):
                 queue_retry(idx, dst, "previous_move_unverified")
                 continue
         except OSError as exc:

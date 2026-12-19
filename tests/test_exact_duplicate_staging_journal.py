@@ -21,10 +21,14 @@ class ExactDuplicateJournal(unittest.TestCase):
         f = self.fixture
         self.original = f.write("Downloads/dupe.png", similarity_fixtures.solid_rgb_png(90))
         self.keeper = f.write("Documents/keep.png", similarity_fixtures.solid_rgb_png(90))
-        self.undo = f.base/"undo"; self.trash = f.base/"Trash"; self.pending = self.undo/pp.DUP_STAGE_PENDING
+        self.undo = f.home/".local"/"share"/"sys-optimizer"/"dev-cache-undo"
+        self.undo.parent.mkdir(parents=True)
+        self.trash = f.home/".Trash"; self.pending = self.undo/pp.DUP_STAGE_PENDING
 
     def cycle(self):
-        return self.fixture.cycle({})
+        return pp.dup_clean_cycle(now=self.fixture.now,cfg={},home=str(self.fixture.home),
+            state_path=str(self.fixture.state),trash_dir=str(self.trash),undo_dir=str(self.undo),
+            dhash_fn=lambda _:0,dims_fn=lambda _:(32,32))
 
     def recover(self, dry=False):
         return pp.recover_pending_dup_stage(str(self.undo), str(self.fixture.home), str(self.trash), dry_run=dry)
@@ -58,7 +62,7 @@ class ExactDuplicateJournal(unittest.TestCase):
 
     def test_durable_intent_precedes_move_and_exact_completed_manifest_can_undo(self):
         rename = pp._rename_dup_restore_exclusive
-        def observed(src, dst):
+        def observed(src, dst, **kw):
             if src == str(self.original):
                 before = json.loads(self.pending.read_text())
                 self.assertEqual(before["stage_status"], "prepared")
@@ -66,13 +70,13 @@ class ExactDuplicateJournal(unittest.TestCase):
                 self.assertEqual(first["to"], dst); self.assertEqual(first["from"], src)
                 self.assertEqual(first["file_identity"], list(pp._path_identity(src)))
                 self.assertEqual(first["sha256"], pp._sha256_file(src))
-            return rename(src,dst)
+            return rename(src,dst,**kw)
         with mock.patch.object(pp, "_rename_dup_restore_exclusive", side_effect=observed):
             out = self.cycle()
         self.assertTrue(out["ok"]); self.assertFalse(self.pending.exists())
         self.assertEqual(self.recover()["reason"], "no_pending")
         manifest = Path(out["undo_manifest"])
-        self.assertTrue(pp.restore_dup_manifest(str(manifest))["ok"])
+        self.assertTrue(pp.restore_dup_manifest(str(manifest),home=str(self.fixture.home))["ok"])
         self.assertEqual(self.original.read_bytes(), self.keeper.read_bytes())
 
     def test_final_write_failure_preview_and_recovery_retry_without_overwriting(self):
@@ -94,10 +98,10 @@ class ExactDuplicateJournal(unittest.TestCase):
 
     def test_late_stage_conflict_is_not_overwritten(self):
         rename = pp._rename_dup_restore_exclusive
-        def race(src,dst):
+        def race(src,dst,**kw):
             if src == str(self.original):
                 Path(dst).write_text("independent late arrival")
-            return rename(src,dst)
+            return rename(src,dst,**kw)
         with mock.patch.object(pp, "_rename_dup_restore_exclusive", side_effect=race):
             out = self.cycle()
         self.assertTrue(out["ok"]); self.assertEqual(out["moved"], [])
@@ -145,11 +149,11 @@ class ExactDuplicateJournal(unittest.TestCase):
     def test_final_manifest_keeps_an_occupied_original_retryable(self):
         result = self.cycle(); self.assertTrue(result["journal_complete"])
         self.original.write_text("new independent contents")
-        r = pp.restore_dup_manifest(result["undo_manifest"])
+        r = pp.restore_dup_manifest(result["undo_manifest"],home=str(self.fixture.home))
         self.assertFalse(r["ok"]); self.assertGreater(r["pending"], 0)
         self.assertEqual(self.original.read_text(), "new independent contents")
         self.original.rename(self.fixture.base/"saved-external-original")
-        self.assertTrue(pp.restore_dup_manifest(result["undo_manifest"])["ok"])
+        self.assertTrue(pp.restore_dup_manifest(result["undo_manifest"],home=str(self.fixture.home))["ok"])
         self.assertEqual(self.original.read_bytes(), self.keeper.read_bytes())
 
     def test_final_publication_barrier_failure_keeps_discoverable_intent_and_reconciles(self):
@@ -168,7 +172,7 @@ class ExactDuplicateJournal(unittest.TestCase):
         self.assertTrue(recovered["ok"]); self.assertEqual(recovered["reason"], "stage_commit_reconciled")
         self.assertEqual(recovered["changed"], 0); self.assertFalse(self.pending.exists())
         self.assertTrue(final.is_file()); self.assertFalse(self.original.exists())
-        self.assertTrue(pp.restore_dup_manifest(str(final))["ok"])
+        self.assertTrue(pp.restore_dup_manifest(str(final),home=str(self.fixture.home))["ok"])
         self.assertEqual(self.original.read_bytes(), self.keeper.read_bytes())
 
     def test_unsynced_original_or_trash_parent_cannot_publish_and_recovery_must_sync(self):
@@ -210,12 +214,12 @@ class ExactDuplicateJournal(unittest.TestCase):
         synced = []
         def note(path):
             synced.append(Path(path)); return sync(path)
-        def check(src, dst):
+        def check(src, dst, **kw):
             if src == str(self.original):
                 self.assertIn(self.undo.parent, synced)  # new missing undo ancestor
                 self.assertIn(self.fixture.base, synced)  # contains the new Trash and first undo component
                 self.assertIn(self.trash, synced)  # contains private slot
-            return rename(src, dst)
+            return rename(src, dst, **kw)
         self.undo = self.fixture.base/"nested"/"second"/"journal"
         with mock.patch.object(pp,"_fsync_folder",side_effect=note),                 mock.patch.object(pp,"_rename_dup_restore_exclusive",side_effect=check):
             out = pp.dup_clean_cycle(now=self.fixture.now, cfg={}, home=str(self.fixture.home),
