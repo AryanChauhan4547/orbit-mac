@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -207,6 +208,56 @@ class ManifestShapeFixtureTests(unittest.TestCase):
             (root / "scripts/install.sh").write_text("changed executable")
             with self.assertRaisesRegex(gate.GateError, "payload file changed"):
                 gate.checked_manifest(root, "2.5.5", fixture_digest)
+
+
+class RoundIntegrityFixtureTests(unittest.TestCase):
+    def test_mutation_after_suite_fails_before_installer_and_no_pass(self):
+        # Unsigned, inert synthetic fixture: this checks stage ordering and the
+        # manifest inventory verifier, not production signature validation.
+        with tempfile.TemporaryDirectory() as td:
+            temp = Path(td)
+            source = temp / "fixture"
+            source.mkdir()
+            for relative in ("src", "bin", "config", "launchd", "scripts", "tests"):
+                (source / relative).mkdir()
+            (source / "src/fixture.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (source / "scripts/install.sh").write_text(
+                'EXPECTED_VERSION="2.5.5"\n', encoding="utf-8")
+            files = {path.relative_to(source).as_posix(): gate.sha(path)
+                     for path in (source / "src/fixture.py", source / "scripts/install.sh")}
+            gate.write_json(source / "orbit-manifest.json",
+                            dict(artifact="payload", version="2.5.5", files=files))
+            manifest_hash = gate.checked_manifest(source, "2.5.5")
+            archive = temp / "candidate.tar"
+            with tarfile.open(archive, "w:") as bundle:
+                for child in source.iterdir():
+                    bundle.add(child, arcname=child.name)
+            output = temp / "output"
+            output.mkdir()
+            calls = []
+
+            def inert_step(log, argv, root, env, timeout=180):
+                calls.append(argv)
+                if len(argv) > 3 and argv[1:3] == ["-c", gate.DISCOVER]:
+                    gate.write_json(Path(argv[3]), dict(
+                        tests=gate.MIN_TESTS, inventory_sha256="4" * 64,
+                        failures=0, errors=0, skips=0, expected_failures=0,
+                        unexpected_successes=0))
+                    # The supplied receipt is valid, but the checked payload
+                    # changes before the first installer smoke test.
+                    (root / "src/fixture.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+            with patch.object(gate, "step", side_effect=inert_step):
+                with self.assertRaisesRegex(gate.GateError, "payload file changed: src/fixture.py"):
+                    gate.run_round(archive, output, 1, "2.5.5", manifest_hash)
+            self.assertTrue(any(len(argv) > 3 and argv[1:3] == ["-c", gate.DISCOVER]
+                                for argv in calls))
+            self.assertNotIn(["bash", "scripts/install.sh", "--no-launchd"], calls)
+            self.assertFalse(any("scripts/uninstall.sh" in argv and "--purge" in argv
+                                 for argv in calls))
+            self.assertFalse(any(argv[0].endswith("/sysopt") for argv in calls))
+            self.assertNotIn("hosted checks passed",
+                             (output / "round-0001.log").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

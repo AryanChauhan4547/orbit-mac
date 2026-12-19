@@ -962,6 +962,13 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid rgba(255,255,255,0.06); vertical-align: top; }
   th { color: var(--muted); font-weight: 600; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; }
   th[data-sort] { cursor: pointer; }
+  .proc-sort-btn {
+    appearance: none; display: block; width: 100%; margin: 0;
+    padding: 0; border: 0; background: none;
+    color: inherit; font: inherit; text-align: inherit; text-transform: inherit;
+    letter-spacing: inherit; cursor: inherit;
+  }
+  .proc-sort-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   tr:hover td { background: rgba(255,255,255,0.02); }
   .search-box, select.search-box {
     width: 220px; max-width: 100%; padding: 5.5px 9px; border-radius: 8px;
@@ -1011,27 +1018,27 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       <input class="nav-search" id="nav-filter" placeholder="Search sections...">
       <nav class="nav-list" id="tabs">
         <div class="nav-grp">Overview</div>
-        <button class="tab active" data-tab="overview"><span>Home Overview</span><span class="badge" id="bdg-overview">—</span></button>
-        <button class="tab" data-tab="resources"><span>CPU &amp; Memory</span><span class="badge" id="bdg-resources">—</span></button>
-        <button class="tab" data-tab="processes"><span>Running Apps</span><span class="badge" id="bdg-processes">—</span></button>
-        <button class="tab" data-tab="storage"><span>Storage &amp; Clean</span><span class="badge" id="bdg-storage">—</span></button>
-        <button class="tab" data-tab="battery_thermal"><span>Battery &amp; Heat</span><span class="badge" id="bdg-battery">—</span></button>
+        <button class="tab active" data-tab="overview" aria-controls="panel-overview" aria-pressed="true"><span>Home Overview</span><span class="badge" id="bdg-overview">—</span></button>
+        <button class="tab" data-tab="resources" aria-controls="panel-resources" aria-pressed="false"><span>CPU &amp; Memory</span><span class="badge" id="bdg-resources">—</span></button>
+        <button class="tab" data-tab="processes" aria-controls="panel-processes" aria-pressed="false"><span>Running Apps</span><span class="badge" id="bdg-processes">—</span></button>
+        <button class="tab" data-tab="storage" aria-controls="panel-storage" aria-pressed="false"><span>Storage &amp; Clean</span><span class="badge" id="bdg-storage">—</span></button>
+        <button class="tab" data-tab="battery_thermal" aria-controls="panel-battery_thermal" aria-pressed="false"><span>Battery &amp; Heat</span><span class="badge" id="bdg-battery">—</span></button>
         <div class="nav-grp">Hardware &amp; Network</div>
-        <button class="tab" data-tab="display_peripherals"><span>Display &amp; USB</span><span class="badge" id="bdg-display">—</span></button>
-        <button class="tab" data-tab="sleep_wake"><span>Sleep &amp; Boot</span><span class="badge" id="bdg-sleep">—</span></button>
-        <button class="tab" data-tab="network"><span>Network &amp; Wi-Fi</span><span class="badge" id="bdg-network">—</span></button>
+        <button class="tab" data-tab="display_peripherals" aria-controls="panel-display_peripherals" aria-pressed="false"><span>Display &amp; USB</span><span class="badge" id="bdg-display">—</span></button>
+        <button class="tab" data-tab="sleep_wake" aria-controls="panel-sleep_wake" aria-pressed="false"><span>Sleep &amp; Boot</span><span class="badge" id="bdg-sleep">—</span></button>
+        <button class="tab" data-tab="network" aria-controls="panel-network" aria-pressed="false"><span>Network &amp; Wi-Fi</span><span class="badge" id="bdg-network">—</span></button>
         <div class="nav-grp">Security &amp; Apps</div>
-        <button class="tab" data-tab="security"><span>Security</span><span class="badge" id="bdg-security">—</span></button>
-        <button class="tab" data-tab="privacy"><span>Privacy</span><span class="badge" id="bdg-privacy">—</span></button>
-        <button class="tab" data-tab="applications"><span>Installed Apps</span><span class="badge" id="bdg-apps">—</span></button>
-        <button class="tab" data-tab="developer"><span>Dev, Docker &amp; DB</span><span class="badge" id="bdg-dev">—</span></button>
-        <button class="tab" data-tab="backups"><span>Backups</span><span class="badge" id="bdg-backups">—</span></button>
+        <button class="tab" data-tab="security" aria-controls="panel-security" aria-pressed="false"><span>Security</span><span class="badge" id="bdg-security">—</span></button>
+        <button class="tab" data-tab="privacy" aria-controls="panel-privacy" aria-pressed="false"><span>Privacy</span><span class="badge" id="bdg-privacy">—</span></button>
+        <button class="tab" data-tab="applications" aria-controls="panel-applications" aria-pressed="false"><span>Installed Apps</span><span class="badge" id="bdg-apps">—</span></button>
+        <button class="tab" data-tab="developer" aria-controls="panel-developer" aria-pressed="false"><span>Dev, Docker &amp; DB</span><span class="badge" id="bdg-dev">—</span></button>
+        <button class="tab" data-tab="backups" aria-controls="panel-backups" aria-pressed="false"><span>Backups</span><span class="badge" id="bdg-backups">—</span></button>
         <div class="nav-grp">Intelligence</div>
-        <button class="tab" data-tab="incidents"><span>Crash Reports</span><span class="badge" id="bdg-incidents">—</span></button>
-        <button class="tab" data-tab="timeline"><span>Activity Log</span><span class="badge" id="bdg-timeline">—</span></button>
-        <button class="tab" data-tab="forecast_twin"><span>Forecast &amp; Sim</span><span class="badge" id="bdg-forecast">—</span></button>
-        <button class="tab" data-tab="governor_autopilot"><span>Auto-Optimize</span><span class="badge" id="bdg-gov">—</span></button>
-        <button class="tab" data-tab="alerts_approvals_plugins_copilot"><span>Alerts &amp; Copilot</span><span class="badge" id="bdg-ops">—</span></button>
+        <button class="tab" data-tab="incidents" aria-controls="panel-incidents" aria-pressed="false"><span>Crash Reports</span><span class="badge" id="bdg-incidents">—</span></button>
+        <button class="tab" data-tab="timeline" aria-controls="panel-timeline" aria-pressed="false"><span>Activity Log</span><span class="badge" id="bdg-timeline">—</span></button>
+        <button class="tab" data-tab="forecast_twin" aria-controls="panel-forecast_twin" aria-pressed="false"><span>Forecast &amp; Sim</span><span class="badge" id="bdg-forecast">—</span></button>
+        <button class="tab" data-tab="governor_autopilot" aria-controls="panel-governor_autopilot" aria-pressed="false"><span>Auto-Optimize</span><span class="badge" id="bdg-gov">—</span></button>
+        <button class="tab" data-tab="alerts_approvals_plugins_copilot" aria-controls="panel-alerts_approvals_plugins_copilot" aria-pressed="false"><span>Alerts &amp; Copilot</span><span class="badge" id="bdg-ops">—</span></button>
       </nav>
     </aside>
 
@@ -1116,14 +1123,14 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
               <table>
                 <thead>
                   <tr>
-                    <th data-sort="name">Name</th>
-                    <th data-sort="category">Category</th>
-                    <th data-sort="procs">Procs</th>
-                    <th data-sort="phys_footprint_mb">Footprint (MiB)</th>
-                    <th data-sort="rss_mb">RSS (MiB)</th>
-                    <th data-sort="logical_writes_mb">Writes (MiB)</th>
-                    <th data-sort="billed_energy">Energy</th>
-                    <th data-sort="cpu_pct">CPU %</th>
+                    <th scope="col" data-sort="name"><button class="proc-sort-btn" type="button">Name</button></th>
+                    <th scope="col" data-sort="category"><button class="proc-sort-btn" type="button">Category</button></th>
+                    <th scope="col" data-sort="procs"><button class="proc-sort-btn" type="button">Procs</button></th>
+                    <th scope="col" data-sort="phys_footprint_mb" aria-sort="descending"><button class="proc-sort-btn" type="button">Footprint (MiB)</button></th>
+                    <th scope="col" data-sort="rss_mb"><button class="proc-sort-btn" type="button">RSS (MiB)</button></th>
+                    <th scope="col" data-sort="logical_writes_mb"><button class="proc-sort-btn" type="button">Writes (MiB)</button></th>
+                    <th scope="col" data-sort="billed_energy"><button class="proc-sort-btn" type="button">Energy</button></th>
+                    <th scope="col" data-sort="cpu_pct"><button class="proc-sort-btn" type="button">CPU %</button></th>
                   </tr>
                 </thead>
                 <tbody id="all-procs-body"></tbody>
@@ -2395,7 +2402,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
     document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
     btn.classList.add("active");
-    document.querySelectorAll(".tab").forEach(x => x.setAttribute("aria-selected", x === btn ? "true" : "false"));
+    document.querySelectorAll(".tab").forEach(x => x.setAttribute("aria-pressed", x === btn ? "true" : "false"));
     const panel = document.getElementById("panel-" + btn.dataset.tab);
     if (panel) panel.classList.add("active");
   });
@@ -2429,11 +2436,17 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   document.getElementById("copilot-ask-btn").addEventListener("click", () => askCopilot());
   document.getElementById("copilot-input").addEventListener("keydown", (ev) => { if (ev.key === "Enter") askCopilot(); });
 
-  document.querySelectorAll("#panel-processes th[data-sort]").forEach(th => {
+  const procSortHeaders = document.querySelectorAll("#panel-processes th[data-sort]");
+  procSortHeaders.forEach(th => {
+    // Native button activation bubbles here; clicks on header padding still work.
     th.addEventListener("click", () => {
       const k = th.dataset.sort;
       procSort.dir = procSort.key === k ? -procSort.dir : -1;
       procSort.key = k;
+      procSortHeaders.forEach(header => {
+        if (header === th) header.setAttribute("aria-sort", procSort.dir === 1 ? "ascending" : "descending");
+        else header.removeAttribute("aria-sort");
+      });
       renderProcTable();
     });
   });
