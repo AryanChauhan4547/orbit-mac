@@ -104,6 +104,74 @@ class DuplicateRestoreRetryTests(unittest.TestCase):
         self.assertEqual(Path(one["from"]).read_text(encoding="utf-8"), "staged: one.txt")
         self.assertFalse(Path(one["to"]).exists())
 
+        # A later retry must reconcile the observed rename, not relabel it as
+        # original_exists or report another filesystem action.
+        with mock.patch.object(pp, "_rename_dup_restore_exclusive") as move:
+            retried = pp.restore_dup_manifest(str(self.manifest))
+        move.assert_not_called()
+        self.assertTrue(retried["ok"], retried)
+        self.assertEqual(retried["actions"], [])
+        self.assertEqual(retried["reconciled"], [one])
+        evidence = self.read_manifest()["restore_result"]
+        self.assertEqual(evidence["restored"], [one])
+        self.assertEqual(evidence["skipped"], [])
+
+    def test_unrelated_destination_after_commit_failure_remains_unresolved(self):
+        one = self.entry("replaced.txt")
+        self.set_entries(one)
+        write = pp._write_cache_undo
+
+        def fail_commit(path, value):
+            if value.get("restored_epoch"):
+                raise OSError("synthetic commit failure")
+            return write(path, value)
+
+        with mock.patch.object(pp, "_write_cache_undo", side_effect=fail_commit):
+            self.assertFalse(pp.restore_dup_manifest(str(self.manifest))["ok"])
+        replacement = self.root / "replacement.txt"
+        replacement.write_text("unrelated new file", encoding="utf-8")
+        replacement.replace(one["from"])
+        result = pp.restore_dup_manifest(str(self.manifest))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["skipped"][0]["reason"], "previous_move_unverified")
+        self.assertEqual(result["actions"], [])
+        self.assertEqual(self.read_manifest()["restore_pending"], [0])
+        self.assertNotIn("restored_epoch", self.read_manifest())
+        self.assertEqual(Path(one["from"]).read_text(), "unrelated new file")
+
+    def test_pending_entry_cannot_adopt_replacement_staged_file(self):
+        one = self.entry("try-again.txt")
+        self.set_entries(one)
+        with mock.patch.object(pp, "_rename_dup_restore_exclusive", side_effect=OSError("busy")):
+            self.assertFalse(pp.restore_dup_manifest(str(self.manifest))["ok"])
+        replacement = self.root / "replacement.txt"
+        replacement.write_text("not the staged file", encoding="utf-8")
+        replacement.replace(one["to"])
+        result = pp.restore_dup_manifest(str(self.manifest))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["skipped"][0]["reason"], "staged_identity_changed")
+        self.assertEqual(self.read_manifest()["restore_pending"], [0])
+        self.assertFalse(Path(one["from"]).exists())
+
+    def test_postcheck_does_not_overwrite_destination_that_appears_during_rollback(self):
+        one = self.entry("arrives-late.txt")
+        old_move = pp.shutil.move
+        exclusive = pp._rename_dup_restore_exclusive
+
+        def racing(move):
+            def apply(src, dst):
+                Path(dst).write_text("the original has been recreated", encoding="utf-8")
+                return move(src, dst)
+            return apply
+
+        with mock.patch.object(pp.shutil, "move", side_effect=racing(old_move)), \
+                mock.patch.object(pp, "_rename_dup_restore_exclusive", side_effect=racing(exclusive)):
+            result = pp.crosscheck_postcheck(one["to"], one["from"], keep_path=str(self.root / "missing"))
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["restored"])
+        self.assertEqual(Path(one["from"]).read_text(), "the original has been recreated")
+        self.assertTrue(Path(one["to"]).is_file())
+
     def test_existing_broken_symlink_is_never_replaced(self):
         one = self.entry("keep-link.txt")
         self.set_entries(one)

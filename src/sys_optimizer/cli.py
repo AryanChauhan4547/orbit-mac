@@ -1944,6 +1944,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"(no logs yet at {os.path.join(SHARE_DIR, 'sys-optimizer.log')})")
         return 0
 
+    # Duplicate undo preview must not take a lock, create a DB or mutate a journal.
+    if mode == "dup_undo" and opts["dry_run"]:
+        from sys_optimizer.perf_plus import dup_restore_cycle
+        out = dup_restore_cycle(dry_run=True)
+        print(json.dumps(out, indent=2))
+        return 0 if out["ok"] else 1
+
     cfg = load_config()
     read_only = is_read_only_invocation(opts)
 
@@ -2259,7 +2266,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(gui_res["message"])
                 return 0
 
-            if mode in ("culprit", "dev_cache", "watchdog", "perf_audit", "dup_undo"):
+            if mode in ("culprit", "dev_cache", "watchdog", "perf_audit"):
                 from sys_optimizer import perf_plus as _pp
 
                 if mode == "culprit":
@@ -2271,8 +2278,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 "log_field": _pp.format_culprit(_procs)}
                 elif mode == "dev_cache":
                     _payload = _pp.scan_dev_caches()
-                elif mode == "dup_undo":
-                    _payload = _pp.dup_restore_cycle()
                 elif mode == "watchdog":
                     _payload = _pp.watchdog_check(
                         notify_fn=_deduped_notify_fn("watchdog", "high"),
@@ -2476,12 +2481,23 @@ def main(argv: Optional[List[str]] = None) -> int:
             fcntl.flock(py_lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(py_lfd)
+            if mode == "dup_undo":
+                print(json.dumps({"ok": False, "ran": False, "reason": "lock_busy", "actions": []}))
+                return 1
             if opts["manual_mode"] or sys.stdout.isatty():
                 print("sys-auto-optimize: another run is already in progress (lock busy); exiting cleanly.")
             return 0
 
     conn = None
     try:
+        # Only restore the requested incident entries under the normal single-writer
+        # lock. Never fall through to unrelated recovery, scans or optimization.
+        if mode == "dup_undo":
+            from sys_optimizer.perf_plus import dup_restore_cycle
+            out = dup_restore_cycle()
+            print(json.dumps(out, indent=2))
+            return 0 if out["ok"] else 1
+
         conn = open_writer_db()
 
         # Transaction-journal recovery first, before any removal /
