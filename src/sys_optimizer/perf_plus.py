@@ -1007,8 +1007,68 @@ def _save_state(path, state):
         pass
 
 
-def build_weekly_summary(log_lines: Sequence[str],
-                         pending_approvals: int = 0) -> Dict[str, Any]:
+WEEKLY_SAMPLE_INTERVAL = 300  # normal LaunchAgent cadence, not an uptime guarantee
+WEEKLY_MAX_INPUT_LINES = 2200  # keep the existing bounded reader and retention
+
+
+def _weekly_observed_cycles(log_lines: Sequence[str], now: float) -> Tuple[List[str], Dict[str, Any]]:
+    end = int(now)
+    start = end - WEEKLY_SUMMARY_SEC
+    expected = WEEKLY_SUMMARY_SEC // WEEKLY_SAMPLE_INTERVAL
+    by_time: Dict[int, str] = {}
+    conflicts = set()
+    duplicate = undated = outside = 0
+    # Only local, dated cycle lines with an actual actions field qualify.
+    # Legacy rows lack release identity, so they can never prove optimization
+    # or distinguish measurements of historical builds from this candidate.
+    source = log_lines or []
+    date_fmt = "%Y-%m-%d %H:%M:%S"
+    header = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \| free=[^|]*\|")
+    for line in source[-WEEKLY_MAX_INPUT_LINES:]:
+        m = header.match(line) if isinstance(line, str) else None
+        if not m or not re.search(r"\|\s*actions=[^|]+", line):
+            undated += 1
+            continue
+        stamp = m[1]
+        try:
+            epoch = int(time.mktime(time.strptime(stamp, date_fmt)))
+            if time.strftime(date_fmt, time.localtime(epoch)) != stamp:
+                raise ValueError("invalid local time")
+        except (ValueError, OverflowError, OSError):
+            undated += 1
+            continue
+        if not start < epoch <= end:
+            outside += 1
+            continue
+        if epoch in by_time:
+            if by_time[epoch] == line:
+                duplicate += 1
+            else:
+                # Different evidence with the same local second (including a
+                # DST clock fold) cannot safely be counted as separate cycles.
+                conflicts.add(epoch)
+        else:
+            by_time[epoch] = line
+    epochs = sorted(t for t in by_time if t not in conflicts)
+    observed = len({(end - t) // WEEKLY_SAMPLE_INTERVAL for t in epochs})
+    coverage = {
+        "status": "complete" if observed == expected else "partial" if observed else "unavailable",
+        "source": "bounded_local_legacy_cycle_log", "release_attributed": False, "proves_optimization": False,
+        "window_start_exclusive_epoch": start, "window_end_inclusive_epoch": end,
+        "interval_seconds": WEEKLY_SAMPLE_INTERVAL, "observed_intervals": observed,
+        "expected_intervals": expected, "observed_cycles": len(epochs),
+        "first_observed_epoch": epochs[0] if epochs else None, "last_observed_epoch": epochs[-1] if epochs else None,
+        "observed_span_seconds": epochs[-1] - epochs[0] if epochs else None,
+        "duplicate_lines": duplicate, "conflicting_seconds": len(conflicts),
+        "undated_or_noncycle_lines": undated, "outside_window_lines": outside,
+        "older_input_lines_not_examined": max(0, len(source) - WEEKLY_MAX_INPUT_LINES),
+    }
+    return [by_time[t] for t in epochs], coverage
+
+
+def build_weekly_summary(log_lines: Sequence[str], pending_approvals: int = 0,
+                         now: Optional[float] = None) -> Dict[str, Any]:
+    log_lines, coverage = _weekly_observed_cycles(log_lines, time.time() if now is None else now)
     # A live volume's free-space delta alone cannot establish causation.
     # The old auto_clean/dup_clean values mixed estimates with Trash moves.
     duplicate_counts = {k: {m: 0 for m in ("planned_files", "planned_bytes", "staged_files", "staged_bytes")}
@@ -1079,7 +1139,7 @@ def build_weekly_summary(log_lines: Sequence[str],
             batts.append(int(m.group(1)))
     top = sorted(culprits.items(), key=lambda kv: kv[1], reverse=True)[:3]
     return {
-        "log_entries": len(log_lines or []),
+        "log_entries": len(log_lines), "coverage": coverage,
         # Kept for older readers; the legacy log cannot prove attributed
         # physical capacity gained (logical removals and reversible moves differ).
         "space_freed_mb": None,
@@ -1130,7 +1190,7 @@ def weekly_summary_cycle(now: float, log_lines: Sequence[str],
     last = float(state.get("last_weekly_summary_epoch") or 0)
     if last and now - last < WEEKLY_SUMMARY_SEC:
         return {"ran": False, "reason": "not_due", "actions": []}
-    summary = build_weekly_summary(log_lines, pending_approvals)
+    summary = build_weekly_summary(log_lines, pending_approvals, now=now)
     summary_dir = summary_dir or os.path.join(
         SHARE_DIR, "sys-optimizer", "weekly-summaries")
     path = None
@@ -1138,20 +1198,25 @@ def weekly_summary_cycle(now: float, log_lines: Sequence[str],
         os.makedirs(summary_dir, exist_ok=True)
         path = os.path.join(summary_dir, "weekly-{}.json".format(
             time.strftime("%Y%m%d", time.localtime(now))))
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(summary, fh, indent=2)
+        from sys_optimizer.core import atomic_write_text
+        atomic_write_text(path, json.dumps(summary, indent=2), mode=0o600)
     except OSError:
         path = None
+    if path is None:
+        return {"ran": True, "saved": False, "reason": "summary_write_failed", "summary": summary,
+                "path": None, "actions": ["weekly_summary_write_failed"]}
     if notify_fn:
-        notify_fn("Orbit weekly summary",
-                  "Recorded cleanup: {} bytes removed or truncated; top culprit {}, pending approvals {}.".format(
-                      summary["storage"]["recorded_cleanup_bytes"],
-                      (summary["top_culprits"][0]["name"]
-                       if summary["top_culprits"] else "none"),
-                      summary["pending_approvals"]))
+        cov = summary["coverage"]
+        titles = {"complete": "Orbit: seven-day activity log", "partial": "Orbit: partial seven-day report",
+                  "unavailable": "Orbit: seven-day log unavailable"}
+        count = summary["storage"]["recorded_cleanup_bytes"]
+        storage_note = ("Recorded cleanup: {} bytes removed or truncated.".format(count) if count
+                        else "No confirmed file-removal total in these rows.")
+        notify_fn(titles[cov["status"]], "{}/{} five-minute intervals; {} Pending approvals: {}.".format(
+            cov["observed_intervals"], cov["expected_intervals"], storage_note, summary["pending_approvals"]))
     state["last_weekly_summary_epoch"] = int(now)
     _save_state(state_path, state)
-    return {"ran": True, "summary": summary, "path": path,
+    return {"ran": True, "saved": True, "summary": summary, "path": path,
             "actions": ["weekly_summary"]}
 
 

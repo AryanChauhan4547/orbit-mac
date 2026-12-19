@@ -17,6 +17,9 @@ except ImportError:  # VM layout: perf_plus.py sits beside this test
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import perf_plus as pp
 
+# Explicit replay clock: these historical fixture records must not depend on wall time.
+WEEK_END = time.mktime(time.strptime("2026-12-18 23:55:00", "%Y-%m-%d %H:%M:%S"))
+
 PROCS = {"top_coalitions": [
     {"name": "Safari.app", "phys_footprint_mb": 1234.4, "cpu_pct": 12.3,
      "procs": 9, "category": "browser"},
@@ -306,7 +309,7 @@ class AutonomyTests(unittest.TestCase):
             "2026-12-18 12:00:00 | free=40% | batt=65%(batt) | "
             "actions=auto_clean:1.0GB | culprit=Safari:1100MB,cpu=9%",
         ]
-        s = pp.build_weekly_summary(lines, pending_approvals=2)
+        s = pp.build_weekly_summary(lines, pending_approvals=2, now=WEEK_END)
         self.assertIsNone(s["space_freed_mb"])
         self.assertEqual(s["storage"]["legacy_unverified_events"], 2)
         self.assertEqual(s["top_culprits"][0]["name"], "Safari")
@@ -314,7 +317,7 @@ class AutonomyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             notes = []
             r = pp.weekly_summary_cycle(
-                time.time(), lines,
+                WEEK_END, lines,
                 state_path=os.path.join(tmp, "st.json"),
                 summary_dir=tmp, notify_fn=lambda t, b: notes.append(b),
                 pending_approvals=2)
@@ -322,7 +325,7 @@ class AutonomyTests(unittest.TestCase):
             self.assertTrue(os.path.exists(r["path"]))
             self.assertEqual(len(notes), 1)
             r2 = pp.weekly_summary_cycle(
-                time.time(), lines,
+                WEEK_END, lines,
                 state_path=os.path.join(tmp, "st.json"), summary_dir=tmp)
             self.assertFalse(r2["ran"])
 
@@ -709,7 +712,7 @@ class DuplicateCleanerTests(unittest.TestCase):
             "actions=dup_clean:3files:512MB,dup_img_clean:2:256MB,"
             "auto_clean:1.0GB",
         ]
-        s = pp.build_weekly_summary(lines)
+        s = pp.build_weekly_summary(lines, now=WEEK_END)
         self.assertEqual(s["ram_guard"]["alerts"], 1)
         self.assertEqual(s["ram_guard"]["quit_mb_total"], 1800)
         self.assertEqual(s["duplicates"]["exact_files"], 0)
@@ -924,7 +927,7 @@ class SecurityGuardTests(unittest.TestCase):
         s = pp.build_weekly_summary([
             "2026-12-18 19:40:00 | free=40% | actions=sec_alert:launch_agent:com.x",
             "2026-12-18 19:45:00 | free=39% | actions=sec_quarantine:evil:curl_pipe_shell",
-        ])
+        ], now=WEEK_END)
         self.assertEqual(s["security"]["alerts"], 1)
         self.assertEqual(s["security"]["quarantine_count"], 1)
 

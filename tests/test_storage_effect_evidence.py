@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -30,13 +31,13 @@ class StorageEvidenceTests(unittest.TestCase):
 
     def test_plans_staging_legacy_and_observed_volume_delta_are_separate(self):
         lines = [
-            "2026-12-18 10:00:00 | actions=auto_clean:2GB,dup_clean:3files:8MB,dup_img_clean:2:4MB",
-            "2026-12-18 10:05:00 | actions=dup_plan:exact:3files:900bytes,dup_plan:image:1files:500bytes",
-            "2026-12-18 10:10:00 | actions=dup_staged:exact:1files:100bytes,auto_clean_staged:18bytes",
-            "2026-12-18 10:15:00 | actions=hk_removed:200bytes,hk_volume_delta:-40bytes",
-            "2026-12-18 10:20:00 | actions=noop | culprit=hk_removed:999999bytes",
+            "2026-12-18 10:00:00 | free=35% | actions=auto_clean:2GB,dup_clean:3files:8MB,dup_img_clean:2:4MB",
+            "2026-12-18 10:05:00 | free=35% | actions=dup_plan:exact:3files:900bytes,dup_plan:image:1files:500bytes",
+            "2026-12-18 10:10:00 | free=35% | actions=dup_staged:exact:1files:100bytes,auto_clean_staged:18bytes",
+            "2026-12-18 10:15:00 | free=35% | actions=hk_removed:200bytes,hk_volume_delta:-40bytes",
+            "2026-12-18 10:20:00 | free=35% | actions=noop | culprit=hk_removed:999999bytes",
         ]
-        out = pp.build_weekly_summary(lines)
+        out = pp.build_weekly_summary(lines, now=time.mktime(time.strptime("2026-12-18 11:00:00", "%Y-%m-%d %H:%M:%S")))
         self.assertIsNone(out["space_freed_mb"])
         self.assertEqual(out["storage"]["legacy_unverified_events"], 3)
         self.assertEqual(out["storage"]["recorded_cleanup_bytes"], 200)
