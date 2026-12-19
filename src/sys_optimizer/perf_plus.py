@@ -13,6 +13,8 @@ import json
 import os
 import re
 import shutil
+import stat
+import tempfile
 import subprocess
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -29,6 +31,7 @@ SWAP_GROWTH_TRIGGER_BYTES = 64 * 1024 * 1024
 DEV_CACHE_MIN_AGE_DAYS = 30
 DEV_CACHE_MAX_TOTAL_BYTES = 20 * 1024 ** 3
 DEV_CACHE_MAX_ITEMS = 200
+DEV_CACHE_APPLY_BUDGET_SEC = 20.0
 WATCHDOG_THRESHOLD_SEC = 900
 LOG_ROTATE_MAX_BYTES = 5 * 1024 * 1024
 LOG_ROTATE_KEEP = 4
@@ -184,13 +187,11 @@ def dir_size_bytes(path: str, budget_deadline: Optional[float] = None) -> int:
 
 def git_is_dirty(repo_dir: str, runner: Optional[Callable] = None) -> bool:
     """True if dirty OR unknown (unknown = hands off)."""
-    if not os.path.isdir(os.path.join(repo_dir, ".git")):
-        return False
     run = runner or (lambda argv: subprocess.run(
         argv, capture_output=True, text=True, timeout=5))
     try:
         res = run(["git", "-C", repo_dir, "status", "--porcelain"])
-        return bool((res.stdout or "").strip())
+        return getattr(res, "returncode", None) != 0 or bool((res.stdout or "").strip())
     except Exception:
         return True
 
@@ -256,6 +257,8 @@ def scan_dev_caches(now: Optional[float] = None, home: str = HOME,
         except OSError:
             continue
         for child in children:
+            if category == "old_logs_tmp" and child not in ("CrashReporter", "DiagnosticReports"):
+                continue
             consider(os.path.join(root, child), category,
                      "aged dev cache under allowlisted root")
 
@@ -306,53 +309,208 @@ def _trash_move(path: str, trash_dir: str) -> str:
     return dest
 
 
+def _cache_apply_reason(path: str, category: str, home: str,
+                        now: float) -> Optional[str]:
+    """Re-evaluate the actual path, never trust manifest classifications."""
+    if not os.path.isabs(path):
+        return "cache_path_not_absolute"
+    absolute = os.path.abspath(path)
+    home = os.path.abspath(home)
+    relative = os.path.relpath(absolute, home)
+    parts = relative.split(os.sep)
+    if absolute != path or relative in (".", "..") or parts[0] == "..":
+        return "cache_path_outside_home"
+    if os.path.realpath(absolute) != os.path.join(os.path.realpath(home), relative):
+        return "cache_symlink_component"
+    if any(part == ".git" or part.lower().endswith((".app", ".photoslibrary"))
+           for part in parts):
+        return "cache_protected_path"
+    if category == "node_modules":
+        if parts[-1] != "node_modules" or not any(
+                absolute.startswith(root + os.sep)
+                and os.path.dirname(absolute) != root
+                for root in default_project_roots(home)):
+            return "cache_project_outside_allowlist"
+        if git_is_dirty(os.path.dirname(absolute)):
+            return "git_dirty_or_unknown"
+    elif not any(category == kind and os.path.dirname(absolute) == root
+                 for kind, root in default_cache_roots(home)):
+        return "cache_outside_allowlist"
+    if category == "old_logs_tmp" and parts[-1] not in ("CrashReporter", "DiagnosticReports"):
+        return "cache_protected_log_directory"
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return "cache_stat_unavailable"
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return "cache_not_owned_directory"
+    if classify_tier(path, category, (now - st.st_mtime) / 86400.0) != "A":
+        return "cache_protected_or_recent"
+    return None
+
+
+def _cache_tree_evidence(path: str, now: float) -> Dict[str, Any]:
+    """Bounded metadata verification; permissions errors are not evidence."""
+    limit = time.monotonic() + 2.0
+    count, allocated = 0, 0
+    def walk_error(err):
+        raise err
+    try:
+        for root, dirs, files in os.walk(path, followlinks=False, onerror=walk_error):
+            for name in dirs + files:
+                count += 1
+                if count > 50000 or time.monotonic() > limit:
+                    return {"reason": "cache_tree_budget_exceeded"}
+                if name == ".git" or name.lower().endswith((".app", ".photoslibrary")):
+                    return {"reason": "cache_tree_protected_entry"}
+                st = os.lstat(os.path.join(root, name))
+                if name.endswith((".sock", ".lock", ".pid")) or stat.S_ISSOCK(st.st_mode):
+                    return {"reason": "cache_tree_active_marker"}
+                if now - st.st_mtime < CROSSCHECK_RECENT_SEC:
+                    return {"reason": "cache_tree_recent_entry"}
+                if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+                    return {"reason": "cache_tree_special_entry"}
+                if st.st_uid != os.getuid():
+                    return {"reason": "cache_tree_not_owned"}
+                if stat.S_ISREG(st.st_mode):
+                    allocated += st.st_blocks * 512
+    except OSError:
+        return {"reason": "cache_tree_unreadable"}
+    return {"reason": None, "allocated_bytes": allocated}
+
+
+def _cache_directory_open(path: str) -> Optional[bool]:
+    """A failed or partial recursive open-file probe is not a pass."""
+    try:
+        res = subprocess.run(["/usr/sbin/lsof", "-nP", "+D", path],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.stderr.strip():
+        return None
+    rows = [ln for ln in res.stdout.splitlines() if ln.strip()]
+    if res.returncode == 0 and len(rows) > 1:
+        return True
+    return False if res.returncode == 1 and not rows else None
+
+
+def _write_cache_undo(path: str, value: Dict[str, Any]) -> None:
+    # Record the planned move before touching the candidate.
+    folder = os.path.dirname(path)
+    fd, temporary = tempfile.mkstemp(prefix=".orbit-undo-", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(value, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+
+
 def apply_dev_cache_manifest(manifest, confirm: bool = False,
                              trash_dir: Optional[str] = None,
                              undo_dir: str = UNDO_DIR,
-                             now: Optional[float] = None) -> Dict[str, Any]:
-    """Move manifest items to Trash with an undo manifest. Never unlink."""
+                             now: Optional[float] = None,
+                             home: Optional[str] = None,
+                             cfg: Optional[Dict] = None,
+                             max_total_bytes: int = DEV_CACHE_MAX_TOTAL_BYTES
+                             ) -> Dict[str, Any]:
+    """Revalidate and move allowed caches to Trash; no deletion or space claim."""
     if not confirm:
-        return {"ok": False, "applied": False,
-                "error": "confirm_required",
+        return {"ok": False, "applied": False, "error": "confirm_required",
                 "note": "Refusing: apply needs explicit --confirm."}
     now = time.time() if now is None else now
-    trash_dir = trash_dir or os.path.join(HOME, ".Trash")
-    moved, errors, freed, skips = [], [], 0, []
-    for it in manifest.get("items") or []:
+    home = HOME if home is None else home
+    trash_dir = trash_dir or os.path.join(home, ".Trash")
+    undo_path = None
+    moved, errors, skips, journal = [], [], [], []
+    staged = 0
+    deadline = time.monotonic() + DEV_CACHE_APPLY_BUDGET_SEC
+
+    def save():
+        nonlocal undo_path
+        if undo_path is None:
+            os.makedirs(undo_dir, exist_ok=True)
+            fd, undo_path = tempfile.mkstemp(prefix="undo-", suffix=".json", dir=undo_dir)
+            os.close(fd)
+        _write_cache_undo(undo_path, {"epoch": int(now), "moved": moved,
+                                    "journal": journal, "crosscheck_skips": skips,
+                                    "restore": "Review unresolved journal entries and move each verified 'to' back to 'from' only if the original is absent."})
+
+    for it in (manifest.get("items") or [])[:DEV_CACHE_MAX_ITEMS]:
         path = it.get("path") or ""
-        gate = crosscheck_removal(path, now=now, scope="cache")
-        if not gate["ok"]:
-            skips.append({"path": path, "reason": gate["skip_reason"],
-                          "checks": gate["checks"]})
-            continue
+        category = it.get("category") or ""
+        if time.monotonic() >= deadline:
+            skips.append({"path": path, "reason": "cache_apply_time_budget"})
+            break
+        blocked = _destructive_blocked(cfg)
+        if blocked:
+            skips.append({"path": path, "reason": "destructive_blocked:" + blocked})
+            break
         try:
-            dest = _trash_move(path, trash_dir)
-            post = crosscheck_postcheck(dest, path)
-            if not post["ok"]:
-                errors.append({"path": path,
-                               "error": "postcheck_failed_restored:{}"
-                               .format(post["restored"])})
+            reason = _cache_apply_reason(path, category, home, now)
+            tree = _cache_tree_evidence(path, now) if not reason else {}
+            reason = reason or tree.get("reason")
+            if reason:
+                skips.append({"path": path, "reason": reason})
                 continue
-            moved.append({"from": path, "to": dest,
-                          "size_bytes": int(it.get("size_bytes") or 0),
-                          "category": it.get("category"),
-                          "crosscheck": gate["checks"],
-                          "postcheck": post})
-            freed += int(it.get("size_bytes") or 0)
-        except OSError as exc:
+            actual_bytes = int(tree["allocated_bytes"])
+            if actual_bytes <= 0 or staged + actual_bytes > max_total_bytes:
+                skips.append({"path": path, "reason": "cache_apply_size_budget"})
+                continue
+            gate = crosscheck_removal(path, now=now, scope="cache", home=home,
+                                      open_fn=_cache_directory_open)
+            if not gate["ok"]:
+                skips.append({"path": path, "reason": gate["skip_reason"],
+                              "checks": gate["checks"]})
+                continue
+            identity = gate["file_identity"]
+            os.makedirs(trash_dir, exist_ok=True)
+            if os.path.islink(trash_dir) or os.stat(trash_dir).st_dev != identity[0]:
+                skips.append({"path": path, "reason": "trash_unverified_or_cross_device"})
+                continue
+            slot = tempfile.mkdtemp(prefix="Orbit-cache-", dir=trash_dir)
+            dest = os.path.join(slot, os.path.basename(path))
+            entry = {"from": path, "to": dest, "size_bytes": actual_bytes,
+                     "category": category, "state": "planned",
+                     "file_identity": identity}
+            journal.append(entry)
+            save()
+            blocked = _destructive_blocked(cfg)
+            if not blocked and time.monotonic() >= deadline:
+                blocked = "cache_apply_time_budget"
+            if blocked or _path_identity(path) != identity:
+                entry["state"] = "not_moved"
+                entry["reason"] = blocked or "identity_changed_before_move"
+                save()
+                skips.append({"path": path, "reason": entry["reason"]})
+                if blocked:
+                    break
+                continue
+            # The destination is inside a fresh private 0700 directory on
+            # the same filesystem: no copy/delete fallback or name overwrite.
+            os.rename(path, dest)
+            post = crosscheck_postcheck(dest, path, expected_identity=identity)
+            if not post["ok"]:
+                entry["state"] = "restored" if post["restored"] else "unresolved"
+                save()
+                errors.append({"path": path, "error": "postcheck_failed",
+                               "restored": post["restored"]})
+                break
+            entry["state"] = "verified"
+            moved.append(dict(entry, crosscheck=gate["checks"], postcheck=post))
+            staged += actual_bytes
+            save()
+        except (OSError, TypeError, ValueError) as exc:
             errors.append({"path": path, "error": str(exc)})
-    os.makedirs(undo_dir, exist_ok=True)
-    undo_path = os.path.join(
-        undo_dir, "undo-{}.json".format(time.strftime(
-            "%Y%m%d-%H%M%S", time.localtime(now))))
-    with open(undo_path, "w", encoding="utf-8") as fh:
-        json.dump({"epoch": int(now), "moved": moved,
-                   "crosscheck_skips": skips,
-                   "restore": "Move each 'to' back to 'from'."}, fh, indent=2)
-    return {"ok": not errors, "applied": True, "moved": moved,
-            "errors": errors, "freed_bytes": freed,
-            "crosscheck_skips": skips,
-            "undo_manifest": undo_path}
+            # A prepared undo record may still be the only reliable record.
+            # Stop instead of staging more files following a journal error.
+            break
+    return {"ok": not errors, "applied": bool(moved), "moved": moved,
+            "errors": errors, "staged_bytes": staged, "freed_bytes": 0,
+            "crosscheck_skips": skips, "undo_manifest": undo_path}
 
 
 # --------------------------------------------------------------- watchdog
@@ -744,9 +902,16 @@ def auto_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
               "disk_pressure_report": due["disk_pressure_report"],
               "manifest": manifest, "actions": []}
     if tier_a and not report_only:
-        apply_fn = apply_fn or apply_dev_cache_manifest
-        applied = apply_fn(manifest, confirm=True, now=now)
+        if apply_fn is None:
+            applied = apply_dev_cache_manifest(
+                manifest, confirm=True, now=now, cfg=cfg,
+                max_total_bytes=due["budget_bytes"] or AUTO_CLEAN_BUDGET_BYTES)
+        else:
+            applied = apply_fn(manifest, confirm=True, now=now)
         result["applied"] = applied
+        staged = int(applied.get("staged_bytes") or 0)
+        if staged > 0:
+            result["actions"].append("auto_clean_staged:{}bytes".format(staged))
         freed = int(applied.get("freed_bytes") or 0)
         if freed > 0:
             result["actions"].append(
@@ -2332,7 +2497,9 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
                 continue
             try:
                 dest = _trash_move(path, trash_dir)
-                post = crosscheck_postcheck(dest, path, r.get("keep_path"))
+                post = crosscheck_postcheck(
+                    dest, path, r.get("keep_path"), expected_hash=gate.get("sha256"),
+                    keep_hash=gate["checks"].get("keep_sha256"), hash_fn=hash_fn)
                 if not post["ok"]:
                     errors.append({"path": path,
                                    "error": "postcheck_failed_restored:{}"
@@ -3005,6 +3172,24 @@ def _default_kill(pid: int, sig: int) -> bool:
         return False
 
 
+def _sec_process_alive(pid: int) -> Optional[bool]:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except (OSError, ValueError):
+        return None
+
+
+def _probe_process_alive(pid: int, alive_fn: Optional[Callable]) -> Optional[bool]:
+    try:
+        observed = (alive_fn or _sec_process_alive)(pid)
+    except Exception:
+        return None
+    return observed if isinstance(observed, bool) else None
+
+
 def _sec_default_pid_probe(pid: int,
                            runner: Optional[Callable] = None
                            ) -> Optional[Dict[str, Any]]:
@@ -3266,33 +3451,58 @@ def security_guard_cycle(now: Optional[float] = None,
             terminated = False
             kill_blocked = None
             if pid:
-                if blocked:
-                    kill_blocked = "crosscheck_blocked"
+                stop = _destructive_blocked(cfg)
+                if blocked or stop:
+                    kill_blocked = "crosscheck_blocked" if blocked else stop
                 else:
                     ident = _sec_validate_pid_identity(
                         it, int(pid), pid_probe_fn)
                     if not ident["ok"]:
                         kill_blocked = ident["reason"]
+                    elif _destructive_blocked(cfg):
+                        kill_blocked = "destructive_blocked_before_signal"
+                    elif not kill(int(pid), _signal.SIGTERM):
+                        kill_blocked = "signal_not_sent"
                     else:
-                        terminated = bool(
-                            kill(int(pid), _signal.SIGTERM))
-                        alive = alive_fn(int(pid)) if alive_fn \
-                            else False
-                        if terminated and alive:
+                        # Delivery is not proof of exit. Do not escalate if
+                        # process liveness or the emergency gate is unknown.
+                        if alive_fn is None:
+                            time.sleep(0.10)
+                        alive = _probe_process_alive(int(pid), alive_fn)
+                        if alive is True:
                             ident2 = _sec_validate_pid_identity(
                                 it, int(pid), pid_probe_fn)
-                            if ident2["ok"]:
-                                kill(int(pid), _signal.SIGKILL)
-                            else:
+                            if not ident2["ok"]:
                                 kill_blocked = ident2["reason"]
+                            elif _destructive_blocked(cfg):
+                                kill_blocked = "destructive_blocked_before_signal"
+                            elif kill(int(pid), _signal.SIGKILL):
+                                if alive_fn is None:
+                                    time.sleep(0.10)
+                                alive = _probe_process_alive(int(pid), alive_fn)
+                            else:
+                                kill_blocked = "signal_not_sent"
+                        terminated = alive is False
+                        if not terminated and not kill_blocked:
+                            kill_blocked = ("process_still_running" if alive
+                                            else "process_exit_unverified")
             # 3. Only now move gate-passed targets to Trash+undo.
             moved_any = False
+            move_failures = []
             for target, gate in passed:
+                dest = None
                 try:
-                    dest = _trash_move(
-                        target,
-                        trash_dir or os.path.join(HOME, ".Trash"))
-                    post = crosscheck_postcheck(dest, target)
+                    stop = _destructive_blocked(cfg)
+                    if stop or _path_identity(target) != gate.get("file_identity"):
+                        move_failures.append({"path": target, "reason": stop or "identity_changed_before_move"})
+                        continue
+                    dest = _trash_move(target, trash_dir or os.path.join(HOME, ".Trash"))
+                    post = crosscheck_postcheck(dest, target, expected_hash=gate.get("sha256"))
+                    if not post["ok"]:
+                        move_failures.append({"path": target, "reason": "postcheck_failed",
+                                              "recovery_path": dest if not post["restored"] else None,
+                                              "postcheck": post})
+                        continue
                     moved.append({"from": target, "to": dest,
                                   "reason": reason, "name": name,
                                   "tier": tier,
@@ -3300,8 +3510,10 @@ def security_guard_cycle(now: Optional[float] = None,
                                   "crosscheck": gate["checks"],
                                   "postcheck": post})
                     moved_any = True
-                except OSError:
-                    pass
+                except OSError as exc:
+                    move_failures.append({"path": target, "reason": str(exc), "recovery_path": dest})
+            effect_verified = moved_any or terminated
+            needs_review = bool(blocked or kill_blocked or move_failures or not effect_verified)
             quarantined.append({
                 "name": name, "reason": reason,
                 "reasons": conf["reasons"], "tier": tier,
@@ -3311,9 +3523,14 @@ def security_guard_cycle(now: Optional[float] = None,
                 "terminated": terminated,
                 "kill_blocked": kill_blocked,
                 "gate_blocked": blocked,
-                "blocked": bool(blocked) and not moved_any})
-            actions.append("sec_quarantine:{}:{}".format(name, reason))
-            if blocked or kill_blocked:
+                "move_failures": move_failures,
+                "effect_verified": effect_verified,
+                "blocked": needs_review and not effect_verified})
+            if moved_any:
+                actions.append("sec_quarantine:{}:{}".format(name, reason))
+            if terminated:
+                actions.append("sec_process_exit_verified:{}".format(name))
+            if needs_review:
                 # Verified but not fully remediated: user approval
                 # record, re-checked next cycle (not baselined).
                 _, is_new_approval = record_approval(
@@ -3327,12 +3544,11 @@ def security_guard_cycle(now: Optional[float] = None,
                 if moved_any or terminated:
                     notify_fn(
                         "Orbit Security",
-                        "Bahut suspicious cheez remove ki: {} ({}) "
-                        "path={} reason={} tier=verified. Trash me "
-                        "hai, undo ho sakta hai.".format(
+                        "{} ({}): {}{} Reason: {}{}".format(
                             name, it.get("kind"),
-                            _sec_path(it.get("path")) or
-                            _sec_path(it.get("program")), reason))
+                            "Verified Trash staging. " if moved_any else "",
+                            "Process exit verified. " if terminated else "",
+                            reason, ". Some checks remain unresolved." if needs_review else "."))
                 elif now - float(alerted.get(key) or 0) \
                         >= SEC_ALERT_COOLDOWN_SEC:
                     # Fully blocked items persist across cycles;
@@ -3424,6 +3640,7 @@ def security_guard_cycle(now: Optional[float] = None,
             "approvals": approvals,
             "pending_approvals": pending_list,
             "records": records, "tiers": tiers,
+            "verified_effects": [q for q in quarantined if q["effect_verified"]],
             "moved": moved, "undo_manifest": undo_path,
             "actions": actions}
 
@@ -3808,6 +4025,15 @@ def _protected_parent_hit(path: str, home: str = HOME) -> Optional[str]:
     return None
 
 
+def _path_identity(path: str) -> Optional[Tuple[int, int, int, int, int]]:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    # Same-volume atomic rename preserves identity, mtime and size.
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns)
+
+
 def crosscheck_removal(path: str, expected_size=None, expected_hash=None,
                        keep_path: Optional[str] = None,
                        scheduled_paths=(), now: Optional[float] = None,
@@ -3874,6 +4100,8 @@ def crosscheck_removal(path: str, expected_size=None, expected_hash=None,
                 return fail("protected:project_dir")
         checks["security_verified"] = True
         checks["launch_plist_exception"] = bool(launch_plist)
+    elif scope != "cache":
+        return fail("unknown_removal_scope")
     checks["protected"] = True
     # 1. Identity cross-check
     if os.path.islink(path) or not os.path.exists(path):
@@ -3929,28 +4157,45 @@ def crosscheck_removal(path: str, expected_size=None, expected_hash=None,
     if os.path.isfile(path) and digest:
         if hash_fn(path) != digest:
             return fail("second_scan_mismatch")
+    identity = (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns)
+    if _path_identity(path) != identity:
+        return fail("identity_changed")
     checks["second_scan"] = True
     return {"ok": True, "skip_reason": None, "checks": checks,
-            "path": path, "keep_path": keep_path, "sha256": digest}
+            "path": path, "keep_path": keep_path, "sha256": digest,
+            "file_identity": identity}
 
 
 def crosscheck_postcheck(trash_dest: str, original: str,
-                         keep_path: Optional[str] = None) -> Dict[str, Any]:
-    """6. Staging post-check; auto-restore on failure."""
-    trash_ok = os.path.exists(trash_dest)
-    keep_ok = (keep_path is None) or os.path.exists(keep_path)
-    if trash_ok and keep_ok:
+                         keep_path: Optional[str] = None,
+                         expected_identity=None, expected_hash=None,
+                         keep_hash=None, hash_fn=None) -> Dict[str, Any]:
+    """Verify the actual staged entry and never overwrite a live original."""
+    hash_fn = hash_fn or _sha256_file
+    trash_ok = os.path.lexists(trash_dest) and not os.path.islink(trash_dest)
+    original_gone = not os.path.lexists(original)
+    identity_ok = trash_ok and (expected_identity is None or
+                                _path_identity(trash_dest) == expected_identity)
+    content_ok = trash_ok and (not expected_hash or
+                               hash_fn(trash_dest) == expected_hash)
+    keep_ok = keep_path is None or (
+        os.path.isfile(keep_path) and not os.path.islink(keep_path) and
+        (not keep_hash or hash_fn(keep_path) == keep_hash))
+    if original_gone and identity_ok and content_ok and keep_ok:
         return {"ok": True, "restored": False}
     restored = False
-    if trash_ok and not os.path.exists(original):
+    if identity_ok and content_ok and original_gone:
         try:
-            os.makedirs(os.path.dirname(original) or ".", exist_ok=True)
-            shutil.move(trash_dest, original)
-            restored = os.path.exists(original)
+            # An original parent disappearing is an unexpected path change.
+            # Do not recreate it or replace a new original.
+            if os.path.isdir(os.path.dirname(original)) and not os.path.lexists(original):
+                shutil.move(trash_dest, original)
+                restored = os.path.lexists(original) and not os.path.lexists(trash_dest)
         except OSError:
             restored = False
-    return {"ok": False, "restored": restored,
-            "trash_exists": trash_ok, "keep_exists": keep_ok}
+    return {"ok": False, "restored": restored, "original_gone": original_gone,
+            "trash_exists": trash_ok, "keep_exists": keep_ok,
+            "identity_ok": identity_ok, "content_ok": content_ok}
 
 
 def restore_dup_manifest(manifest_path: str,

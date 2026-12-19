@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "lib"))
@@ -67,6 +68,9 @@ class DevCacheTests(unittest.TestCase):
         old = self.now - 40 * 86400
         for p in (os.path.join(self.cache, "oldpkg"),
                   os.path.join(self.proj, "node_modules")):
+            for root, dirs, files in os.walk(p):
+                for name in dirs + files:
+                    os.utime(os.path.join(root, name), (old, old))
             os.utime(p, (old, old))
 
     def scan(self, dirty=False):
@@ -106,8 +110,11 @@ class DevCacheTests(unittest.TestCase):
         self.assertTrue(os.path.isdir(os.path.join(self.cache, "oldpkg")))
         trash = os.path.join(self.tmp, "Trash")
         undo = os.path.join(self.tmp, "undo")
-        res = pp.apply_dev_cache_manifest(m, confirm=True, trash_dir=trash,
-                                          undo_dir=undo, now=self.now)
+        with mock.patch.object(pp, "git_is_dirty", return_value=False), \
+             mock.patch.object(pp, "_cache_directory_open", return_value=False):
+            res = pp.apply_dev_cache_manifest(m, confirm=True, trash_dir=trash,
+                                              undo_dir=undo, now=self.now,
+                                              home=self.home)
         self.assertTrue(res["applied"])
         self.assertEqual(len(res["moved"]), 2)
         self.assertFalse(os.path.exists(os.path.join(self.cache, "oldpkg")))
