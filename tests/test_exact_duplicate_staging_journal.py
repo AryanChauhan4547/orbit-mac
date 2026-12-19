@@ -251,3 +251,34 @@ class ExactDuplicateJournal(unittest.TestCase):
                 self.assertTrue(staged.is_file()); self.assertTrue(self.pending.is_file())
                 self.assertFalse(self.original.exists())
         self.assertTrue(self.recover()["ok"])
+
+    def test_retry_resyncs_already_present_ancestor_after_failed_prior_metadata_flush(self):
+        anchor, undo = self.fixture.base, self.fixture.base/"nested"/"undo"
+        def attempt():
+            return pp.dup_clean_cycle(now=self.fixture.now, cfg={}, home=str(self.fixture.home),
+                state_path=str(self.fixture.state), trash_dir=str(self.trash), undo_dir=str(undo),
+                dhash_fn=lambda _:0, dims_fn=lambda _:(32,32))
+        sync = pp._fsync_folder
+        def persistent_failure(path):
+            if Path(path) == anchor/"nested":
+                raise OSError("fixture: underlying metadata barrier continues failing")
+            return sync(path)
+        with mock.patch.object(pp,"_fsync_folder",side_effect=persistent_failure):
+            self.assertFalse(attempt()["ok"]); self.assertTrue(undo.is_dir())
+            self.assertFalse(attempt()["ok"]); self.assertTrue(self.original.is_file())
+        self.assertTrue(attempt()["ok"])
+
+    def test_uncertain_link_must_account_for_every_planned_item(self):
+        sync = pp._fsync_folder
+        def interrupt(path):
+            if Path(path) == self.undo and list(self.undo.glob("dup-undo-Orbit-dup-*.json")):
+                raise OSError("fixture: final link not yet confirmed")
+            return sync(path)
+        with mock.patch.object(pp,"_fsync_folder",side_effect=interrupt):
+            self.assertFalse(self.cycle()["ok"])
+        record = json.loads(self.pending.read_text())
+        record["moved"] = []; record["restore_expected"] = {}
+        self.pending.write_text(json.dumps(record))  # same inode as archive; emulate incomplete receipt
+        result = self.recover()
+        self.assertFalse(result["ok"]); self.assertEqual(result["reason"],"stage_commit_data_unverified")
+        self.assertTrue(self.pending.exists()); self.assertFalse(self.original.exists())
