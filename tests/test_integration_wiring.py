@@ -48,7 +48,9 @@ class LoopHarness(unittest.TestCase):
     """One mocked standard cycle; every auto-action entry point is a mock."""
 
     def run_cycle(self, argv=(), emergency=False, safe=False,
-                  journal_recovered=0, security_result=None, journal_error=None):
+                  journal_recovered=0, security_result=None, journal_error=None,
+                  writer=None, persist_fn=None, snapshot_fn=None, cfg=None,
+                  telemetry_valid=True):
         self.order = []
         self.log_lines = []
         self.lifecycle = []
@@ -61,8 +63,9 @@ class LoopHarness(unittest.TestCase):
                 return copy.deepcopy(result)
             return _fn
 
-        conn = mock.MagicMock()
-        conn.execute.return_value.fetchone.return_value = (0,)
+        conn = writer if writer is not None else mock.MagicMock()
+        if writer is None:
+            conn.execute.return_value.fetchone.return_value = (0,)
 
         def weekly(now, logs, notify_fn=None, pending_approvals=0):
             # Same notification twice, only the number changes.
@@ -72,12 +75,12 @@ class LoopHarness(unittest.TestCase):
 
         patches = [
             mock.patch.dict(os.environ, {"SYSOPT_FLOCK_HELD": "1"}),
-            mock.patch.object(cli, "load_config", return_value={"AUTO_CLEAN": 1}),
+            mock.patch.object(cli, "load_config", return_value={"AUTO_CLEAN": 1, **(cfg or {})}),
             mock.patch.object(cli, "open_writer_db", return_value=conn),
             mock.patch.object(cli, "close_writer_db"),
             mock.patch.object(cli, "build_snapshot",
-                              side_effect=lambda *a, **k: _snapshot()),
-            mock.patch.object(cli, "_persist_snapshot"),
+                              side_effect=lambda *a, **k: (snapshot_fn or _snapshot)()),
+            mock.patch.object(cli, "_persist_snapshot", side_effect=persist_fn),
             mock.patch.object(cli, "append_legacy_log",
                               side_effect=self.log_lines.append),
             mock.patch.object(cli, "read_recent_legacy_logs", return_value=[]),
@@ -92,7 +95,7 @@ class LoopHarness(unittest.TestCase):
                                             "cleanup_events": []}),
             # governor / admission: admit everything
             mock.patch.object(governor, "evaluate_governor_step", return_value={
-                "state": "NORMAL", "signals": {"available": True},
+                "state": "NORMAL", "signals": {"available": telemetry_valid},
                 "deferred_tasks": [], "task_ledger": None,
                 "transitioned": False}),
             mock.patch.object(governor, "evaluate_admission",

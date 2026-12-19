@@ -1187,9 +1187,12 @@ def record_network_sample_v4(
     flows_cnt = int(((intel.get("flows") or {}).get("total_established")) or 0)
 
     dns_ms: Optional[float] = None
+    dns_status: Optional[str] = None
     gw_ms: Optional[float] = None
     if prof.get("dns_probe", True) and int(c.get("ORBIT_NETWORK_DNS_ENABLED", 1)):
-        dns_ms = measure_dns_latency(str(c.get("ORBIT_DNS_PROBE_NAME", "example.com")), float(c.get("ORBIT_DNS_TIMEOUT_SEC", 2))).get("latency_ms")
+        probe = measure_dns_latency(str(c.get("ORBIT_DNS_PROBE_NAME", "example.com")),
+                                    float(c.get("ORBIT_DNS_TIMEOUT_SEC", 2)))
+        dns_ms, dns_status = probe.get("latency_ms"), probe.get("status")
     if prof.get("gateway_probe", True) and int(c.get("ORBIT_NETWORK_GATEWAY_ENABLED", 1)):
         gw_ms = measure_gateway_rtt((intel.get("default_route") or {}).get("gateway"), float(c.get("ORBIT_GATEWAY_TIMEOUT_SEC", 2))).get("rtt_ms")
 
@@ -1198,7 +1201,8 @@ def record_network_sample_v4(
     vpn_val = detect_vpn_state(ifcfg, intel.get("nwi")).get("vpn_active") if int(c.get("ORBIT_NETWORK_VPN_DETECTION", 1)) else None
 
     if rw_conn is None:
-        return {"ok": True, "iface": iface, "dns_latency_ms": dns_ms, "gateway_rtt_ms": gw_ms, "link_speed_mbps": link_mbps, "vpn_active": vpn_val}
+        return {"ok": True, "iface": iface, "dns_latency_ms": dns_ms, "dns_probe_status": dns_status,
+                "gateway_rtt_ms": gw_ms, "link_speed_mbps": link_mbps, "vpn_active": vpn_val}
 
     try:
         dup = rw_conn.execute(
@@ -1225,6 +1229,7 @@ def record_network_sample_v4(
             "ok": True,
             "iface": iface,
             "dns_latency_ms": dns_ms,
+            "dns_probe_status": dns_status,
             "gateway_rtt_ms": gw_ms,
             "link_speed_mbps": link_mbps,
             "vpn_active": vpn_val,
@@ -1382,7 +1387,17 @@ def evaluate_and_heal_dns(
             "dns_before_ms": dns_ms,
         }
 
-    # Execute non-root, reversible DNS cache flush
+    # Safety can change after the measurement or initial scheduling decision.
+    # Check immediately before the real action; leave observation intact.
+    try:
+        from sys_optimizer.core import destructive_blocked_reason
+        current_block = destructive_blocked_reason(c)
+    except Exception:
+        current_block = "safety_unverified:gate_unavailable"
+    if current_block:
+        return {"ok": True, "triggered": False, "eligible": None,
+                "evaluation_skipped": True, "reason": current_block,
+                "dns_before_ms": dns_ms, "gateway_rtt_ms": gateway_rtt_ms}
     runner = flush_runner if flush_runner is not None else run_cmd
     t0 = time.monotonic()
     rc, _, err = runner(["/usr/bin/dscacheutil", "-flushcache"], timeout=5.0)

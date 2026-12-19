@@ -1209,12 +1209,13 @@ def build_snapshot(
     return snapshot
 
 
-def _record_network_sample_fast(conn, snapshot: Dict[str, Any], deep: bool = False) -> Dict[str, Any]:
-    """Record V4 network_samples row safely (all 13 columns) with duplicate guard, retention, and DNS self-heal."""
+def _record_network_sample_fast(conn, snapshot: Dict[str, Any], deep: bool = False, *,
+                                cfg: Optional[Dict[str, Any]] = None,
+                                dns_repair_block: Optional[str] = "observation_only") -> Dict[str, Any]:
+    """Record telemetry. Only an explicit, safely admitted scheduled cycle may repair DNS."""
     from sys_optimizer.network import evaluate_and_heal_dns, record_network_sample_v4
 
     now = snapshot["telemetry"]["epoch"]
-    cfg = snapshot.get("cfg")
     res = record_network_sample_v4(
         conn,
         cfg=cfg,
@@ -1225,6 +1226,17 @@ def _record_network_sample_fast(conn, snapshot: Dict[str, Any], deep: bool = Fal
         dns_ms = res.get("dns_latency_ms")
         gw_ms = res.get("gateway_rtt_ms")
         vpn_val = res.get("vpn_active")
+        if dns_repair_block is None and not isinstance(cfg, dict):
+            dns_repair_block = "safety_unverified:configuration_unavailable"
+        if (dns_repair_block is None and dns_ms is None and
+                res.get("dns_probe_status") not in ("timeout", "nxdomain", "resolver_failure")):
+            # Disabled probes, invalid hostnames and absent observations are
+            # not evidence of a failed resolver.
+            dns_repair_block = "dns_observation_unavailable"
+        if dns_repair_block is not None:
+            res["dns_self_heal"] = {"ok": True, "triggered": False, "eligible": None,
+                                    "evaluation_skipped": True, "reason": dns_repair_block}
+            return res
         heal = evaluate_and_heal_dns(
             rw_conn=conn,
             cfg=cfg,
@@ -1245,6 +1257,8 @@ def _persist_snapshot(
     snapshot: Dict[str, Any],
     mode_tag: str = "run",
     warm_heavy_caches: bool = False,
+    *,
+    dns_repair_block: Optional[str] = "observation_only",
 ) -> None:
     """Write telemetry_samples, process_samples, network_samples, alerts/incidents, twin_baselines, timeline & caches."""
     from sys_optimizer.incidents import sync_incidents_and_alerts
@@ -1378,7 +1392,10 @@ def _persist_snapshot(
         accept_security_baseline(conn, now=now)
 
     # ORBIT v3 persistence: network_samples, incidents+alerts sync, twin_baselines, timeline
-    _record_network_sample_fast(conn, snapshot, deep=warm_heavy_caches)
+    net_sample = _record_network_sample_fast(conn, snapshot, deep=warm_heavy_caches,
+                                           cfg=cfg, dns_repair_block=dns_repair_block)
+    if isinstance(net_sample.get("dns_self_heal"), dict):
+        snapshot["dns_self_heal"] = net_sample["dns_self_heal"]
     sync_res = sync_incidents_and_alerts(conn, snapshot)
     update_twin_baselines(conn)
     append_timeline_event(
@@ -2961,12 +2978,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                     epoch=tel["epoch"],
                 )
 
+        dns_repair_block = None
+        if _pause.get("paused") is not False:
+            dns_repair_block = _pause.get("reason") or "safety_unverified:pause_state"
+        elif not tel_valid:
+            dns_repair_block = "safety_unverified:telemetry"
+        elif opts["clean"]:
+            dns_repair_block = "manual_observation_only"
         _persist_snapshot(
             conn,
             cfg,
             snap,
             mode_tag=("deep_clean" if opts["deep_clean"] else ("clean" if opts["clean"] else "run")),
+            dns_repair_block=dns_repair_block,
         )
+        dns_outcome = snap.get("dns_self_heal") or {}
+        if dns_outcome.get("evaluation_skipped"):
+            actions.append("dns_repair_skipped:{}".format(dns_outcome["reason"]))
 
         # ORBIT 2.1 Phase 3 & 4: Automated 24h daily latency baseline + daily 8-point self-test (<1ms on cooldown)
         if not opts["clean"] and not _paused:
