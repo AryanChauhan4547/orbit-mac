@@ -131,6 +131,15 @@ class BenchmarkPersistenceTests(unittest.TestCase):
         self.assertFalse(out["saved"])
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM benchmark_runs").fetchone()[0], 0)
 
+    def test_changed_dashboard_measurement_fields_are_never_verified(self):
+        self.conn.execute("CREATE TRIGGER clear_displayed_data AFTER INSERT ON kv_cache "
+                          "BEGIN UPDATE benchmark_runs SET network_down_mbps=NULL, "
+                          "network_up_mbps=NULL, network_rpm=NULL; END")
+        out = self.measure(self.conn)
+        self.assertTrue(out["measured"])
+        self.assertFalse(out["saved"])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM benchmark_runs").fetchone()[0], 0)
+
     def test_cache_write_cannot_silently_invalidate_the_history_record(self):
         self.conn.execute("CREATE TRIGGER invalidate_sample AFTER INSERT ON kv_cache "
                           "BEGIN DELETE FROM benchmark_runs WHERE suite='network_quality'; END")

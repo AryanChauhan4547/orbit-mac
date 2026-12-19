@@ -992,39 +992,37 @@ def run_network_quality_on_demand(
         rw_conn.execute("BEGIN")
         started = True
         import platform as _plat
+        history_values = (
+            now, "network_quality", str(c.get("ORBIT_NETWORK_PROFILE", "balanced")),
+            _plat.python_version(), "ok", dur_ms, parsed.get("download_mbps"),
+            parsed.get("upload_mbps"), parsed.get("responsiveness_rpm"),
+            json.dumps(parsed, separators=(",", ":")),
+        )
         row = rw_conn.execute(
             """
             INSERT INTO benchmark_runs(
                 epoch, suite, profile, python_version, status, duration_ms,
                 network_down_mbps, network_up_mbps, network_rpm, metrics_json
-            ) VALUES(?, 'network_quality', ?, ?, 'ok', ?, ?, ?, ?, ?)
-            """,
-            (
-                now,
-                str(c.get("ORBIT_NETWORK_PROFILE", "balanced")),
-                _plat.python_version(),
-                dur_ms,
-                parsed.get("download_mbps"),
-                parsed.get("upload_mbps"),
-                parsed.get("responsiveness_rpm"),
-                json.dumps(parsed, separators=(",", ":")),
-            ),
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, history_values,
         )
         if row.rowcount != 1 or row.lastrowid is None:
             raise sqlite3.DatabaseError("benchmark insert not recorded")
         run_id = row.lastrowid
         cache_record = {k: v for k, v in result.items() if k != "raw"}
         cache_record.update(saved=True, benchmark_run_id=run_id)
-        set_cached(rw_conn, _KV_NET_LAST_BENCH_KEY, 604800, cache_record)
-        # Verify both records *after* both writes. A silently ignored cache
-        # insert, stale prior sample or suppressed history row is not a save.
+        cache_ttl = 604800
+        set_cached(rw_conn, _KV_NET_LAST_BENCH_KEY, cache_ttl, cache_record, now=now)
+        # Verify the actual dashboard columns as well as the JSON after both
+        # writes. An ignored cache write or stale/suppressed measurement is not a save.
         history = rw_conn.execute(
-            "SELECT 1 FROM benchmark_runs WHERE id=? AND suite='network_quality'"
-            " AND epoch=? AND status='ok' AND metrics_json=?",
-            (run_id, now, json.dumps(parsed, separators=(",", ":")))).fetchone()
-        latest = rw_conn.execute("SELECT payload_json FROM kv_cache WHERE key=?",
+            "SELECT epoch,suite,profile,python_version,status,duration_ms,"
+            "network_down_mbps,network_up_mbps,network_rpm,metrics_json "
+            "FROM benchmark_runs WHERE id=?", (run_id,)).fetchone()
+        latest = rw_conn.execute("SELECT updated_ts,ttl_sec,payload_json FROM kv_cache WHERE key=?",
                                  (_KV_NET_LAST_BENCH_KEY,)).fetchone()
-        if not history or not latest or json.loads(latest[0]) != cache_record:
+        if (not history or tuple(history) != history_values or not latest or
+                (latest[0], latest[1]) != (now, cache_ttl) or json.loads(latest[2]) != cache_record):
             raise sqlite3.DatabaseError("benchmark history or cache could not be verified")
         # We explicitly started the transaction. Python 3.12+ connection.commit
         # and .rollback are no-ops under autocommit=True, even after SQL BEGIN.
