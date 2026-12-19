@@ -202,3 +202,37 @@ class ExactDuplicateJournal(unittest.TestCase):
         self.assertTrue(self.pending.exists()); self.assertFalse(self.original.exists())
         self.assertEqual(self.recover()["reason"], "stage_commit_reconciled")
         self.assertFalse(self.original.exists()); self.assertTrue(Path(out["undo_manifest"]).is_file())
+
+    def test_new_undo_tree_and_trash_links_are_synced_before_data_move(self):
+        sync, rename = pp._fsync_folder, pp._rename_dup_restore_exclusive
+        synced = []
+        def note(path):
+            synced.append(Path(path)); return sync(path)
+        def check(src, dst):
+            if src == str(self.original):
+                self.assertIn(self.undo.parent, synced)  # new missing undo ancestor
+                self.assertIn(self.fixture.base, synced)  # contains the new Trash and first undo component
+                self.assertIn(self.trash, synced)  # contains private slot
+            return rename(src, dst)
+        self.undo = self.fixture.base/"nested"/"second"/"journal"
+        with mock.patch.object(pp,"_fsync_folder",side_effect=note),                 mock.patch.object(pp,"_rename_dup_restore_exclusive",side_effect=check):
+            out = pp.dup_clean_cycle(now=self.fixture.now, cfg={}, home=str(self.fixture.home),
+                state_path=str(self.fixture.state), trash_dir=str(self.trash), undo_dir=str(self.undo),
+                dhash_fn=lambda _:0, dims_fn=lambda _:(32,32))
+        self.assertTrue(out["ok"])
+
+    def test_uncertain_final_link_does_not_retire_if_live_outcomes_changed(self):
+        sync = pp._fsync_folder
+        def fail_after_link(path):
+            if str(path) == str(self.undo) and list(self.undo.glob("dup-undo-Orbit-dup-*.json")):
+                raise OSError("fixture: final sync unconfirmed")
+            return sync(path)
+        with mock.patch.object(pp,"_fsync_folder",side_effect=fail_after_link):
+            self.assertFalse(self.cycle()["ok"])
+        staged = Path(json.loads(self.pending.read_text())["moved"][0]["to"])
+        self.original.write_text("new file")
+        staged.write_text("new contents in staged path")
+        out = self.recover()
+        self.assertFalse(out["ok"]); self.assertEqual(out["reason"], "stage_commit_data_unverified")
+        self.assertTrue(self.pending.exists())
+        self.assertEqual(self.original.read_text(),"new file"); self.assertEqual(staged.read_text(),"new contents in staged path")

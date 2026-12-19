@@ -2489,6 +2489,52 @@ def _create_dup_intent(path, record):
         os.unlink(tmp)
 
 
+def _durable_dup_directories(path):
+    """Create private missing directory entries and sync each containing parent."""
+    target = os.path.abspath(path)
+    missing = []
+    cursor = target
+    while not os.path.lexists(cursor):
+        missing.append(cursor)
+        parent = os.path.dirname(cursor)
+        if parent == cursor:
+            raise OSError("directory root unavailable")
+        cursor = parent
+    if not os.path.isdir(cursor) or os.path.islink(cursor):
+        raise OSError("unverified directory ancestor")
+    for child in reversed(missing):
+        try:
+            os.mkdir(child, 0o700)
+        except FileExistsError:
+            if not os.path.isdir(child) or os.path.islink(child):
+                raise
+        _fsync_folder(os.path.dirname(child))
+
+
+def _published_stage_matches(data):
+    """A matching journal link proves provenance, not present file outcomes."""
+    planned = {row["from"]: row for row in data["planned"]}
+    moved = data.get("moved")
+    if not isinstance(moved, list) or len(moved) > len(planned):
+        return False
+    seen = set()
+    for row in moved:
+        if not isinstance(row, dict):
+            return False
+        src, dst = row.get("from"), row.get("to")
+        known = planned.get(src)
+        if (not known or src in seen or any(row.get(k) != known.get(k)
+                for k in ("to", "sha256", "file_identity", "keep_path", "size_bytes", "kind"))
+                or (row.get("postcheck") or {}).get("ok") is not True
+                or os.path.lexists(src) or _path_identity(dst) != tuple(known["file_identity"])
+                or _sha256_file(dst) != known["sha256"]
+                or not os.path.isfile(known["keep_path"]) or os.path.islink(known["keep_path"])
+                or _sha256_file(known["keep_path"]) != known["sha256"]):
+            return False
+        seen.add(src)
+    return True
+
+
 def _same_dup_journal(first, second):
     try:
         a, b = os.lstat(first), os.lstat(second)
@@ -2564,7 +2610,9 @@ def _read_dup_intent(path, home, trash):
         if not isinstance(row, dict):
             raise ValueError("invalid entry")
         src, dst, identity, digest = (row.get(k) for k in ("from", "to", "file_identity", "sha256"))
+        keeper = row.get("keep_path")
         if (not _clean_dup_path(src, home) or _protected_parent_hit(src, home)
+                or not _clean_dup_path(keeper, home) or _protected_parent_hit(keeper, home)
                 or not _clean_dup_path(dst, trash)
                 or dst != os.path.join(slot, "{}-{}".format(i, os.path.basename(src)))
                 or src in seen or not isinstance(identity, list) or len(identity) != 5
@@ -2594,6 +2642,8 @@ def recover_pending_dup_stage(undo_dir=UNDO_DIR, home=HOME, trash_dir=None, dry_
         return dict(result, reason="would_check_stage", pending=len(data["planned"]))
     final = os.path.join(undo_dir, "dup-undo-" + data["batch"] + ".json")
     if data.get("stage_status") == "verified" and _same_dup_journal(pending, final):
+        if not _published_stage_matches(data):
+            return dict(result, ok=False, unresolved=1, reason="stage_commit_data_unverified")
         try:
             # Both links refer to the exact final manifest. The original
             # publisher already synced the move dirs before linking; recheck
@@ -2663,15 +2713,16 @@ def _stage_exact_candidates(rows, home, trash, undo_dir, now, hash_fn, cfg):
     try:
         undo_dir, trash, home = (os.path.abspath(p) for p in (undo_dir, trash, home))
         pending = os.path.join(undo_dir, DUP_STAGE_PENDING)
-        os.makedirs(undo_dir, mode=0o700, exist_ok=True)
+        _durable_dup_directories(undo_dir)
         parent_stat = os.lstat(undo_dir)
         if (not stat.S_ISDIR(parent_stat.st_mode) or parent_stat.st_uid != os.getuid()
                 or parent_stat.st_mode & 0o022 or os.path.lexists(pending)):
             return stop("stage_journal_pending_or_unverified")
-        os.makedirs(trash, mode=0o700, exist_ok=True)
+        _durable_dup_directories(trash)
         if os.path.islink(trash):
             return stop("trash_directory_unverified")
         slot = tempfile.mkdtemp(prefix="Orbit-dup-", dir=trash)
+        _fsync_folder(trash)
         device = os.stat(slot).st_dev
         planned = []
         for r in rows[:DUP_MAX_FILES_PER_RUN]:
