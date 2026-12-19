@@ -1210,7 +1210,8 @@ def build_snapshot(
     try:
         tel = collect_fast_telemetry(cfg, ro_conn=ro_conn)
         sample_cpu = mode in ("performance", "dashboard", "gui", "serve", "full_audit")
-        cpu_use = compute_cpu_usage(tel["cpu"], ro_conn=ro_conn, sample_if_missing=sample_cpu)
+        cpu_use = compute_cpu_usage(tel["cpu"], ro_conn=ro_conn, sample_if_missing=sample_cpu,
+                                    sample_epoch=tel.get("epoch"))
         force_storage = mode in ("storage", "collect") or bool(opts.get("clean"))
         storage = collect_cache_sizes(
             ro_conn=ro_conn,
@@ -1833,23 +1834,58 @@ def _print_section_text(mode: str, snapshot: Dict[str, Any], extra: Dict[str, An
                 print(f"  - {cr['item']:<24} {cr['points']:>2}/{cr['max']:<2}  ({cr['detail']})")
 
     elif mode == "performance":
+        import math
+
         tel = snapshot["telemetry"]
         cu = snapshot["cpu_usage"]
         vmb = tel["memory"]["vm_stat"]["bytes"]
         dio = tel.get("disk_io") or {}
         print("=== Performance & Coalition Intelligence ===")
-        print(f"CPU Total : busy={cu.get('busy_pct')}% user={cu.get('user_pct')}% sys={cu.get('sys_pct')}% idle={cu.get('idle_pct')}% (source={cu.get('source')})")
-        print(f"Load Avg  : {tel['cpu']['load_1m']:.2f}, {tel['cpu']['load_5m']:.2f}, {tel['cpu']['load_15m']:.2f} ({tel['cpu']['p_cores']}P + {tel['cpu']['e_cores']}E)")
-        print("Per-Core  : " + ", ".join(f"C{c['core']}:{c.get('busy_pct', 0):.0f}%" for c in cu.get("cores", [])))
+        def cpu_display(value, digits=None, suffix="%"):
+            if type(value) not in (int, float) or value < 0:
+                return "unavailable"
+            try:
+                if math.isfinite(value):
+                    return (str(value) if digits is None else f"{value:.{digits}f}") + suffix
+            except OverflowError:
+                pass
+            return "unavailable"
+
+        source = cu.get("source") or "unavailable"
+        if cu.get("baseline_status") == "not_earlier":
+            source += "; stored baseline not earlier than sample"
+        elif cu.get("baseline_status") == "timestamp_unverified":
+            source += "; CPU timestamp unavailable"
+        print(f"CPU Total : busy={cpu_display(cu.get('busy_pct'))} user={cpu_display(cu.get('user_pct'))} sys={cpu_display(cu.get('sys_pct'))} idle={cpu_display(cu.get('idle_pct'))} (source={source})")
+        load = ", ".join(cpu_display(tel["cpu"].get(k), 2, "") for k in ("load_1m", "load_5m", "load_15m"))
+        print(f"Load Avg  : {load} ({tel['cpu']['p_cores']}P + {tel['cpu']['e_cores']}E)")
+        cores = []
+        for c in cu.get("cores") or []:
+            if not isinstance(c, dict) or type(c.get("core")) is not int:
+                continue
+            busy = c.get("busy_pct")
+            percent = cpu_display(busy, 0) if type(busy) in (int, float) and 0 <= busy <= 100 else "unavailable"
+            cores.append(f"C{c['core']}:{percent}")
+        print("Per-Core  : " + (", ".join(cores) if cores else "unavailable"))
         print(f"VM Memory : free={tel['memory']['free_pct']}% pressure={tel['memory']['vm_pressure_label']} active={format_bytes(vmb.get('active', 0))} wired={format_bytes(vmb.get('wired', 0))} compressed={format_bytes(vmb.get('compressor_occupied', 0))} purgeable={format_bytes(vmb.get('purgeable', 0))}")
         if dio.get("available"):
             print(f"Disk I/O  : read={format_bytes(dio.get('read_bytes', 0))} write={format_bytes(dio.get('write_bytes', 0))} avg_lat=({dio.get('avg_read_latency_ms')}ms/{dio.get('avg_write_latency_ms')}ms) errs={dio.get('total_errors', 0)}")
         print("\nTop Coalitions:")
-        for p in snapshot["processes"]["top_coalitions"]:
-            print(f"  {p['phys_footprint_mb']:7.1f} MiB  RSS {p['rss_mb']:6.1f} MiB  W {p.get('logical_writes_mb', 0):5.1f}M  CPU {p['cpu_pct']:5.1f}%  [{p['category']:<12}] {p['name']} ({p['procs']} procs)")
+        processes = snapshot.get("processes")
+        processes = processes if isinstance(processes, dict) else {}
+        for p in processes.get("top_coalitions") or []:
+            cpu_pct = cpu_display(p.get("cpu_pct"), 1)
+            print(f"  {p['phys_footprint_mb']:7.1f} MiB  RSS {p['rss_mb']:6.1f} MiB  W {p.get('logical_writes_mb', 0):5.1f}M  CPU {cpu_pct:>6}  [{p['category']:<12}] {p['name']} ({p['procs']} procs)")
         leaks = snapshot["predictions"].get("rss_leaks", [])
-        rc = snapshot["processes"].get("runaway_cpu", {})
-        print(f"\nSustained Leaks Flagged: {len(leaks)} | Runaway CPU procs: {rc.get('count', 0)}")
+        from sys_optimizer.resources import summarize_runaway_cpu
+
+        cpu_evidence = summarize_runaway_cpu(processes)
+        count = cpu_evidence["count"]
+        if count is not None:
+            runaway_display = f"{count} (observed process sample)"
+        else:
+            runaway_display = "unavailable" + (" (incomplete process sample)" if cpu_evidence["status"] == "partial" else "")
+        print(f"\nSustained Leaks Flagged: {len(leaks)} | Runaway CPU procs: {runaway_display}")
 
     elif mode == "storage":
         sto = snapshot["storage"]
@@ -2235,7 +2271,7 @@ def _print_section_text(mode: str, snapshot: Dict[str, Any], extra: Dict[str, An
         print(f"=== Predictive Trends & Recommendations (status={preds.get('status')}, samples={preds.get('sample_count', 0)}) ===")
         for r in snapshot["recommendations"]:
             print(f"[{r['priority'].upper():<6}] {r['title']} ({r['detail']})")
-            print(f"         savings={r['estimated_savings']} | risk={r['risk']} | cmd: {r['command']}")
+            print(f"         potential effect (not measured): {r['estimated_savings']} | risk={r['risk']} | cmd: {r['command']}")
 
     elif mode == "doctor":
         doc = extra["doctor"]

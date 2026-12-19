@@ -27,6 +27,7 @@ _ORPHAN_PROTECTED_RE = re.compile(
     r"(Postgres\.app|Antigravity\.app|Grok Build\.app|Cursor|Safari\.app|/colima(\s|$)|/limactl(\s|$)|/postgres(\s|$))"
 )
 _ORPHAN_TARGET_RE = re.compile(r"(chrome-headless-shell|wan-venv/bin/ffmpeg)")
+_CPU_CENSUS_ETIME_RE = re.compile(r"(?:(?:[0-9]+-)?[0-9]+:)?[0-5]?[0-9]:[0-5]?[0-9]")
 
 
 def _calc_tick_pcts(cur: Dict[str, int], prev: Dict[str, int]) -> Optional[Dict[str, float]]:
@@ -56,48 +57,59 @@ def compute_cpu_usage(
     ro_conn=None,
     sample_if_missing: bool = False,
     sample_delay: float = 0.08,
+    *,
+    sample_epoch: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Compute host and per-core CPU % from stored baseline or quick in-memory delta."""
+    """Compute CPU deltas only from an earlier stored or existing live baseline."""
     cur_host = cpu_telemetry.get("host_ticks")
     cur_cores = cpu_telemetry.get("per_core_ticks") or []
-    cur_epoch = int(time.time())
+    wall_epoch = int(time.time())
+    acquired = wall_epoch if sample_epoch is None else sample_epoch
+    ordered_sample = type(acquired) is int and 0 < acquired <= wall_epoch
 
     prev_host: Optional[Dict[str, int]] = None
     prev_cores: Dict[int, Dict[str, int]] = {}
     baseline_age: Optional[int] = None
     source = "unavailable"
+    baseline_status = "missing" if ordered_sample else "timestamp_unverified"
 
-    if ro_conn is not None:
+    if ordered_sample and ro_conn is not None:
         try:
             row = ro_conn.execute(
                 "SELECT epoch, user_ticks, sys_ticks, idle_ticks, nice_ticks, per_core_json "
                 "FROM mach_cpu_baseline WHERE id = 1"
             ).fetchone()
             if row:
-                prev_host = {
-                    "user": int(row["user_ticks"]),
-                    "sys": int(row["sys_ticks"]),
-                    "idle": int(row["idle_ticks"]),
-                    "nice": int(row["nice_ticks"]),
-                }
-                baseline_age = max(0, cur_epoch - int(row["epoch"]))
-                try:
-                    for item in json.loads(row["per_core_json"] or "[]"):
-                        prev_cores[int(item["core"])] = item
-                except (ValueError, TypeError, KeyError):
-                    prev_cores = {}
+                recorded = row["epoch"]
+                if type(recorded) is not int or recorded <= 0:
+                    baseline_status = "timestamp_unverified"
+                elif recorded >= acquired:
+                    # Equal integer-second timestamps also don't prove order.
+                    baseline_status = "not_earlier"
+                else:
+                    prev_host = {
+                        "user": int(row["user_ticks"]),
+                        "sys": int(row["sys_ticks"]),
+                        "idle": int(row["idle_ticks"]),
+                        "nice": int(row["nice_ticks"]),
+                    }
+                    baseline_status = "earlier"
+                    baseline_age = acquired - recorded
+                    try:
+                        for item in json.loads(row["per_core_json"] or "[]"):
+                            prev_cores[int(item["core"])] = item
+                    except (ValueError, TypeError, KeyError):
+                        prev_cores = {}
         except Exception:
             prev_host = None
 
-    host_pcts = (
-        _calc_tick_pcts(cur_host, prev_host)
-        if (cur_host and prev_host)
-        else None
-    )
+    host_pcts = _calc_tick_pcts(cur_host, prev_host) if cur_host and prev_host else None
     if host_pcts is not None:
         source = "sqlite_baseline"
-    elif cur_host and (sample_if_missing or prev_host is None):
-        # Short in-memory delta when no valid SQLite baseline exists yet
+    elif (cur_host and baseline_status not in ("not_earlier", "timestamp_unverified")
+          and (sample_if_missing or prev_host is None)):
+        # Keep the existing fallback for a missing baseline or an
+        # explicitly requested sample, not for a known ordering anomaly.
         time.sleep(sample_delay)
         h2 = get_host_cpu_ticks()
         c2 = get_per_core_cpu_ticks()
@@ -107,7 +119,6 @@ def compute_cpu_usage(
                 source = "live_sample"
                 prev_cores = {int(c["core"]): c for c in cur_cores}
                 cur_cores = c2
-                cur_host = h2
                 cpu_telemetry["host_ticks"] = h2
                 cpu_telemetry["per_core_ticks"] = c2
 
@@ -124,13 +135,13 @@ def compute_cpu_usage(
     return {
         "source": source,
         "baseline_age_seconds": baseline_age,
+        "baseline_status": baseline_status,
         "user_pct": host_pcts["user_pct"] if host_pcts else None,
         "sys_pct": host_pcts["sys_pct"] if host_pcts else None,
         "idle_pct": host_pcts["idle_pct"] if host_pcts else None,
         "busy_pct": host_pcts["busy_pct"] if host_pcts else None,
         "cores": core_pcts,
     }
-
 
 def _parse_lsappinfo() -> Dict[int, Dict[str, Any]]:
     """Map PID -> {coalition_id, display_name, bundle_id} via lsappinfo list."""
@@ -268,7 +279,7 @@ def detect_runaway_cpu(
     cpu_coalition_threshold: float = 200.0,
     min_etime: int = 60,
 ) -> Dict[str, Any]:
-    """Identify sustained high-CPU processes and coalitions without auto-killing."""
+    """Identify high-CPU matches from this sample without auto-killing."""
     runaway_procs: List[Dict[str, Any]] = []
     for p in raw_procs:
         pid = int(p.get("pid", 0))
@@ -327,6 +338,26 @@ def detect_runaway_cpu(
         "processes": runaway_procs[:15],
         "coalitions": runaway_coalitions[:10],
     }
+
+
+def summarize_runaway_cpu(processes: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Report counts only when the current CPU census backs them."""
+    unknown = {"status": "unavailable", "count": None, "coalition_count": None}
+    sample = processes.get("runaway_cpu") if isinstance(processes, dict) else None
+    if not isinstance(sample, dict):
+        return unknown
+    status = sample.get("census_status")
+    if status == "partial":
+        return dict(unknown, status="partial")
+    if status != "observed":
+        return unknown  # missing/denied and old snapshots without provenance
+    count, coalition_count = sample.get("count"), sample.get("coalition_count")
+    total, total_coalitions = processes.get("total_processes"), processes.get("total_coalitions")
+    if (any(type(n) is not int for n in (count, coalition_count, total, total_coalitions))
+            or not 0 <= count <= total or not 0 <= coalition_count <= total_coalitions
+            or not 0 < total_coalitions <= total):
+        return unknown
+    return {"status": "observed", "count": count, "coalition_count": coalition_count}
 
 
 class _ObservedProcesses(dict):
@@ -410,6 +441,7 @@ def collect_processes(limit: int = 15, *, observe_quit: bool = False) -> Dict[st
     )
     raw_procs: List[Dict[str, Any]] = []
     groups: Dict[str, Dict[str, Any]] = {}
+    cpu_elapsed_parse_ok = True
 
     if rc == 0 and out:
         for ln in out.splitlines():
@@ -440,6 +472,8 @@ def collect_processes(limit: int = 15, *, observe_quit: bool = False) -> Dict[st
             instructions = int(rusage.get("ri_instructions", 0)) if rusage else 0
             cycles = int(rusage.get("ri_cycles", 0)) if rusage else 0
             etime_sec = parse_etime_seconds(etime_str)
+            if cpu_elapsed_parse_ok and not _CPU_CENSUS_ETIME_RE.fullmatch(etime_str):
+                cpu_elapsed_parse_ok = False
 
             coal = coalition_map.get(pid)
             if coal:
@@ -623,6 +657,13 @@ def collect_processes(limit: int = 15, *, observe_quit: bool = False) -> Dict[st
     ]
 
     runaway_cpu = detect_runaway_cpu(raw_procs, groups=groups)
+    # Reuse the existing ps acquisition qualification. A malformed age can
+    # look like zero seconds to the detector; do not display its totals.
+    if guard_sample_ok and cpu_elapsed_parse_ok:
+        runaway_cpu["census_status"] = "observed"
+    else:
+        runaway_cpu.update(census_status="partial" if raw_procs else "unavailable",
+                           count=None, coalition_count=None)
     orphans = find_orphan_candidates(raw_procs)
 
     # Single highest-RSS process label (matching v1 un-truncated alert style)

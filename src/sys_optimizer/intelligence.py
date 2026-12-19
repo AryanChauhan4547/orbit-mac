@@ -13,6 +13,7 @@ still goes through perf_plus cross-check gate only.
 """
 
 import json
+import math
 import os
 import re
 import time
@@ -157,8 +158,7 @@ def culprit_notification(name: str, mb: float, reason: str,
 def runaway_cpu(processes: Optional[Dict[str, Any]],
                 cpu_threshold: float = 150.0,
                 sustained_samples: int = 3) -> List[Dict[str, Any]]:
-    """Processes above threshold; caller supplies sustained history count
-    via row['sustained'] when available."""
+    """Existing advisory gate; its output alone does not prove duration."""
     out = []
     rows = (processes or {}).get("top_coalitions") or \
         (processes or {}).get("top_apps") or []
@@ -377,12 +377,18 @@ def intelligence_cycle(now: Optional[float] = None,
     drain = {"status": "insufficient_data"}
     tel = telemetry or {}
 
-    def _notify(title, body):
+    def _notify(title, body, event_key=None):
         nonlocal notified
         if not notify_fn:
             return
         try:
-            if notify_fn(title, body) is not False:
+            sender = getattr(notify_fn, "__dict__", {}).get("receipt") if event_key is not None else None
+            if callable(sender):
+                result = sender(title, body, event_key=event_key)
+                accepted = isinstance(result, dict) and result.get("status") == "accepted_by_notifier"
+            else:
+                accepted = notify_fn(title, body) is not False
+            if accepted:
                 notified += 1
         except Exception:
             pass  # fail-open: notification must never break the cycle
@@ -412,12 +418,18 @@ def intelligence_cycle(now: Optional[float] = None,
     state["ram_history"] = history
 
     for item in runaway_cpu(processes):
-        actions.append("runaway_cpu:{}".format(item["name"]))
-        _notify("Orbit: runaway CPU",
-                "{} at {:.0f}% CPU sustained. Notify-only: Orbit never "
-                "interrupts active work; check/restart it when "
-                "convenient.".format(item["name"],
-                                      float(item.get("cpu_pct") or 0)))
+        name, cpu = item["name"], float(item.get("cpu_pct") or 0)
+        actions.append("runaway_cpu:{}".format(name))
+        title = "Orbit: runaway CPU"
+        # Compatibility key only, never shown: keep the previous per-app
+        # cooldown identity when correcting the visible advice wording.
+        old_body = ("{} at {:.0f}% CPU sustained. Notify-only: Orbit never "
+                    "interrupts active work; check/restart it when convenient.").format(name, cpu)
+        key = title + "|" + re.sub(r"(?<![\w.])\d+(?:\.\d+)?\s*(MiB|GiB|MB|GB|%)", r"#\1", old_body, flags=re.I)
+        observed = (f"{name} at {cpu:.0f}% CPU in the reported process sample."
+                    if math.isfinite(cpu) else f"{name}: CPU reading unavailable.")
+        _notify(title, observed + " Notify-only: this advisory does not close any app. "
+                "Check it when convenient.", event_key=key)
 
     # Battery + storage samples from telemetry when present
     batt = tel.get("battery_pct")

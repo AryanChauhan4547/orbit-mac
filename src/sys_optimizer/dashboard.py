@@ -2,6 +2,7 @@
 
 import html
 import json
+import math
 import os
 import shutil
 import signal
@@ -280,6 +281,49 @@ def render_tui(snapshot: Dict[str, Any], width: Optional[int] = None) -> str:
         pass  # TUI must never crash on the adaptive summary
     lines.append(_c("1;36", "=" * w, col_on))
     return "\n".join(lines)
+
+
+_CPU_DISPLAY_FIELDS = frozenset(("cpu_pct", "cpu_busy_pct", "busy_pct",
+                                 "user_pct", "sys_pct", "idle_pct",
+                                 "cpu_user_pct", "cpu_sys_pct", "cpu_idle_pct"))
+
+
+def _json_cpu_view(value: Any) -> Any:
+    """Reuse input until a non-finite CPU value needs a local display null."""
+    changed = None
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in _CPU_DISPLAY_FIELDS and type(item) is float and not math.isfinite(item):
+                actual = None
+            elif isinstance(item, (dict, list, tuple)):
+                actual = _json_cpu_view(item)
+            else:
+                continue
+            if actual is not item:
+                if changed is None:
+                    changed = dict(value)
+                changed[key] = actual
+    elif isinstance(value, (list, tuple)):
+        for i, item in enumerate(value):
+            if isinstance(item, (dict, list, tuple)):
+                actual = _json_cpu_view(item)
+                if actual is not item:
+                    if changed is None:
+                        changed = list(value)
+                    changed[i] = actual
+    return value if changed is None else changed
+
+
+def _dashboard_cpu_view(snapshot: Dict[str, Any]) -> Dict[str, Any]:
+    view = snapshot
+    for key in ("cpu_usage", "processes", "top_apps"):
+        sample = snapshot.get(key)
+        display = _json_cpu_view(sample)
+        if display is not sample:
+            if view is snapshot:
+                view = dict(snapshot)
+            view[key] = display
+    return view
 
 
 def _safe_json_for_script(obj: Any) -> str:
@@ -608,8 +652,8 @@ def build_undo_center(manifests: Optional[List[Dict[str, Any]]],
 _ACTION_EXPLANATIONS = (
     ("ram_leak_suspect", "An app's memory kept growing across cycles; "
      "Orbit notified only, nothing was closed."),
-    ("runaway_cpu", "An app held very high CPU across cycles; "
-     "Orbit notified only, nothing was killed."),
+    ("runaway_cpu", "Orbit flagged CPU usage in a reported process sample. "
+     "This advisory does not establish duration or stop a process."),
     ("battery_drain_anomaly", "Battery drained faster than the learned "
      "baseline; recorded for review."),
     ("emergency_stop", "Emergency stop was active, so automatic "
@@ -1518,6 +1562,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const UNAVAIL = "unavailable";
   const showV = (v, suffix="") => (v === null || v === undefined || v === "") ? UNAVAIL : String(v) + suffix;
+  const cpuPct = v => Number.isFinite(v) && v >= 0 ? v.toFixed(1) + "%" : UNAVAIL;
   const showBool = (v, on="ON", off="OFF") => (v === null || v === undefined) ? UNAVAIL : (v ? on : off);
   const fmtBytes = (b) => {
     if (b === null || b === undefined || Number.isNaN(Number(b))) return UNAVAIL;
@@ -1786,7 +1831,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
     document.getElementById("ov-procs-body").innerHTML = (procs.top_coalitions || []).slice(0, 8).map(p => `
       <tr><td>${esc(p.name)}</td><td><span class="pill">${esc(p.category)}</span></td><td class="mono">${p.procs}</td>
-      <td class="mono">${Number(p.phys_footprint_mb || 0).toFixed(1)} MiB</td><td class="mono">${Number(p.rss_mb || 0).toFixed(1)} MiB</td><td class="mono">${Number(p.cpu_pct || 0).toFixed(1)}%</td></tr>
+      <td class="mono">${Number(p.phys_footprint_mb || 0).toFixed(1)} MiB</td><td class="mono">${Number(p.rss_mb || 0).toFixed(1)} MiB</td><td class="mono">${cpuPct(p.cpu_pct)}</td></tr>
     `).join("");
 
     const guard = s.ram_guard_decisions || {};
@@ -1824,15 +1869,20 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     renderAdaptive();
 
     // 2. Resources & Disk I/O
+    const cpuBaseline = cpuUse.baseline_status === "not_earlier" ? "Unavailable — stored baseline not earlier than sample" :
+      (cpuUse.baseline_status === "timestamp_unverified" ? "Unavailable — CPU timestamp unverified" :
+      (cpuUse.source === "sqlite_baseline" && Number.isInteger(cpuUse.baseline_age_seconds) ?
+        `Stored baseline (age ${cpuUse.baseline_age_seconds}s)` : showV(cpuUse.source)));
     document.getElementById("perf-cpu-meta").innerHTML =
-      kv("User / Sys / Idle", `${cpuUse.user_pct ?? "—"}% / ${cpuUse.sys_pct ?? "—"}% / ${cpuUse.idle_pct ?? "—"}%`) +
+      kv("User / Sys / Idle", `${cpuPct(cpuUse.user_pct)} / ${cpuPct(cpuUse.sys_pct)} / ${cpuPct(cpuUse.idle_pct)}`) +
       kv("Load Avg (1/5/15m)", loadTxt) +
-      kv("Baseline Source", `${cpuUse.source || "—"} (age ${cpuUse.baseline_age_seconds ?? "—"}s)`);
-    document.getElementById("perf-cores").innerHTML = (cpuUse.cores || []).map(c => {
-      const bp = c.busy_pct ?? 0;
-      return `<div style="margin-bottom:5px;"><div style="display:flex;justify-content:space-between;font-size:11.5px;"><span>Core ${c.core}</span><span class="mono">${c.busy_pct !== undefined ? c.busy_pct.toFixed(1) + "%" : "—"}</span></div>
-        <div class="bar-track" style="height:5px;margin:2px 0;"><div class="bar-fill" style="width:${bp}%;background:var(--accent-2);"></div></div></div>`;
-    }).join("");
+      kv("Baseline Source", cpuBaseline);
+    document.getElementById("perf-cores").innerHTML = (Array.isArray(cpuUse.cores) ? cpuUse.cores : []).filter(c => c && Number.isInteger(c.core)).map(c => {
+      const bp = c.busy_pct;
+      const known = Number.isFinite(bp) && bp >= 0 && bp <= 100;
+      return `<div style="margin-bottom:5px;"><div style="display:flex;justify-content:space-between;font-size:11.5px;"><span>Core ${c.core}</span><span class="mono">${known ? bp.toFixed(1) + "%" : UNAVAIL}</span></div>
+        ${known ? `<div class="bar-track" style="height:5px;margin:2px 0;"><div class="bar-fill" style="width:${bp}%;background:var(--accent-2);"></div></div>` : ""}</div>`;
+    }).join("") || "<div class='kpi-sub'>Per-core CPU evidence unavailable</div>";
     const vmp = (mem.vm_stat || {}).pages || {};
     document.getElementById("res-vm-pages").innerHTML =
       kv("Page Size", (mem.vm_stat || {}).page_size ? `${mem.vm_stat.page_size} B (observed)` : "unavailable") +
@@ -1857,14 +1907,17 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       `<div class="kpi-sub" style="margin-bottom:6px;">Top Logical Disk Writes (Mach rusage)</div>` +
       ((procs.top_io || []).slice(0, 6).map(x => kv(x.name, `${x.logical_writes_mb} MiB writes (${x.pageins} pageins)`)).join("") || "<div class='kpi-sub'>None recorded</div>") +
       `<div class="kpi-sub" style="margin:10px 0 6px;">Top Billed Energy Coalitions</div>` +
-      ((procs.top_energy || []).slice(0, 6).map(x => kv(x.name, `energy=${x.billed_energy}, CPU=${x.cpu_pct}%`)).join("") || "<div class='kpi-sub'>None recorded</div>");
+      ((procs.top_energy || []).slice(0, 6).map(x => kv(x.name, `energy=${x.billed_energy}, CPU=${cpuPct(x.cpu_pct)}`)).join("") || "<div class='kpi-sub'>None recorded</div>");
     const runCpu = procs.runaway_cpu || {};
-    const orphans = procs.orphan_candidates || [];
+    const cpuEvidence = DATA.runaway_cpu_evidence || {};
+    const observedCpu = cpuEvidence.status === "observed";
+    const orphans = observedCpu && Array.isArray(procs.orphan_candidates) ? procs.orphan_candidates : [];
     document.getElementById("proc-runaway-orphans").innerHTML =
-      kv("Runaway Processes (>=90% CPU)", String(runCpu.count || 0)) +
-      kv("Runaway Coalitions (>=200% CPU)", String(runCpu.coalition_count || 0)) +
-      (runCpu.processes || []).slice(0, 5).map(p => kv(`PID ${p.pid} (${p.name})`, `${p.cpu_pct}% CPU, ${p.phys_footprint_mb} MiB${p.protected ? " [protected]" : ""}`)).join("") +
-      kv("Allowlisted Orphans (ppid=1)", String(orphans.length)) +
+      kv("CPU process census", observedCpu ? "Observed at snapshot" : (cpuEvidence.status === "partial" ? "Incomplete — totals unavailable" : UNAVAIL)) +
+      kv("Runaway Processes (>=90% CPU)", showV(cpuEvidence.count)) +
+      kv("Runaway Coalitions (>=200% CPU)", showV(cpuEvidence.coalition_count)) +
+      (observedCpu && Array.isArray(runCpu.processes) ? runCpu.processes.slice(0, 5).map(p => kv(`PID ${p.pid} (${p.name})`, `${p.cpu_pct}% CPU, ${p.phys_footprint_mb} MiB${p.protected ? " [protected]" : ""}`)).join("") : "") +
+      kv("Allowlisted Orphans (ppid=1)", observedCpu ? String(orphans.length) : UNAVAIL) +
       orphans.slice(0, 5).map(o => kv(`PID ${o.pid}`, o.command)).join("");
 
     // 4. Storage
@@ -2166,10 +2219,10 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
           <strong>${esc(r.title)}</strong>
           <span class="pill ${r.priority === "high" ? "bad" : (r.priority === "medium" ? "warn" : "good")}">${esc(r.priority)} • risk:${esc(r.risk)}</span>
         </div>
-        <div class="kpi-sub" style="margin-top:4px;">${esc(r.detail)} &bull; Impact: ${esc(r.estimated_savings)}</div>
+        <div class="kpi-sub" style="margin-top:4px;">${esc(r.detail)} &bull; Potential effect (not measured): ${esc(r.estimated_savings)}</div>
         ${cliAction(r.command, "Copy Command")}
       </div>
-    `).join("") || "<div class='kpi-sub'>System optimal — no pending recommendations.</div>";
+    `).join("") || "<div class='kpi-sub'>No recommendations for this snapshot.</div>";
 
     // 18. Alerts, Approvals, Plugins & Copilot
     renderAlerts();
@@ -2206,7 +2259,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         <td>${esc(p.name)}</td><td><span class="pill">${esc(p.category)}</span></td>
         <td class="mono">${p.procs}</td><td class="mono">${Number(p.phys_footprint_mb || 0).toFixed(1)}</td>
         <td class="mono">${Number(p.rss_mb || 0).toFixed(1)}</td><td class="mono">${Number(p.logical_writes_mb || 0).toFixed(1)}</td>
-        <td class="mono">${p.billed_energy ?? 0}</td><td class="mono">${Number(p.cpu_pct || 0).toFixed(1)}%</td>
+        <td class="mono">${p.billed_energy ?? 0}</td><td class="mono">${cpuPct(p.cpu_pct)}</td>
       </tr>
     `).join("") : "<tr><td colspan='8' class='kpi-sub'>No process coalitions in snapshot / matching filter</td></tr>";
   }
@@ -2746,12 +2799,15 @@ def generate_dashboard_html(
 ) -> str:
     """Build self-contained offline 18-section dark-mode HTML dashboard (zero CDNs, zero file:// fetch)."""
     from sys_optimizer.hardware_env import sleep_wake_evidence
+    from sys_optimizer.resources import summarize_runaway_cpu
 
-    hist = history_data or {"telemetry": [], "cleanup_events": []}
+    snapshot = _dashboard_cpu_view(snapshot)
+    hist = _json_cpu_view(history_data or {"telemetry": [], "cleanup_events": []})
     interval = refresh_interval_sec or DASHBOARD_REFRESH_INTERVAL_SEC
     sw = snapshot.get("sleep_wake")
     payload = {
         "sleep_wake_evidence": sleep_wake_evidence(sw.get("log_analysis") if isinstance(sw, dict) else None),
+        "runaway_cpu_evidence": summarize_runaway_cpu(snapshot.get("processes")),
         "snapshot": snapshot,
         "history": hist,
         "dashboard_meta": _dashboard_meta(
