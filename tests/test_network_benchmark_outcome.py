@@ -20,11 +20,11 @@ MEASUREMENT = json.dumps({"dl_throughput": 250000000, "ul_throughput": 50000000,
                           "responsiveness": 920})
 
 
-def fixture_cli_result(home, writable=True):
+def fixture_cli_result(home, writable=True, measure=None):
     """Exercise the CLI with a harmless measurement stub and a real, isolated test DB."""
     home = Path(home)
     path = str(home / "fixture.db")
-    measured = network.run_network_quality_on_demand
+    measured = measure or network.run_network_quality_on_demand
 
     def connect():
         conn = core.open_writer_db(path)
@@ -99,6 +99,14 @@ class BenchmarkPersistenceTests(unittest.TestCase):
         self.assertTrue(out["measured"])
         self.assertFalse(out["saved"])
         self.assertIsNone(core.get_cached(self.conn, network._KV_NET_LAST_BENCH_KEY))
+
+    def test_interrupted_cache_write_rolls_back_even_on_cancellation(self):
+        with mock.patch.object(network, "set_cached", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.measure(self.conn)
+        self.assertFalse(self.conn.in_transaction)
+        self.conn.commit()
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM benchmark_runs").fetchone()[0], 0)
 
     def test_explicit_transaction_is_finished_in_python_autocommit_mode(self):
         opts = {"autocommit": True} if sys.version_info >= (3, 12) else {"isolation_level": None}
@@ -176,6 +184,18 @@ class NetworkBenchmarkApiTests(unittest.TestCase):
         self.assertFalse(result["saved"])
         self.assertNotEqual(args[0], 0)
         self.assertEqual(result["result"]["network_quality"]["download_mbps"], 250.0)
+
+    def test_cli_does_not_commit_unconfirmed_work_during_cleanup(self):
+        def leave_unconfirmed(rw_conn, **kwargs):
+            rw_conn.execute("BEGIN")
+            core.set_cached(rw_conn, "fixture_partial", 3600, {"partial": True})
+            return {"ok": True, "measured": True, "saved": False}
+
+        code, _, _ = fixture_cli_result(self.home, measure=leave_unconfirmed)
+        self.assertNotEqual(code, 0)
+        conn = sqlite3.connect(self.home / "fixture.db")
+        self.addCleanup(conn.close)
+        self.assertIsNone(conn.execute("SELECT 1 FROM kv_cache WHERE key='fixture_partial'").fetchone())
 
     def test_real_commit_cli_and_api_report_measured_and_saved(self):
         args = fixture_cli_result(self.home)

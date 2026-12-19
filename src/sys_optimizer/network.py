@@ -1029,14 +1029,21 @@ def run_network_quality_on_demand(
         # We explicitly started the transaction. Python 3.12+ connection.commit
         # and .rollback are no-ops under autocommit=True, even after SQL BEGIN.
         rw_conn.execute("COMMIT")
+        started = False
     except (sqlite3.Error, OSError, ValueError, TypeError):
+        return dict(result, save_error="benchmark_persistence_failed")
+    finally:
+        # Cancellation and unexpected exceptions must not strand partial
+        # writes for an unrelated caller's later commit. This transaction
+        # was locally started; never roll back a pre-existing transaction.
         if started:
             try:
                 if rw_conn.in_transaction:
                     rw_conn.execute("ROLLBACK")
             except sqlite3.Error:
-                pass
-        return dict(result, save_error="benchmark_persistence_failed")
+                # If rollback itself failed, discard the transaction's
+                # connection rather than let a later cleanup commit it.
+                rw_conn.close()
     return dict(result, saved=True, benchmark_run_id=run_id)
 
 

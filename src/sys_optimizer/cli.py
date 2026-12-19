@@ -3234,7 +3234,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(log_line)
         return 0
     finally:
-        close_writer_db(conn)
+        if mode == "network_quality" and conn is not None:
+            # The benchmark owns and verifies its own explicit commit.
+            # close_writer_db() also commits pending writes; never let
+            # that convert a cancelled or partial benchmark into a record.
+            conn.close()
+        else:
+            close_writer_db(conn)
         if py_lfd is not None:
             # Closing the descriptor releases this process's POSIX and BSD locks.
             try:
