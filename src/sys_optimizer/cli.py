@@ -64,8 +64,7 @@ def _startup_journal_recovery(cfg=None) -> Dict[str, Any]:
         stage = _pp.recover_pending_dup_stage(dry_run=True)
         if stage["reason"] == "no_pending":
             return rec
-        from sys_optimizer.core import destructive_blocked_reason
-        blocked = destructive_blocked_reason(cfg)
+        blocked = _pp._duplicate_restore_blocked(cfg)
         if not stage["ok"] or blocked:
             return dict(rec, status="stage_recovery_paused", unresolved=1,
                         duplicate_staging=stage["reason"], safety_gate=blocked)
@@ -120,7 +119,7 @@ def _auto_actions_paused(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
             return state
         # Unsupported macOS => safe mode (hardening_cycle also persists
         # the safe-mode file; checking here pauses this very cycle too).
-        if not _hard.macos_compatibility().get("supported"):
+        if _hard.macos_compatibility().get("supported") is not True:
             state.update(paused=True, safe_mode=True,
                          reason="safe_mode_macos_incompatible")
             return state

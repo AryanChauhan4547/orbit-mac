@@ -13,6 +13,8 @@ import test_duplicate_similarity_policy as similarity_fixtures
 
 class ExactDuplicateJournal(unittest.TestCase):
     def setUp(self):
+        compat = mock.patch.object(hardening, "macos_compatibility", return_value={"supported": True})
+        compat.start(); self.addCleanup(compat.stop)  # synthetic supported-platform control
         self.fixture = similarity_fixtures.SimilarityPolicy()
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
@@ -236,3 +238,16 @@ class ExactDuplicateJournal(unittest.TestCase):
         self.assertFalse(out["ok"]); self.assertEqual(out["reason"], "stage_commit_data_unverified")
         self.assertTrue(self.pending.exists())
         self.assertEqual(self.original.read_text(),"new file"); self.assertEqual(staged.read_text(),"new contents in staged path")
+
+    def test_unsupported_or_unknown_platform_never_mutates_a_pending_stage(self):
+        prepared = self.fail_at_final()
+        staged = Path(prepared["planned"][0]["to"])
+        for support in (False, None, "yes"):
+            with self.subTest(supported=support), mock.patch.object(
+                    hardening,"macos_compatibility",return_value={"supported":support}):
+                self.assertTrue(self.recover(dry=True)["ok"])
+                res = self.recover()
+                self.assertFalse(res["ok"]); self.assertEqual(res["reason"],"stage_recovery_paused")
+                self.assertTrue(staged.is_file()); self.assertTrue(self.pending.is_file())
+                self.assertFalse(self.original.exists())
+        self.assertTrue(self.recover()["ok"])

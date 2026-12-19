@@ -2623,6 +2623,18 @@ def _read_dup_intent(path, home, trash):
     return data
 
 
+def _duplicate_restore_blocked(cfg=None):
+    try:
+        from sys_optimizer.cli import _auto_actions_paused
+        shared = _auto_actions_paused(cfg)
+        if not isinstance(shared, dict) or shared.get("paused") is not False:
+            return ((shared.get("reason") if isinstance(shared, dict) else None)
+                    or "recovery_safety_unverified")
+        return _destructive_blocked(cfg)
+    except Exception:
+        return "recovery_safety_unverified"
+
+
 def recover_pending_dup_stage(undo_dir=UNDO_DIR, home=HOME, trash_dir=None, dry_run=False, cfg=None):
     """Resolve only this writer's persistent exact-copy intents. Never replace a path."""
     pending = os.path.join(undo_dir, DUP_STAGE_PENDING)
@@ -2640,6 +2652,9 @@ def recover_pending_dup_stage(undo_dir=UNDO_DIR, home=HOME, trash_dir=None, dry_
         return dict(result, ok=False, unresolved=1, reason="stage_journal_unavailable")
     if dry_run:
         return dict(result, reason="would_check_stage", pending=len(data["planned"]))
+    blocked = _duplicate_restore_blocked(cfg)
+    if blocked:
+        return dict(result, ok=False, unresolved=1, reason="stage_recovery_paused", safety_gate=blocked)
     final = os.path.join(undo_dir, "dup-undo-" + data["batch"] + ".json")
     if data.get("stage_status") == "verified" and _same_dup_journal(pending, final):
         if not _published_stage_matches(data):
@@ -2672,7 +2687,7 @@ def recover_pending_dup_stage(undo_dir=UNDO_DIR, home=HOME, trash_dir=None, dry_
                 raise ValueError("staged_item_unverified")
             if not os.path.isdir(os.path.dirname(orig)):
                 raise ValueError("original_parent_missing")
-            blocked = _destructive_blocked(cfg)
+            blocked = _duplicate_restore_blocked(cfg)
             if blocked:
                 raise ValueError("recovery_paused:" + str(blocked))
             _rename_dup_restore_exclusive(stage, orig)
