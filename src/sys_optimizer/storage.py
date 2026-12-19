@@ -1159,8 +1159,11 @@ def perform_heavy_cleanup(
         "pg_rotated": pg_rotated,
         "cache_count": cache_count,
         "pm_pruned": pm_pruned,
-        "bytes_reclaimed": bytes_reclaimed,
-        "bytes_reclaimed_human": format_bytes(bytes_reclaimed),
+        "dry_run": dry_run,
+        "eligible_bytes": bytes_reclaimed if dry_run else None,
+        "eligible_bytes_human": format_bytes(bytes_reclaimed) if dry_run else None,
+        "bytes_reclaimed": 0 if dry_run else bytes_reclaimed,
+        "bytes_reclaimed_human": format_bytes(0 if dry_run else bytes_reclaimed),
         "actions": actions,
         "messages": messages,
         "events": events,
@@ -1443,7 +1446,8 @@ def _rotate_launchd_stderr_log(log_path: str = _LAUNCHD_STDERR_LOG, dry_run: boo
             return {"rotated": False, "bytes_reclaimed": 0}
         saved = max(0, int(lst.st_size) - _LAUNCHD_STDERR_KEEP_BYTES)
         if dry_run:
-            return {"rotated": True, "dry_run": True, "bytes_reclaimed": saved}
+            return {"rotated": False, "eligible": True, "dry_run": True,
+                    "eligible_bytes": saved, "bytes_reclaimed": 0}
         with open(log_path, "r+b") as f:
             f.seek(-_LAUNCHD_STDERR_KEEP_BYTES, os.SEEK_END)
             tail_data = f.read(_LAUNCHD_STDERR_KEEP_BYTES)
@@ -1706,9 +1710,11 @@ def run_autonomous_housekeeping(
     # Cap launchd-stderr.log in-place (max 1 MiB) when operating on default ORBIT logs
     if allowlist is None:
         rot = _rotate_launchd_stderr_log(dry_run=dry_run)
-        if rot.get("rotated") and rot.get("bytes_reclaimed", 0) > 0:
-            bytes_reclaimed += int(rot["bytes_reclaimed"])
-            by_scope["launchd_stderr_rotate"] = {"files": 1, "bytes": int(rot["bytes_reclaimed"])}
+        rotated = (rot.get("eligible") if dry_run else rot.get("rotated"))
+        rotated_bytes = int(rot.get("eligible_bytes" if dry_run else "bytes_reclaimed") or 0)
+        if rotated and rotated_bytes > 0:
+            bytes_reclaimed += rotated_bytes
+            by_scope["launchd_stderr_rotate"] = {"files": 1, "bytes": rotated_bytes}
             target_scope.append("launchd_stderr_rotate")
 
     # Build ordered list of (root_path, age_sec, scope_tag, recursive)
@@ -1889,8 +1895,10 @@ def run_autonomous_housekeeping(
         "profile": profile,
         "tier": tier,
         "dry_run": dry_run,
-        "files_deleted": len(deleted_files),
-        "bytes_reclaimed": bytes_reclaimed,
+        "eligible_files": len(deleted_files) if dry_run else None,
+        "eligible_bytes": bytes_reclaimed if dry_run else None,
+        "files_deleted": 0 if dry_run else len(deleted_files),
+        "bytes_reclaimed": 0 if dry_run else bytes_reclaimed,
         "skipped_count": sum(skipped_reasons.values()),
         "skipped_reasons": skipped_reasons,
         "target_scope": target_scope,

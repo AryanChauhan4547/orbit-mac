@@ -191,8 +191,8 @@
         <span class="tag tag-info" title="Cleanup profile is configurable (ORBIT_CLEANUP_PROFILE); see config">HOUSEKEEPING</span>
       </div>
       <div class="kpi mono" id="sto-reclaimed">unavailable</div>
-      <div class="sub" id="sto-sub">Total recorded bytes reclaimed by housekeeping rules (all history).</div>
-      <div class="kv"><span>Real Deletion Events</span><span id="sto-del-cnt" class="mono">unavailable</span></div>
+      <div class="sub" id="sto-sub">Recorded bytes removed or truncated by housekeeping (all history), not a measured volume gain.</div>
+      <div class="kv"><span>Recorded Cleanup Events</span><span id="sto-del-cnt" class="mono">unavailable</span></div>
       <div class="kv"><span>APFS Free Space</span><span id="sto-free" class="mono">—</span></div>
       <div class="sub mono" style="font-size:10.5px;">Default allowlist: sys-optimizer tmp • logs • ~/.cache/sys-optimizer</div>
     </div>
@@ -536,8 +536,8 @@ function renderSnapshot(s) {
   document.getElementById("sto-del-cnt").textContent = showVal(delCnt);
   document.getElementById("sto-sub").textContent = delCnt == null
     ? "Cleanup history unavailable."
-    : (delCnt > 0 ? "Recorded housekeeping deletions (all history)."
-       : "No recorded housekeeping deletions yet" + (st ? ` (governor: ${st})` : "") + ".");
+    : (delCnt > 0 ? "Recorded bytes removed or truncated (all history), not a measured volume gain."
+       : "No recorded applied housekeeping events yet" + (st ? ` (governor: ${st})` : "") + ".");
   document.getElementById("sto-free").textContent = disk.avail_gib != null
     ? `${disk.avail_gib} GiB${disk.capacity_pct != null ? " (" + disk.capacity_pct + "% used)" : " (capacity unavailable)"}` : UNAVAIL;
 

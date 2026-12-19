@@ -265,10 +265,13 @@ class LoopHarness(unittest.TestCase):
         self.assertGreater(journal["unresolved"], 0)
 
     def test_housekeeping_tags_its_actual_free_disk_observations(self):
-        self.run_cycle(housekeeping_result={"files_deleted": 1, "bytes_reclaimed": 50,
+        line = self.run_cycle(housekeeping_result={"ok": True, "dry_run": False,
+                                            "files_deleted": 1, "bytes_reclaimed": 50,
                                             "free_disk_before_bytes": 150,
                                             "free_disk_after_bytes": 100,
                                             "memory_optimization": {}})
+        self.assertIn("hk_removed:50bytes", line)
+        self.assertIn("hk_volume_delta:-50bytes", line)
         obs = resources.record_m5_effectiveness.call_args.args
         self.assertEqual((obs[3]["metric"], obs[3]["value"]), ("disk_free_bytes", 150))
         self.assertEqual((obs[4]["metric"], obs[4]["value"]), ("disk_free_bytes", 100))

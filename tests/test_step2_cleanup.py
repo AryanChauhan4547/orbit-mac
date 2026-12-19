@@ -67,7 +67,8 @@ class TestStep2StorageMemory(unittest.TestCase):
             dry_run=True,
             now_epoch=self.now,
         )
-        self.assertEqual(res["files_deleted"], 2)
+        self.assertEqual((res["eligible_files"], res["eligible_bytes"]), (2, 200))
+        self.assertEqual((res["files_deleted"], res["bytes_reclaimed"]), (0, 0))
         self.assertEqual(len(os.listdir(self.allow)), 5)
 
     def test_06_sqlite_cleanup_events_min_interval_and_kv_prune(self):

@@ -908,16 +908,16 @@ def auto_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
                 max_total_bytes=due["budget_bytes"] or AUTO_CLEAN_BUDGET_BYTES)
         else:
             applied = apply_fn(manifest, confirm=True, now=now)
-        result["applied"] = applied
-        staged = int(applied.get("staged_bytes") or 0)
+        # This path only stages cache entries on the same volume. Derive
+        # evidence from verified per-item moves, never an old adapter's
+        # "freed" field or the estimated size in the proposed manifest.
+        staged = sum(row["size_bytes"] for row in (applied.get("moved") or [])
+                     if isinstance(row, dict) and row.get("state") == "verified"
+                     and (row.get("postcheck") or {}).get("ok") is True
+                     and type(row.get("size_bytes")) is int and row["size_bytes"] > 0)
+        result["applied"] = dict(applied, staged_bytes=staged, freed_bytes=0)
         if staged > 0:
             result["actions"].append("auto_clean_staged:{}bytes".format(staged))
-        freed = int(applied.get("freed_bytes") or 0)
-        if freed > 0:
-            result["actions"].append(
-                "auto_clean:{:.1f}GB".format(freed / 1024 ** 3)
-                if freed >= 1024 ** 3 else
-                "auto_clean:{}MB".format(freed // (1024 ** 2)))
     elif tier_a:
         result["actions"].append(
             "auto_clean_report:{}MB".format(
@@ -1009,13 +1009,13 @@ def _save_state(path, state):
 
 def build_weekly_summary(log_lines: Sequence[str],
                          pending_approvals: int = 0) -> Dict[str, Any]:
-    freed_mb = 0.0
+    # A live volume's free-space delta alone cannot establish causation.
+    # The old auto_clean/dup_clean values mixed estimates with Trash moves.
+    duplicate_counts = {k: {m: 0 for m in ("planned_files", "planned_bytes", "staged_files", "staged_bytes")}
+                        for k in ("exact", "image")}
+    cache_staged = cleanup_bytes = observed_delta = delta_samples = legacy_events = 0
     ram_alerts = 0
     ram_quits = []
-    dup_files = 0
-    dup_mb = 0.0
-    dup_img_files = 0
-    dup_img_mb = 0.0
     sec_alerts = 0
     sec_quarantines = []
     sec_by_cat: Dict[str, int] = {}
@@ -1025,24 +1025,35 @@ def build_weekly_summary(log_lines: Sequence[str],
     frees, batts = [], []
     auto_actions = 0
     for ln in log_lines or []:
-        m = re.search(r"auto_clean:([0-9.]+)(GB|MB)", ln)
-        if m:
-            freed_mb += float(m.group(1)) * (1024 if m.group(2) == "GB" else 1)
-            auto_actions += 1
+        # Restrict accounting to the actions field, not a filename or note.
+        field = re.search(r"(?:^|\|)\s*actions=([^|]*)", ln)
+        for token in (field.group(1).strip().split(",") if field else ()):
+            token = token.strip()
+            if re.fullmatch(r"(?:auto_clean|dup_clean|dup_img_clean):.+", token):
+                legacy_events += 1
+                continue
+            m = re.fullmatch(r"dup_(plan|staged):(exact|image):([0-9]+)files:([0-9]+)bytes", token)
+            if m:
+                status = "planned" if m[1] == "plan" else "staged"
+                duplicate_counts[m[2]][status + "_files"] += int(m[3])
+                duplicate_counts[m[2]][status + "_bytes"] += int(m[4])
+            m = re.fullmatch(r"auto_clean_staged:([0-9]+)bytes", token)
+            if m:
+                cache_staged += int(m[1])
+                auto_actions += 1
+            m = re.fullmatch(r"hk_removed:([0-9]+)bytes", token)
+            if m:
+                cleanup_bytes += int(m[1])
+            m = re.fullmatch(r"hk_volume_delta:(-?[0-9]+)bytes", token)
+            if m:
+                observed_delta += int(m[1])
+                delta_samples += 1
         if "ram_guard_alert:" in ln:
             ram_alerts += 1
         m = re.search(r"ram_guard_quit:([^:]+):([0-9]+)MB", ln)
         if m:
             ram_quits.append({"name": m.group(1),
                               "mb": int(m.group(2))})
-        m = re.search(r"dup_clean:([0-9]+)files:([0-9.]+)(GB|MB)", ln)
-        if m:
-            dup_files += int(m.group(1))
-            dup_mb += float(m.group(2)) * (1024 if m.group(3) == "GB" else 1)
-        m = re.search(r"dup_img_clean:([0-9]+):([0-9.]+)(GB|MB)", ln)
-        if m:
-            dup_img_files += int(m.group(1))
-            dup_img_mb += float(m.group(2)) * (1024 if m.group(3) == "GB" else 1)
         m = re.search(r"sec_alert:([^:]+):", ln)
         if m:
             sec_alerts += 1
@@ -1069,7 +1080,12 @@ def build_weekly_summary(log_lines: Sequence[str],
     top = sorted(culprits.items(), key=lambda kv: kv[1], reverse=True)[:3]
     return {
         "log_entries": len(log_lines or []),
-        "space_freed_mb": round(freed_mb, 1),
+        # Kept for older readers; the legacy log cannot prove attributed
+        # physical capacity gained (logical removals and reversible moves differ).
+        "space_freed_mb": None,
+        "storage": {"cache_staged_bytes": cache_staged, "recorded_cleanup_bytes": cleanup_bytes,
+                    "observed_volume_delta_bytes": observed_delta if delta_samples else None,
+                    "volume_delta_samples": delta_samples, "legacy_unverified_events": legacy_events},
         "auto_clean_runs": auto_actions,
         "top_culprits": [{"name": k, "times": v} for k, v in top],
         "free_ram_pct": {"first": frees[0] if frees else None,
@@ -1079,10 +1095,11 @@ def build_weekly_summary(log_lines: Sequence[str],
                         "last": batts[-1] if batts else None},
         "ram_guard": {"alerts": ram_alerts, "apps_quit": ram_quits,
                       "quit_mb_total": sum(q["mb"] for q in ram_quits)},
-        "duplicates": {"exact_files": dup_files,
-                       "exact_freed_mb": round(dup_mb, 1),
-                       "image_files": dup_img_files,
-                       "image_freed_mb": round(dup_img_mb, 1)},
+        "duplicates": {**{kind + "_" + field: value for kind, counts in duplicate_counts.items()
+                           for field, value in counts.items()},
+                       "exact_files": duplicate_counts["exact"]["staged_files"],
+                       "image_files": duplicate_counts["image"]["staged_files"],
+                       "exact_freed_mb": None, "image_freed_mb": None},
         "security": {"alerts": sec_alerts,
                      "alerts_by_category": sec_by_cat,
                      "quarantined": sec_quarantines,
@@ -1127,8 +1144,8 @@ def weekly_summary_cycle(now: float, log_lines: Sequence[str],
         path = None
     if notify_fn:
         notify_fn("Orbit weekly summary",
-                  "Freed {}MB, top culprit {}, pending approvals {}.".format(
-                      summary["space_freed_mb"],
+                  "Recorded cleanup: {} bytes removed or truncated; top culprit {}, pending approvals {}.".format(
+                      summary["storage"]["recorded_cleanup_bytes"],
                       (summary["top_culprits"][0]["name"]
                        if summary["top_culprits"] else "none"),
                       summary["pending_approvals"]))
@@ -2443,7 +2460,7 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
                    or bool(blocked))
     img_report = list(img_remove)
     if not visual_auto and not report_only:
-        img_remove, img_bytes = [], 0
+        img_remove = []  # retain the estimated plan size, not an applied size
     # Audio/video/document similarity: REPORT ONLY, never auto-delete.
     # Wired into the weekly cycle so it is integrated, not standalone.
     similar_groups = []
@@ -2466,18 +2483,11 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
               "visual_auto": visual_auto, "first_run_report_only": first_run,
               "images_hashed": hashed_count,
               "image_decode_available": hashed_count > 0 or not images,
-              "actions": []}
-    def fmt(n, b, prefix):
-        size = ("{:.1f}GB".format(b / 1024 ** 3) if b >= 1024 ** 3
-                else "{}MB".format(b // (1024 ** 2)))
-        return "{}:{}:{}".format(prefix, n, size) if prefix.endswith("img_clean") \
-            else "{}:{}files:{}".format(prefix, n, size)
-    if exact_remove:
-        result["actions"].append(
-            fmt(len(exact_remove), exact_bytes, "dup_clean"))
-    if img_remove:
-        result["actions"].append(
-            fmt(len(img_remove), img_bytes, "dup_img_clean"))
+              "staged_bytes": 0, "freed_bytes": 0, "actions": []}
+    for kind, rows, size in (("exact", exact_remove, exact_bytes),
+                             ("image", img_report, img_bytes)):
+        if rows:
+            result["actions"].append("dup_plan:{}:{}files:{}bytes".format(kind, len(rows), size))
     if (exact_remove or img_remove) and not report_only:
         trash_dir = trash_dir or os.path.join(HOME, ".Trash")
         moved, errors, skips = [], [], []
@@ -2528,6 +2538,12 @@ def dup_clean_cycle(now: Optional[float] = None, cfg: Optional[Dict] = None,
                                                       []),
                        "restore": "Move each 'to' back to 'from'."},
                       fh, indent=2)
+        for label, stored_kind in (("exact", "exact"), ("image", "image_visual")):
+            staged = [entry for entry in moved if entry["kind"] == stored_kind]
+            if staged:
+                size = sum(entry["size_bytes"] for entry in staged)
+                result["staged_bytes"] += size
+                result["actions"].append("dup_staged:{}:{}files:{}bytes".format(label, len(staged), size))
         result["moved"] = moved
         result["errors"] = errors
         result["undo_manifest"] = undo_path

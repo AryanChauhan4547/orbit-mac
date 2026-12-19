@@ -2161,8 +2161,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(f"Governor State        : {gov_snap.get('state')} (power={sigs.get('power_source')}, batt={sigs.get('battery_pct')}%)")
                     print(f"Housekeeping Tier     : {hk_tier.get('tier') or 'DEFERRED'} ({hk_tier.get('reason')})")
                     print(
-                        f"Eligible Cache Files  : {cache_preview['files_deleted']} files "
-                        f"({format_bytes(cache_preview['bytes_reclaimed'])}) across {len(cache_preview.get('target_scope') or [])} scopes"
+                        f"Eligible Cache Files  : {cache_preview['eligible_files']} files "
+                        f"({format_bytes(cache_preview['eligible_bytes'])}) across {len(cache_preview.get('target_scope') or [])} scopes"
                     )
                     for sc_name, sc_stat in sorted((cache_preview.get("by_scope") or {}).items()):
                         print(f"  - {sc_name}: {sc_stat['files']} files ({format_bytes(sc_stat['bytes'])})")
@@ -2888,8 +2888,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 include_dev_caches=True,
                 tier=hk_tier["tier"],
             )
-            if hk_res.get("files_deleted", 0) > 0 or hk_res.get("bytes_reclaimed", 0) > 0:
+            if (hk_res.get("ok") is True and hk_res.get("dry_run") is False
+                    and (hk_res.get("files_deleted", 0) > 0 or hk_res.get("bytes_reclaimed", 0) > 0)):
                 actions.append(f"hk_{hk_tier['tier']}:{hk_res['files_deleted']}f")
+                # Separate confirmed logical removals from unrelated changes
+                # in whole-volume free capacity. No estimates/Trash moves.
+                amount = hk_res.get("bytes_reclaimed")
+                if type(amount) is int and amount > 0:
+                    actions.append(f"hk_removed:{amount}bytes")
+                    before = hk_res.get("free_disk_before_bytes")
+                    after = hk_res.get("free_disk_after_bytes")
+                    if all(type(v) is int and v >= 0 for v in (before, after)):
+                        actions.append(f"hk_volume_delta:{after - before}bytes")
                 record_m5_effectiveness(
                     conn,
                     hk_tier["task"],

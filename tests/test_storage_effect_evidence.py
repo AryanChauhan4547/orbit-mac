@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from sys_optimizer import core, resources
+from sys_optimizer import core, dashboard, perf_plus as pp, resources
 
 
 class StorageEvidenceTests(unittest.TestCase):
@@ -27,3 +27,34 @@ class StorageEvidenceTests(unittest.TestCase):
                     self.assertEqual(json.loads(saved[0])["metric"], "disk_free_bytes")
                     self.assertEqual(json.loads(saved[1])["value"], after)
                     self.assertTrue(saved[2].startswith(label))
+
+    def test_plans_staging_legacy_and_observed_volume_delta_are_separate(self):
+        lines = [
+            "2026-12-18 10:00:00 | actions=auto_clean:2GB,dup_clean:3files:8MB,dup_img_clean:2:4MB",
+            "2026-12-18 10:05:00 | actions=dup_plan:exact:3files:900bytes,dup_plan:image:1files:500bytes",
+            "2026-12-18 10:10:00 | actions=dup_staged:exact:1files:100bytes,auto_clean_staged:18bytes",
+            "2026-12-18 10:15:00 | actions=hk_removed:200bytes,hk_volume_delta:-40bytes",
+            "2026-12-18 10:20:00 | actions=noop | culprit=hk_removed:999999bytes",
+        ]
+        out = pp.build_weekly_summary(lines)
+        self.assertIsNone(out["space_freed_mb"])
+        self.assertEqual(out["storage"]["legacy_unverified_events"], 3)
+        self.assertEqual(out["storage"]["recorded_cleanup_bytes"], 200)
+        self.assertEqual(out["storage"]["observed_volume_delta_bytes"], -40)
+        self.assertEqual(out["storage"]["cache_staged_bytes"], 18)
+        self.assertEqual(out["duplicates"]["exact_files"], 1)
+        self.assertEqual(out["duplicates"]["exact_staged_bytes"], 100)
+        self.assertEqual(out["duplicates"]["image_files"], 0)
+        self.assertEqual(out["duplicates"]["exact_planned_files"], 3)
+        self.assertEqual(out["duplicates"]["image_planned_bytes"], 500)
+        self.assertIn("no files", dashboard.explain_action("auto_clean_report:5MB").lower())
+
+    def test_old_adapter_does_not_create_cleanup_evidence_without_verified_moves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pp.auto_clean_cycle(now=2_000_000_000, cfg={}, state_path=str(Path(tmp)/"state.json"),
+                scan_fn=lambda **kw: {"items":[{"path": "/fake/cache", "category": "yarn_cache",
+                                                 "size_bytes": 50, "age_days": 60}]},
+                apply_fn=lambda *a, **kw: {"freed_bytes": 100, "staged_bytes": 50, "moved": []})
+            self.assertEqual(out["applied"]["freed_bytes"], 0)
+            self.assertEqual(out["applied"]["staged_bytes"], 0)
+            self.assertEqual(out["actions"], [])

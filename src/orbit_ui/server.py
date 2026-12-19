@@ -111,12 +111,20 @@ def query_db_summary(db_path: str = DB_PATH) -> Dict[str, Any]:
         # Real cleanup stats (only actual unlink/cleanup rules, not snapshot/accept_baseline)
         # Totals over ALL recorded housekeeping events (not just the
         # latest page) so the UI never under-reports reclaimed bytes.
+        # Heavy cleanup log actions are the actual counted operations, not
+        # preview/staging rows that happen to carry the same rule label.
+        heavy_action = re.compile(r"(?:tmp_[0-9]+_items|logs_[0-9]+_items|caches_[0-9]+_items|pglog_rotated|pm_prune_[0-9]+)")
+        conn.create_function("orbit_applied_heavy", 1, lambda action: int(isinstance(action, str)
+            and 0 < len(action) <= 256 and all(heavy_action.fullmatch(t) for t in action.split(","))))
         _agg = conn.execute(
             "SELECT COALESCE(SUM(bytes_reclaimed),0), "
             "SUM(CASE WHEN bytes_reclaimed > 0 THEN 1 ELSE 0 END) "
             "FROM cleanup_events WHERE rule_id IN "
             "('orbit_housekeeping','orbit_micro_housekeeping',"
-            "'orbit_deep_housekeeping','heavy_cleanup')"
+            "'orbit_deep_housekeeping','heavy_cleanup') "
+            "AND status IN ('applied','partial','ok') AND bytes_reclaimed > 0 "
+            "AND ((rule_id != 'heavy_cleanup' AND action IN ('unlink_allowlisted','delete')) "
+            "OR (rule_id = 'heavy_cleanup' AND status = 'applied' AND orbit_applied_heavy(action)))"
         ).fetchone()
         real_bytes = int(_agg[0] or 0)
         real_deletions = int(_agg[1] or 0)

@@ -724,7 +724,8 @@ def run_self_heal(
                 cres = perform_heavy_cleanup(cfg, colima_running=(rc_c == 0), deep_clean=False, dry_run=dry_run)
                 if cres["messages"] or cres["actions"]:
                     status = "dry_run" if dry_run else "applied"
-                    detail = f"Reclaimed {cres['bytes_reclaimed_human']} ({', '.join(cres['actions']) or len(cres['messages'])})"
+                    detail = (f"Preview: {cres['eligible_bytes_human']} eligible; no files removed" if dry_run
+                              else f"Recorded removal or truncation: {cres['bytes_reclaimed_human']} ({', '.join(cres['actions']) or len(cres['messages'])})")
                     results.append({"rule": rule, "risk_class": "A", "status": status, "detail": detail})
                     actions_tags.extend(cres["actions"])
                     if not dry_run and conn is not None and cres["actions"]:

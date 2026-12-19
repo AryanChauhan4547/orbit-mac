@@ -248,7 +248,9 @@ class AutoCleanTests(unittest.TestCase):
             applied = []
             def fake_apply(m, confirm=False, now=None):
                 applied.append(m)
-                return {"freed_bytes": m["total_bytes"], "moved": []}
+                return {"freed_bytes": m["total_bytes"],  # even an old adapter may not claim this
+                        "moved": [{"size_bytes": m["total_bytes"], "state": "verified",
+                                   "postcheck": {"ok": True}}]}
             now = time.time()
             rep = pp.auto_clean_cycle(
                 now=now, cfg={"PERF_PLUS_AUTO_CLEAN": "report"},
@@ -265,7 +267,8 @@ class AutoCleanTests(unittest.TestCase):
                 now=now, cfg={}, state_path=state,
                 scan_fn=lambda **kw: manifest, apply_fn=fake_apply)
             self.assertEqual(len(applied), 1)
-            self.assertIn("auto_clean:300MB", res["actions"])
+            self.assertEqual(res["actions"], ["auto_clean_staged:314572800bytes"])
+            self.assertEqual(res["applied"]["freed_bytes"], 0)
             # disabled config
             off = pp.auto_clean_cycle(
                 now=now, cfg={"PERF_PLUS_AUTO_CLEAN": "0"},
@@ -304,7 +307,8 @@ class AutonomyTests(unittest.TestCase):
             "actions=auto_clean:1.0GB | culprit=Safari:1100MB,cpu=9%",
         ]
         s = pp.build_weekly_summary(lines, pending_approvals=2)
-        self.assertEqual(s["space_freed_mb"], 1536.0)
+        self.assertIsNone(s["space_freed_mb"])
+        self.assertEqual(s["storage"]["legacy_unverified_events"], 2)
         self.assertEqual(s["top_culprits"][0]["name"], "Safari")
         self.assertEqual(s["free_ram_pct"]["min"], 25)
         with tempfile.TemporaryDirectory() as tmp:
@@ -634,8 +638,10 @@ class DuplicateCleanerTests(unittest.TestCase):
             dhash_fn=lambda p: None, dims_fn=lambda p: (0, 0))
         self.assertTrue(r["ran"])
         self.assertEqual(len(r["moved"]), 1)
-        self.assertTrue(any(a.startswith("dup_clean:1files:")
-                            for a in r["actions"]))
+        self.assertIn("dup_plan:exact:1files:2097152bytes", r["actions"])
+        self.assertIn("dup_staged:exact:1files:2097152bytes", r["actions"])
+        self.assertEqual(r["staged_bytes"], 2 * 1024 ** 2)
+        self.assertEqual(r["freed_bytes"], 0)
         with open(r["undo_manifest"]) as fh:
             self.assertEqual(len(json.load(fh)["moved"]), 1)
         # weekly cadence: immediate second run not due
@@ -706,9 +712,10 @@ class DuplicateCleanerTests(unittest.TestCase):
         s = pp.build_weekly_summary(lines)
         self.assertEqual(s["ram_guard"]["alerts"], 1)
         self.assertEqual(s["ram_guard"]["quit_mb_total"], 1800)
-        self.assertEqual(s["duplicates"]["exact_files"], 3)
-        self.assertEqual(s["duplicates"]["image_files"], 2)
-        self.assertEqual(s["space_freed_mb"], 1024.0)
+        self.assertEqual(s["duplicates"]["exact_files"], 0)
+        self.assertEqual(s["duplicates"]["image_files"], 0)
+        self.assertEqual(s["storage"]["legacy_unverified_events"], 3)
+        self.assertIsNone(s["space_freed_mb"])
 
     def test_project_worktree_excluded(self):
         data = b"E" * (2 * 1024 * 1024)
@@ -1085,6 +1092,9 @@ class CrossCheckTests(unittest.TestCase):
                   dhash_fn=lambda p: None, dims_fn=lambda p: (0, 0))
         r = pp.dup_clean_cycle(now=self.now, **kw)
         self.assertTrue(r["first_run_report_only"])
+        self.assertTrue(any(a.startswith("dup_plan:") for a in r["actions"]))
+        self.assertFalse(any(a.startswith("dup_staged:") for a in r["actions"]))
+        self.assertEqual((r["staged_bytes"], r["freed_bytes"]), (0, 0))
         self.assertNotIn("moved", r)
         r = pp.dup_clean_cycle(now=self.now + 8 * 86400, **kw)
         self.assertEqual(len(r["moved"]), 1)

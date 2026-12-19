@@ -225,6 +225,16 @@ class TestHousekeepingGate(GateBase):
 
 
 class TestHeavyCleanupGate(GateBase):
+    def test_heavy_cleanup_preview_is_estimate_not_reclaimed(self):
+        home = os.path.join(self.td, "home")
+        sample = self.mkfile("home/Library/Logs/app.log", age=10 * 86400)
+        with mock.patch.object(storage, "HOME", home):
+            res = storage.perform_heavy_cleanup({}, colima_running=True, dry_run=True)
+        self.assertTrue(os.path.exists(sample))
+        self.assertGreater(res["eligible_bytes"], 0)
+        self.assertEqual(res["bytes_reclaimed"], 0)
+        self.assertEqual(res["actions"], [])
+
     def test_heavy_cleanup_gated_paths(self):
         home = os.path.join(self.td, "home")
         old = 10 * 86400

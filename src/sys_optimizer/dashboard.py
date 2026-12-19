@@ -611,10 +611,12 @@ _ACTION_EXPLANATIONS = (
      "baseline; recorded for review."),
     ("emergency_stop", "Emergency stop was active, so automatic "
      "actions were paused."),
-    ("auto_clean", "Regenerable caches were moved to Trash within the "
-     "budget, with an undo manifest."),
-    ("duplicate", "Duplicate files were handled under the duplicate "
-     "policy (Trash + undo, keep-one)."),
+    ("auto_clean_report:", "Cache candidates were reported; no files were moved."),
+    ("auto_clean_staged:", "Verified cache entries were staged in Trash with undo; this does not free disk space."),
+    ("dup_plan:", "Duplicate candidates were identified; this is a plan, not a removal."),
+    ("dup_staged:", "Verified duplicate entries were staged in Trash with undo; this does not free disk space."),
+    ("auto_clean", "Cache activity was reported; this entry alone does not establish a move or space saving."),
+    ("duplicate", "Duplicate activity was reported; this entry alone does not establish a move or space saving."),
     ("security", "Security Guard recorded or quarantined a suspicious "
      "change (Trash + undo for quarantine)."),
     ("governor", "Governor profile changed based on power/thermal/"

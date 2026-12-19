@@ -69,6 +69,23 @@ class TestServerHonesty(unittest.TestCase):
         self.assertEqual(summ["cleanup_real_bytes_reclaimed"], 60 * 100)
         self.assertEqual(summ["cleanup_real_deletion_events"], 60)
 
+    def test_only_applied_file_work_counts_not_estimates_or_staging(self):
+        conn = sqlite3.connect(self.db)
+        for rule, action, amount, status in (
+                ("orbit_housekeeping", "unlink_allowlisted", 9999, "preview"),
+                ("orbit_housekeeping", "trash", 9999, "applied"),
+                ("heavy_cleanup", "dup_plan:exact:2files:9999bytes", 9999, "applied"),
+                ("heavy_cleanup", "logs_2_items,pm_prune_1", 5, "applied"),
+                ("orbit_micro_housekeeping", "unlink_allowlisted", 7, "partial"),
+                ("orbit_deep_housekeeping", "unlink_allowlisted", 41, "skipped")):
+            conn.execute("INSERT INTO cleanup_events(epoch,ts_iso,source,rule_id,action,target,bytes_reclaimed,status)"
+                         " VALUES (1,'t','auto',?,?,'fixture',?,?)", (rule, action, amount, status))
+        conn.commit()
+        conn.close()
+        out = server.query_db_summary(db_path=self.db)
+        self.assertEqual(out["cleanup_real_bytes_reclaimed"], 60 * 100 + 12)
+        self.assertEqual(out["cleanup_real_deletion_events"], 62)
+
     def test_circuit_breaker_unavailable_without_record(self):
         summ = server.query_db_summary(db_path=self.db)
         self.assertEqual(summ["circuit_breaker"], "unavailable")
