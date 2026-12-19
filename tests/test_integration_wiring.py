@@ -48,7 +48,7 @@ class LoopHarness(unittest.TestCase):
     """One mocked standard cycle; every auto-action entry point is a mock."""
 
     def run_cycle(self, argv=(), emergency=False, safe=False,
-                  journal_recovered=0, security_result=None):
+                  journal_recovered=0, security_result=None, journal_error=None):
         self.order = []
         self.log_lines = []
         self.lifecycle = []
@@ -182,8 +182,9 @@ class LoopHarness(unittest.TestCase):
                 side_effect=lambda rec, **k: self.lifecycle.append(rec)
                 or True),
             mock.patch.object(hardening, "journal_recover",
-                              side_effect=mark("journal_recover", {
-                                  "recovered": journal_recovered,
+                              side_effect=journal_error if journal_error is not None else
+                              mark("journal_recover", {
+                                  "recovered": journal_recovered, "unresolved": 0,
                                   "status": "rolled_back"})),
             mock.patch.object(hardening, "safe_mode_active",
                               return_value=safe),
@@ -248,6 +249,17 @@ class LoopHarness(unittest.TestCase):
         self.assertEqual(len(self.lifecycle), 1)
         self.assertTrue(
             str(self.lifecycle[0]["act"]).startswith("paused:"))
+
+    def test_unavailable_recovery_pauses_all_auto_actions_but_records_the_cycle(self):
+        line = self.run_cycle(journal_error=OSError("synthetic unavailable journal"))
+        self.assertTrue(self.m["journal_recover"].called)
+        for name in self.AUTO:
+            self.assertFalse(self.m[name].called, name)
+        self.assertIn("safe_mode", line)
+        self.assertEqual(len(self.lifecycle), 1)
+        journal = self.lifecycle[0]["crosscheck"]["journal_recovery"]
+        self.assertEqual(journal["status"], "unavailable")
+        self.assertGreater(journal["unresolved"], 0)
 
     def test_manual_clean_still_runs_when_paused(self):
         # Explicit --clean is a manual invocation, not automatic.
@@ -386,8 +398,17 @@ class HelperTest(unittest.TestCase):
                 mock.patch.object(hardening, "journal_recover",
                                   side_effect=RuntimeError("boom")):
             self.assertTrue(cli._auto_actions_paused({})["paused"])  # fail-closed v2.5.2
-            self.assertEqual(
-                cli._startup_journal_recovery()["recovered"], 0)
+            rec = cli._startup_journal_recovery()
+            self.assertEqual(rec["recovered"], 0)
+            self.assertGreater(rec["unresolved"], 0)
+
+    def test_missing_or_unknown_recovery_evidence_is_not_a_clear_gate(self):
+        for data in (None, {}, {"status": "no_journal", "recovered": 0},
+                     {"status": "unexpected", "recovered": 0, "unresolved": 0},
+                     {"status": "recovery_incomplete", "recovered": 0, "unresolved": 0},
+                     {"status": "rolled_back", "recovered": 0, "unresolved": -1}):
+            with self.subTest(data=data), mock.patch.object(hardening, "journal_recover", return_value=data):
+                self.assertGreater(cli._startup_journal_recovery()["unresolved"], 0)
 
     def test_lifecycle_written_to_file(self):
         with tempfile.TemporaryDirectory() as d:

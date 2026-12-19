@@ -44,12 +44,23 @@ def _startup_journal_recovery() -> Dict[str, Any]:
     Previously journal_recover() only ran inside hardening_cycle(), which
     the loop called after housekeeping/heavy-cleanup had already run.
     """
+    unavailable = {"recovered": 0, "unresolved": 1, "status": "unavailable"}
     try:
         from sys_optimizer import hardening as _hard
 
-        return _hard.journal_recover() or {"recovered": 0}
+        rec = _hard.journal_recover()
+        if not isinstance(rec, dict) or any(
+                type(rec.get(key)) is not int or rec[key] < 0
+                for key in ("recovered", "unresolved")):
+            return unavailable
+        # A zero count is a clear gate only after an explicit, known
+        # successful inspection. Missing/corrupt/unknown evidence pauses
+        # automatic actions; ordinary observation remains available.
+        if not rec["unresolved"] and rec.get("status") not in ("no_journal", "rolled_back"):
+            return unavailable
+        return rec
     except Exception:
-        return {"recovered": 0, "status": "unavailable"}
+        return unavailable
 
 
 def _auto_actions_paused(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
