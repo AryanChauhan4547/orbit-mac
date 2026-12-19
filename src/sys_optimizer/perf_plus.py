@@ -2489,6 +2489,51 @@ def _create_dup_intent(path, record):
         os.unlink(tmp)
 
 
+def _same_dup_journal(first, second):
+    try:
+        a, b = os.lstat(first), os.lstat(second)
+        return (stat.S_ISREG(a.st_mode) and stat.S_ISREG(b.st_mode)
+                and a.st_uid == os.getuid() and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino))
+    except OSError:
+        return False
+
+
+def _link_dup_archive(pending, final):
+    # Never give up the discoverable intent until the final directory
+    # entry has been confirmed. Retry an interrupted hard-link publish
+    # only when it is demonstrably the same entry, never a name collision.
+    try:
+        os.link(pending, final)
+    except FileExistsError:
+        if not _same_dup_journal(pending, final):
+            raise
+    _fsync_folder(os.path.dirname(final))
+
+
+def _retire_dup_marker(pending, final):
+    # At this point the archive is known durable. A late marker deletion
+    # error is a separate status: after a crash any surviving marker can
+    # reconcile against the same published inode without undoing a commit.
+    if not _same_dup_journal(pending, final):
+        return False
+    try:
+        os.unlink(pending)
+        _fsync_folder(os.path.dirname(pending))
+        return True
+    except OSError:
+        return False
+
+
+def _sync_dup_move_directories(rows, trash):
+    # Renames entail two directory updates, separate from the undo journal.
+    # Include the Trash root since it contains our newly-created batch slot.
+    directories = {os.path.abspath(trash)}
+    for row in rows:
+        directories.update((os.path.dirname(row["from"]), os.path.dirname(row["to"])))
+    for directory in sorted(directories):
+        _fsync_folder(directory)
+
+
 def _clean_dup_path(path, root):
     """Within an explicitly supplied root, no relative/symlink path components."""
     if not isinstance(path, str) or not os.path.isabs(path) or chr(0) in path:
@@ -2547,6 +2592,18 @@ def recover_pending_dup_stage(undo_dir=UNDO_DIR, home=HOME, trash_dir=None, dry_
         return dict(result, ok=False, unresolved=1, reason="stage_journal_unavailable")
     if dry_run:
         return dict(result, reason="would_check_stage", pending=len(data["planned"]))
+    final = os.path.join(undo_dir, "dup-undo-" + data["batch"] + ".json")
+    if data.get("stage_status") == "verified" and _same_dup_journal(pending, final):
+        try:
+            # Both links refer to the exact final manifest. The original
+            # publisher already synced the move dirs before linking; recheck
+            # the final metadata barrier in case it was the interrupted step.
+            _fsync_folder(os.path.abspath(undo_dir))
+        except OSError:
+            return dict(result, ok=False, unresolved=1, reason="stage_publication_unconfirmed")
+        clean = _retire_dup_marker(pending, final)
+        return dict(result, ok=clean, unresolved=0 if clean else 1,
+                    reason="stage_commit_reconciled" if clean else "stage_marker_cleanup_unconfirmed")
     problems = []
     for row in data["planned"]:
         orig, stage = row["from"], row["to"]
@@ -2580,12 +2637,15 @@ def recover_pending_dup_stage(undo_dir=UNDO_DIR, home=HOME, trash_dir=None, dry_
     if problems:
         return dict(result, ok=False, unresolved=len(problems), reason="stage_recovery_incomplete", errors=problems)
     try:
-        # The marker stays discoverable through every interrupted recovery.
+        # Persist both sides of all possible prior moves before retiring
+        # this sole recovery record. The private slot must still exist.
+        _sync_dup_move_directories(data["planned"], trash)
         archive = os.path.join(undo_dir, "dup-recovered-" + data["batch"] + ".json")
-        _rename_dup_restore_exclusive(pending, archive)
-        _fsync_folder(undo_dir)
+        _link_dup_archive(pending, archive)
     except OSError:
         return dict(result, ok=False, unresolved=1, reason="stage_recovery_archive_failed")
+    if not _retire_dup_marker(pending, archive):
+        return dict(result, ok=False, unresolved=1, reason="stage_marker_cleanup_unconfirmed")
     return dict(result, reason="stage_recovered")
 
 
@@ -2664,6 +2724,7 @@ def _stage_exact_candidates(rows, home, trash, undo_dir, now, hash_fn, cfg):
         except (OSError, ValueError, TypeError) as exc:
             return stop("stage_move_unresolved", exc)
     try:
+        _sync_dup_move_directories(out["moved"], trash)
         record.update(stage_status="verified", moved=out["moved"], crosscheck_skips=out["crosscheck_skips"],
                       restore_expected={str(i): row["file_identity"] for i, row in enumerate(out["moved"])})
         # A crash before the final exclusive rename leaves the original
@@ -2671,11 +2732,14 @@ def _stage_exact_candidates(rows, home, trash, undo_dir, now, hash_fn, cfg):
         _write_cache_undo(pending, record)
         _fsync_folder(undo_dir)
         final = os.path.join(undo_dir, "dup-undo-" + record["batch"] + ".json")
-        _rename_dup_restore_exclusive(pending, final)
-        _fsync_folder(undo_dir)
+        _link_dup_archive(pending, final)
     except OSError as exc:
         return stop("final_journal_unconfirmed", exc)
-    out.update(ok=True, undo_manifest=final, journal_complete=True, committed_staged_bytes=out["staged_bytes"])
+    clean = _retire_dup_marker(pending, final)
+    out.update(ok=True, undo_manifest=final, journal_complete=True, committed_staged_bytes=out["staged_bytes"],
+               marker_cleanup_verified=clean)
+    if not clean:
+        out["actions"].append("dup_stage_marker_cleanup_unconfirmed")
     if out["moved"]:
         out["actions"].append("dup_staged:exact:{}files:{}bytes".format(len(out["moved"]), out["staged_bytes"]))
     return out

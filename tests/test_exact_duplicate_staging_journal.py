@@ -149,3 +149,56 @@ class ExactDuplicateJournal(unittest.TestCase):
         self.original.rename(self.fixture.base/"saved-external-original")
         self.assertTrue(pp.restore_dup_manifest(result["undo_manifest"])["ok"])
         self.assertEqual(self.original.read_bytes(), self.keeper.read_bytes())
+
+    def test_final_publication_barrier_failure_keeps_discoverable_intent_and_reconciles(self):
+        sync = pp._fsync_folder
+        def fail_when_final_link_exists(folder):
+            if str(folder) == str(self.undo) and list(self.undo.glob("dup-undo-Orbit-dup-*.json")):
+                raise OSError("fixture: archive entry not durably synced")
+            return sync(folder)
+        with mock.patch.object(pp, "_fsync_folder", side_effect=fail_when_final_link_exists):
+            out = self.cycle()
+        self.assertFalse(out["ok"]); self.assertFalse(out["journal_complete"])
+        self.assertTrue(self.pending.is_file()); self.assertFalse(self.original.exists())
+        final, = self.undo.glob("dup-undo-Orbit-dup-*.json")
+        self.assertTrue(os.path.samefile(self.pending, final))
+        recovered = self.recover()
+        self.assertTrue(recovered["ok"]); self.assertEqual(recovered["reason"], "stage_commit_reconciled")
+        self.assertEqual(recovered["changed"], 0); self.assertFalse(self.pending.exists())
+        self.assertTrue(final.is_file()); self.assertFalse(self.original.exists())
+        self.assertTrue(pp.restore_dup_manifest(str(final))["ok"])
+        self.assertEqual(self.original.read_bytes(), self.keeper.read_bytes())
+
+    def test_unsynced_original_or_trash_parent_cannot_publish_and_recovery_must_sync(self):
+        sync = pp._fsync_folder
+        def fail_source_parent(folder):
+            if str(folder) == str(self.original.parent):
+                raise OSError("fixture: original parent not durably synced")
+            return sync(folder)
+        with mock.patch.object(pp, "_fsync_folder", side_effect=fail_source_parent):
+            out = self.cycle()
+            self.assertFalse(out["ok"]); self.assertFalse(self.original.exists())
+            self.assertTrue(self.pending.exists()); self.assertFalse(list(self.undo.glob("dup-undo-*.json")))
+            recovery = self.recover()
+            self.assertFalse(recovery["ok"]); self.assertTrue(self.original.exists())
+            self.assertTrue(self.pending.exists())
+        calls = []
+        def audit(folder):
+            calls.append(str(folder)); return sync(folder)
+        with mock.patch.object(pp, "_fsync_folder", side_effect=audit):
+            self.assertEqual(self.recover()["reason"], "stage_recovered")
+        self.assertIn(str(self.original.parent), calls); self.assertIn(str(self.trash), calls)
+        self.assertTrue(any(Path(p).parent == self.trash for p in calls))
+
+    def test_failed_stale_marker_retirement_does_not_reclassify_durable_commit(self):
+        unlink = os.unlink
+        def block_one(path, *args, **kw):
+            if str(path) == str(self.pending):
+                raise OSError("fixture: delayed retirement")
+            return unlink(path, *args, **kw)
+        with mock.patch.object(os, "unlink", side_effect=block_one):
+            out = self.cycle()
+        self.assertTrue(out["journal_complete"]); self.assertFalse(out["marker_cleanup_verified"])
+        self.assertTrue(self.pending.exists()); self.assertFalse(self.original.exists())
+        self.assertEqual(self.recover()["reason"], "stage_commit_reconciled")
+        self.assertFalse(self.original.exists()); self.assertTrue(Path(out["undo_manifest"]).is_file())
